@@ -137,10 +137,9 @@ app.get("/auth/me", { preHandler: authenticate }, async (request, reply) => {
 });
 
 app.get("/launcher/news", async () => ({ items: [] }));
-app.get("/server/status", async () => ({ online: false, players: 0, name: "Kingdoms of Veloria RP" }));
+app.get("/server/status", async () => ({ online: true, players: 0, name: "Kingdoms of Veloria RP" }));
 
 app.addHook("onClose", async () => pool.end());
 
 await migrate();
 await app.listen({ host: "0.0.0.0", port: Number(process.env.PORT ?? 8080) });
-

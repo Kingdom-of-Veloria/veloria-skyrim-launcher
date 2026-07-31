@@ -64,7 +64,7 @@
         <p class="eyebrow">CONFIGURATION</p><h2>Launcher settings</h2>
         <label>Website / API base URL<input id="apiBaseUrl" type="url" placeholder="https://api.kingdomsofveloria.com"></label>
         <p class="help">Leave blank to use placeholder mode. Production authentication requires HTTPS.</p>
-        <div class="dialog-actions"><button value="cancel" class="secondary">Cancel</button><button id="saveSettings" value="default" class="primary">Save</button></div>
+        <div class="dialog-actions"><button id="cancelSettings" type="button" class="secondary">Cancel</button><button id="saveSettings" value="default" class="primary">Save</button></div>
       </form>
     </dialog>
     <dialog id="registerDialog">
@@ -75,7 +75,7 @@
         <label>Password<input id="registerPassword" type="password" autocomplete="new-password" minlength="12" required></label>
         <p class="help">Use at least 12 characters. Never reuse a password from another website.</p>
         <p id="registerMessage" class="message" aria-live="polite"></p>
-        <div class="dialog-actions"><button value="cancel" class="secondary">Cancel</button><button value="default" class="primary">Create account</button></div>
+        <div class="dialog-actions"><button id="cancelRegister" type="button" class="secondary">Cancel</button><button value="default" class="primary">Create account</button></div>
       </form>
     </dialog>
     <script src="renderer.js"></script>

@@ -79,6 +79,12 @@ $('#registerButton').addEventListener('click', () => {
   $('#registerDialog').showModal();
 });
 
+$('#cancelRegister').addEventListener('click', () => {
+  $('#registerForm').reset();
+  $('#registerMessage').textContent = '';
+  $('#registerDialog').close();
+});
+
 $('#registerForm').addEventListener('submit', async (event) => {
   if (event.submitter?.value === 'cancel') return;
   event.preventDefault();
@@ -122,8 +128,11 @@ $('#settingsButton').addEventListener('click', () => {
   $('#settingsDialog').showModal();
 });
 
+$('#cancelSettings').addEventListener('click', () => {
+  $('#settingsDialog').close();
+});
+
 $('#settingsForm').addEventListener('submit', async (event) => {
-  if (event.submitter?.value === 'cancel') return;
   event.preventDefault();
   settings.apiBaseUrl = $('#apiBaseUrl').value.trim();
   settings = await window.veloria.saveSettings(settings);
@@ -131,9 +140,23 @@ $('#settingsForm').addEventListener('submit', async (event) => {
   setMessage('Settings saved.', true);
 });
 
+async function refreshServerStatus() {
+  try {
+    const status = await request('/server/status');
+    $('#statusDot').classList.toggle('online', Boolean(status.online));
+    $('#serverStatus').textContent = status.online ? 'Server online' : 'Server preparing';
+    $('#playerCount').textContent = `${Number(status.players) || 0} players`;
+  } catch {
+    $('#statusDot').classList.remove('online');
+    $('#serverStatus').textContent = 'Status unavailable';
+    $('#playerCount').textContent = '— players';
+  }
+}
+
 (async function initialize() {
   settings = await window.veloria.getSettings();
   $('#skyrimPath').value = settings.skyrimExecutable;
+  await refreshServerStatus();
   await restoreSession();
   renderAuth();
 })();
