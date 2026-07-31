@@ -1,4 +1,5 @@
 const $ = (selector) => document.querySelector(selector);
+const defaultApiBaseUrl = 'https://api.kingdomsofveloria.com';
 let settings = { apiBaseUrl: '', skyrimExecutable: '' };
 let authenticated = false;
 let account = null;
@@ -19,7 +20,10 @@ function renderAuth() {
 }
 
 async function request(path, options = {}) {
-  if (!settings.apiBaseUrl) throw new Error('Set the website/API URL in Launcher settings first.');
+  if (!settings.apiBaseUrl) {
+    settings.apiBaseUrl = defaultApiBaseUrl;
+    settings = await window.veloria.saveSettings(settings);
+  }
   if (!/^https:\/\//i.test(settings.apiBaseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(settings.apiBaseUrl)) {
     throw new Error('Use HTTPS for remote APIs. HTTP is only allowed for local development.');
   }
@@ -155,6 +159,10 @@ async function refreshServerStatus() {
 
 (async function initialize() {
   settings = await window.veloria.getSettings();
+  if (!settings.apiBaseUrl) {
+    settings.apiBaseUrl = defaultApiBaseUrl;
+    settings = await window.veloria.saveSettings(settings);
+  }
   $('#skyrimPath').value = settings.skyrimExecutable;
   await refreshServerStatus();
   await restoreSession();
