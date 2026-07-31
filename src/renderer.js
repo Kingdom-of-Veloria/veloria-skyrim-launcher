@@ -107,7 +107,9 @@ $('#registerForm').addEventListener('submit', async (event) => {
     $('#registerDialog').close();
     setMessage('Account created. You can sign in now.', true);
   } catch (error) {
-    $('#registerMessage').textContent = error.message;
+    $('#registerMessage').textContent = /fetch failed|remote method/i.test(error.message)
+      ? 'The account server could not be reached. Please try again in a moment.'
+      : error.message;
   }
 });
 
