@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>Kingdom of Veloria</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand"><span class="crest">V</span><div><strong>Kingdom of Veloria</strong><small>Skyrim Roleplay</small></div></div>
+        <div class="status"><span id="statusDot" class="dot"></span><span id="serverStatus">Status unavailable</span><b id="playerCount">— players</b></div>
+      </header>
+
+      <section class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">YOUR STORY AWAITS</p>
+          <h1>Enter a realm<br>shaped by its people.</h1>
+          <p>Build a life, pledge your loyalty, and leave your mark on Veloria.</p>
+        </div>
+
+        <aside class="auth-card">
+          <div id="signedOut">
+            <p class="eyebrow">ACCOUNT</p><h2>Welcome back</h2>
+            <form id="loginForm">
+              <label>Username or email<input id="identity" autocomplete="username" required></label>
+              <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+              <label class="check"><input id="remember" type="checkbox"> Remember me securely</label>
+              <button class="primary" type="submit">Sign in</button>
+            </form>
+            <button id="registerButton" class="link" type="button">Create an account</button>
+          </div>
+          <div id="signedIn" hidden>
+            <p class="eyebrow">AUTHENTICATED</p><h2 id="welcome">Welcome</h2>
+            <p>Your account is ready to enter Veloria.</p>
+            <button id="logoutButton" class="secondary" type="button">Sign out</button>
+          </div>
+          <p id="message" class="message" aria-live="polite"></p>
+        </aside>
+      </section>
+
+      <section class="dashboard">
+        <article class="news">
+          <div class="section-heading"><div><p class="eyebrow">LATEST FROM VELORIA</p><h2>Realm news</h2></div><span>Coming soon</span></div>
+          <div class="news-grid">
+            <div class="news-item featured"><time>Announcement</time><h3>The gates will open</h3><p>Launcher news will appear here when the website news endpoint is configured.</p></div>
+            <div class="news-item"><time>Development</time><h3>Milestone 1</h3><p>Account access and local launcher settings are now taking shape.</p></div>
+          </div>
+        </article>
+
+        <aside class="play-card">
+          <label>Skyrim executable<div class="file-row"><input id="skyrimPath" readonly placeholder="Not selected"><button id="browseButton" type="button">Browse</button></div></label>
+          <button id="playButton" class="play" type="button" disabled>Play Veloria</button>
+          <small id="playHint">Sign in and choose Skyrim to play.</small>
+          <button id="settingsButton" class="link" type="button">Launcher settings</button>
+        </aside>
+      </section>
+    </main>
+
+    <dialog id="settingsDialog">
+      <form method="dialog" id="settingsForm">
+        <p class="eyebrow">CONFIGURATION</p><h2>Launcher settings</h2>
+        <label>Website / API base URL<input id="apiBaseUrl" type="url" placeholder="https://api.kingdomsofveloria.com"></label>
+        <p class="help">Leave blank to use placeholder mode. Production authentication requires HTTPS.</p>
+        <div class="dialog-actions"><button id="cancelSettings" type="button" class="secondary">Cancel</button><button id="saveSettings" value="default" class="primary">Save</button></div>
+      </form>
+    </dialog>
+    <dialog id="registerDialog">
+      <form method="dialog" id="registerForm">
+        <p class="eyebrow">CREATE ACCOUNT</p><h2>Join Veloria</h2>
+        <label>Username<input id="registerUsername" autocomplete="username" minlength="3" maxlength="24" pattern="[A-Za-z0-9_]+" required></label>
+        <label>Email<input id="registerEmail" type="email" autocomplete="email" required></label>
+        <label>Password<input id="registerPassword" type="password" autocomplete="new-password" minlength="12" required></label>
+        <p class="help">Use at least 12 characters. Never reuse a password from another website.</p>
+        <p id="registerMessage" class="message" aria-live="polite"></p>
+        <div class="dialog-actions"><button id="cancelRegister" type="button" class="secondary">Cancel</button><button value="default" class="primary">Create account</button></div>
+      </form>
+    </dialog>
+    <script src="renderer.js"></script>
+  </body>
+</html>
