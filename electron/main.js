@@ -5,16 +5,51 @@ const path = require('node:path');
 
 let mainWindow;
 let transientToken = null;
+const defaultApiBaseUrl = 'https://api.kingdomsofveloria.com';
+const allowedApiPaths = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/auth/me',
+  '/launcher/news',
+  '/server/status'
+]);
 
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 const sessionPath = () => path.join(app.getPath('userData'), 'session.bin');
 
 async function readSettings() {
   try {
-    return JSON.parse(await fs.readFile(settingsPath(), 'utf8'));
+    const stored = JSON.parse(await fs.readFile(settingsPath(), 'utf8'));
+    return {
+      apiBaseUrl: String(stored.apiBaseUrl || defaultApiBaseUrl),
+      skyrimExecutable: String(stored.skyrimExecutable || '')
+    };
   } catch {
-    return { apiBaseUrl: '', skyrimExecutable: '' };
+    return { apiBaseUrl: defaultApiBaseUrl, skyrimExecutable: '' };
   }
+}
+
+function validateApiBaseUrl(value) {
+  const url = new URL(String(value || defaultApiBaseUrl));
+  const isLocal = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !isLocal) throw new Error('Remote APIs must use HTTPS.');
+  return url.origin;
+}
+
+async function apiRequest({ baseUrl, path: requestPath, method = 'GET', body, token }) {
+  if (!allowedApiPaths.has(requestPath)) throw new Error('That API path is not allowed.');
+  if (!['GET', 'POST'].includes(method)) throw new Error('That API method is not allowed.');
+
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`${validateApiBaseUrl(baseUrl)}${requestPath}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const responseBody = await response.json().catch(() => ({}));
+  return { ok: response.ok, status: response.status, body: responseBody };
 }
 
 async function writeSettings(settings) {
@@ -84,6 +119,7 @@ app.whenReady().then(() => {
     transientToken = null;
     await fs.rm(sessionPath(), { force: true });
   });
+  ipcMain.handle('api:request', (_event, request) => apiRequest(request));
   ipcMain.handle('skyrim:pick', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
       title: 'Select Skyrim executable',

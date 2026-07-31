@@ -18,22 +18,21 @@ function renderAuth() {
     : settings.skyrimExecutable ? 'Ready to enter Veloria.' : 'Choose your Skyrim executable to continue.';
 }
 
-function apiUrl(path) {
-  return `${settings.apiBaseUrl.replace(/\/$/, '')}${path}`;
-}
-
 async function request(path, options = {}) {
   if (!settings.apiBaseUrl) throw new Error('Set the website/API URL in Launcher settings first.');
   if (!/^https:\/\//i.test(settings.apiBaseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(settings.apiBaseUrl)) {
     throw new Error('Use HTTPS for remote APIs. HTTP is only allowed for local development.');
   }
-  const response = await fetch(apiUrl(path), {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options.headers }
+  const authorization = options.headers?.Authorization || '';
+  const result = await window.veloria.requestApi({
+    baseUrl: settings.apiBaseUrl,
+    path,
+    method: options.method || 'GET',
+    body: options.body ? JSON.parse(options.body) : undefined,
+    token: authorization.startsWith('Bearer ') ? authorization.slice(7) : undefined
   });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.message || 'The request could not be completed.');
-  return body;
+  if (!result.ok) throw new Error(result.body.message || 'The request could not be completed.');
+  return result.body;
 }
 
 async function restoreSession() {
@@ -76,8 +75,30 @@ $('#logoutButton').addEventListener('click', async () => {
 });
 
 $('#registerButton').addEventListener('click', () => {
-  if (!settings.apiBaseUrl) return setMessage('Set the website/API URL before registering.');
-  window.open(`${settings.apiBaseUrl.replace(/\/$/, '')}/register`, '_blank', 'noopener');
+  $('#registerMessage').textContent = '';
+  $('#registerDialog').showModal();
+});
+
+$('#registerForm').addEventListener('submit', async (event) => {
+  if (event.submitter?.value === 'cancel') return;
+  event.preventDefault();
+  $('#registerMessage').textContent = 'Creating account…';
+  try {
+    await request('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: $('#registerUsername').value,
+        email: $('#registerEmail').value,
+        password: $('#registerPassword').value
+      })
+    });
+    $('#identity').value = $('#registerUsername').value;
+    $('#registerForm').reset();
+    $('#registerDialog').close();
+    setMessage('Account created. You can sign in now.', true);
+  } catch (error) {
+    $('#registerMessage').textContent = error.message;
+  }
 });
 
 $('#browseButton').addEventListener('click', async () => {

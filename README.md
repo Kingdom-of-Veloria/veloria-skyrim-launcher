@@ -17,7 +17,7 @@ npm install
 npm start
 ```
 
-Open **Launcher settings** and enter the backend base URL. Remote services must use HTTPS; plain HTTP is accepted only for `localhost` or `127.0.0.1` during development. Use **Browse** to select the local Skyrim executable.
+The launcher defaults to the live backend at `https://api.kingdomsofveloria.com`. Remote services must use HTTPS; plain HTTP is accepted only for `localhost` or `127.0.0.1` during development. Use **Browse** to select the local Skyrim executable.
 
 ## Validation and packaging
 
