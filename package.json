@@ -1,0 +1,38 @@
+{
+  "name": "veloria-skyrim-launcher",
+  "version": "0.1.0",
+  "description": "Secure desktop launcher for Kingdom of Veloria Skyrim roleplay",
+  "main": "electron/main.js",
+  "author": "Kingdom of Veloria",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check electron/main.js && node --check electron/preload.js && node --check src/renderer.js",
+    "build": "electron-builder --dir",
+    "dist": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^37.2.6",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.kingdomofveloria.launcher",
+    "productName": "Veloria Launcher",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
