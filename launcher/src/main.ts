@@ -96,9 +96,14 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     paint();
   };
 
-  const allValid = (): boolean =>
+  const integrityValid = (): boolean =>
     Boolean(state.verification) &&
     state.verification!.report.components.every((component) => component.status === "valid");
+
+  const clientReady = (): boolean =>
+    integrityValid()
+    && state.verification?.readiness.skseReady === true
+    && state.verification?.readiness.skympReady === true;
 
   const accountReady = (): boolean =>
     Boolean(state.session?.whitelisted && state.session?.approvedCharacter);
@@ -135,11 +140,8 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     ).length ?? 0;
     const totalCount = state.verification?.report.components.length ?? 0;
     const warnings = state.verification?.warnings ?? [];
-    const ready = allValid();
-    const launchReady = ready
-      && accountReady()
-      && Boolean(state.verification?.readiness.skseReady)
-      && Boolean(state.verification?.readiness.skympReady);
+    const ready = clientReady();
+    const launchReady = ready && accountReady();
     const progressPercent = state.progress && state.progress.total > 0
       ? Math.min(100, Math.round((state.progress.completed / state.progress.total) * 100))
       : 0;
@@ -200,9 +202,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <div class="status-block" data-testid="integrity-summary">
                 <span class="field-label">Integrity state</span>
                 <strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">
-                  ${ready ? "Ready" : hasRepairable() ? "Required repair" : "Awaiting verification"}
+                  ${ready ? "Ready" : hasRepairable() ? "Required repair" : integrityValid() ? "Client Not Ready" : "Awaiting verification"}
                 </strong>
-                <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : ready ? "Signed offline test manifest verified; no managed assets listed." : "Signed managed files have not been checked."}</small>
+                <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small>
               </div>
               <div class="status-block" data-testid="compatibility-warnings">
                 <span class="field-label">Compatibility</span>
@@ -277,7 +279,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.installation!.installationId,
           acceptProgress,
         );
-        state.message = allValid()
+        state.message = integrityValid()
           ? "All required managed files passed verification."
           : "One or more required managed files need repair.";
       });
@@ -290,13 +292,13 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.verification!.verificationId,
           acceptProgress,
         );
-        state.message = allValid()
+        state.message = integrityValid()
           ? "Repair completed and all managed files are valid."
           : "Repair finished, but verification still reports a blocking issue.";
       });
     });
     root.querySelector('[data-action="play"]')?.addEventListener("click", () => {
-      if (!allValid() || !state.session || !state.installation || !state.verification) return;
+      if (!clientReady() || !state.session || !state.installation || !state.verification) return;
       void run("launch", async () => {
         await bridge.launchGame(
           state.session!.sessionId,

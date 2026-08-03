@@ -77,6 +77,14 @@ async function click(label: string): Promise<void> {
   });
 }
 
+function root(): HTMLElement {
+  return document.querySelector("#app")!;
+}
+
+function integritySummary(): string {
+  return document.querySelector('[data-testid="integrity-summary"]')?.textContent ?? "";
+}
+
 describe("launcher interface", () => {
   beforeEach(() => {
     document.body.innerHTML = '<main id="app"></main>';
@@ -222,8 +230,33 @@ describe("launcher interface", () => {
       "Ready",
     );
     expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
-      "Signed offline test manifest verified; no managed assets listed.",
+      "Signed development manifest verified; required SkyMP assets are not published.",
     );
+  });
+
+  it("labels a valid empty manifest as Client Not Ready", async () => {
+    const summary: VerificationSummary = {
+      ...validSummary,
+      report: { components: [] },
+      readiness: {
+        skseReady: true,
+        skympReady: false,
+        missingComponents: ["Data/Platform/Plugins/skymp5-client.js"],
+        blockingReasons: ["The signed manifest does not define the required SkyMP client."],
+      },
+    };
+    renderLauncher(fakeBridge({ verifyInstallation: vi.fn(async () => summary) }), root());
+    await click("Select Skyrim");
+    await click("Verify");
+    expect(integritySummary()).toContain("Client Not Ready");
+    expect(integritySummary().trim()).not.toBe("Ready");
+  });
+
+  it("labels a fully verified SKSE and SkyMP client as Ready", async () => {
+    renderLauncher(fakeBridge(), root());
+    await click("Select Skyrim");
+    await click("Verify");
+    expect(integritySummary()).toContain("Ready");
   });
 
   it("keeps Play locked when the signed manifest lacks SkyMP prerequisites", async () => {
