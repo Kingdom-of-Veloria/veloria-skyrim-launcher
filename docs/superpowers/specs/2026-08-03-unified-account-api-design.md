@@ -27,6 +27,8 @@ This milestone includes:
 
 Discord OAuth, social account linking, inventories, guild management, trading, forum authorization, production SkyMP asset distribution, and character selection beyond the registered primary character are separate milestones. The schema may support those later capabilities, but this milestone does not implement them.
 
+The website's Discord control is a community link only. It must be labeled `Join our Discord`, open the approved official Discord destination, and never claim or imply that Discord authenticates the website, creates an account, links an identity, or grants launcher access.
+
 ## Architecture
 
 The system has four bounded components:
