@@ -65,3 +65,15 @@ export interface AccountSession {
 export interface LaunchReceipt {
   launched: boolean;
 }
+
+export type UpdateGateState =
+  | { kind: "checking" }
+  | { kind: "current" }
+  | { kind: "downloading"; version: string; downloaded: number; total: number | null }
+  | { kind: "installing"; version: string }
+  | { kind: "relaunching"; version: string }
+  | { kind: "blocked"; message: string };
+
+export interface UpdateAdapter {
+  run(onState: (state: UpdateGateState) => void): Promise<"current" | "relaunching">;
+}
