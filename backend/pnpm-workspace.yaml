@@ -1,5 +1,5 @@
 allowBuilds:
-  argon2: false
+  argon2: true
   cpu-features: false
   esbuild: false
   protobufjs: false

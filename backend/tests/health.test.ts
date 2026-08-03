@@ -9,6 +9,22 @@ describe("backend boundary", () => {
     );
   });
 
+  it("rejects a production public origin outside the approved API domain", () => {
+    expect(() =>
+      loadConfig({
+        NODE_ENV: "production",
+        PORT: "3000",
+        PUBLIC_ORIGIN: "https://api.example.com",
+        WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
+        DATABASE_URL: "mysql://account-api:password@db.example.com/account_api",
+        TOKEN_PEPPER: "test-token-pepper",
+        COOKIE_SECRET: "test-cookie-secret",
+        SMTP_URL: "smtps://smtp.example.com",
+        BREACHED_PASSWORD_API: "https://api.pwnedpasswords.com",
+      }),
+    ).toThrow("configuration_invalid");
+  });
+
   it("serves a dependency-neutral health response", async () => {
     const app = await buildApp({ mode: "test" });
     const response = await app.inject({ method: "GET", url: "/healthz" });
