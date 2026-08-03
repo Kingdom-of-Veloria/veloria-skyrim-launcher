@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createActionRequest, findActionRequest } from "../../src/bridge/repositories/actions.js";
+import { appendOutboxEvent, createBridgeSnapshot } from "../../src/bridge/repositories/events.js";
 import { withTransaction } from "../../src/db/transaction.js";
 
 describe("SkyMP bridge repository boundary", () => {
@@ -134,5 +135,78 @@ describe("SkyMP bridge repository boundary", () => {
     await expect(
       findActionRequest(connection as never, "01987056-0000-7000-8000-000000000000"),
     ).rejects.toThrow("bridge_repository_invalid_record");
+  });
+
+  it.each([
+    { schemaVersion: 0, payload: { version: 1 } },
+    { schemaVersion: 1.5, payload: { version: 1 } },
+    { schemaVersion: 1, payload: {} },
+    { schemaVersion: 1, payload: { version: 0 } },
+    { schemaVersion: 2, payload: { version: 1 } },
+  ])("rejects an invalid or mismatched event version envelope: %o", async ({ schemaVersion, payload }) => {
+    const connection = { execute: async () => [{ affectedRows: 1 }] };
+    const event = {
+      id: "01987056-0000-7000-8000-000000000010",
+      streamId: "01987056-0000-7000-8000-000000000011",
+      sequenceNumber: 1n,
+      eventType: "character.updated",
+      schemaVersion,
+      payload,
+      payloadDigest: new Uint8Array(32),
+      deliveryState: "pending" as const,
+      availableAt: new Date("2026-08-03T00:00:00.000Z"),
+      correlationId: "01987056-0000-7000-8000-000000000012",
+      createdAt: new Date("2026-08-03T00:00:00.000Z"),
+    };
+
+    await expect(appendOutboxEvent(connection as never, event)).rejects.toThrow(
+      "bridge_repository_invalid_record",
+    );
+  });
+
+  it("rejects a snapshot without a positive integer version envelope", async () => {
+    const connection = { execute: async () => [{ affectedRows: 1 }] };
+    await expect(
+      createBridgeSnapshot(connection as never, {
+        id: "01987056-0000-7000-8000-000000000020",
+        streamId: "01987056-0000-7000-8000-000000000021",
+        snapshotVersion: 1n,
+        payload: { version: 1.5 },
+        payloadDigest: new Uint8Array(32),
+        createdAt: new Date("2026-08-03T00:00:00.000Z"),
+      }),
+    ).rejects.toThrow("bridge_repository_invalid_record");
+  });
+
+  it("redacts SQL and connection data from mutation errors while retaining conflict classification", async () => {
+    const privateMessage = "ER_DUP_ENTRY mysql://private-user:private-password@db.example.test/veloria";
+    const connection = {
+      execute: async () => {
+        const error = new Error(privateMessage) as Error & { code: string };
+        error.code = "ER_DUP_ENTRY";
+        throw error;
+      },
+    };
+    const request = {
+      id: "01987056-0000-7000-8000-000000000000",
+      serverId: "01987056-0000-7000-8000-000000000001",
+      characterId: "01987056-0000-7000-8000-000000000002",
+      idempotencyKey: "synthetic-key",
+      requestDigest: "a".repeat(64),
+      actionType: "grant_reward",
+      actionVersion: 1,
+      state: "received" as const,
+      responseCode: null,
+      responsePayload: null,
+      amountMinor: null,
+      correlationId: "01987056-0000-7000-8000-000000000003",
+      createdAt: new Date("2026-08-03T00:00:00.000Z"),
+      updatedAt: new Date("2026-08-03T00:00:00.000Z"),
+    };
+
+    await expect(createActionRequest(connection as never, request)).rejects.toThrow(
+      "bridge_repository_conflict",
+    );
+    await expect(createActionRequest(connection as never, request)).rejects.not.toThrow(privateMessage);
   });
 });

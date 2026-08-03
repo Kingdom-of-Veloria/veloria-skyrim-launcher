@@ -1,4 +1,5 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
 
 export type ActionRequestState = "received" | "processing" | "completed" | "rejected" | "failed";
 export type VersionedPayload = { version: number; [key: string]: unknown };
@@ -18,10 +19,6 @@ export interface ActionRequest {
   correlationId: string;
   createdAt: Date;
   updatedAt: Date;
-}
-
-function invalidRecord(): never {
-  throw new Error("bridge_repository_invalid_record");
 }
 
 function stringField(row: Record<string, unknown>, name: string, nullable = false): string | null {
@@ -79,7 +76,7 @@ function versionedPayload(value: unknown): VersionedPayload | null {
     ) {
       return invalidRecord();
     }
-    return parsed as VersionedPayload;
+    return requireVersionedPayload(parsed);
   } catch {
     return invalidRecord();
   }
@@ -120,6 +117,7 @@ export async function findActionRequest(
   connection: PoolConnection,
   actionRequestId: string,
 ): Promise<ActionRequest | null> {
+  connection = redactedConnection(connection);
   try {
     const [rows] = await connection.execute<RowDataPacket[]>(
       `SELECT id, server_id, character_id, idempotency_key, HEX(request_digest) AS request_digest,
@@ -142,6 +140,10 @@ export async function createActionRequest(
   connection: PoolConnection,
   request: ActionRequest,
 ): Promise<ActionRequest> {
+  connection = redactedConnection(connection);
+  if (request.responsePayload !== null) {
+    requireVersionedPayload(request.responsePayload);
+  }
   await connection.execute(
     `INSERT INTO action_requests (
       id, server_id, character_id, idempotency_key, request_digest, action_type, action_version,
@@ -174,6 +176,8 @@ export async function completeActionRequest(
   responsePayload: VersionedPayload,
   completedAt: Date,
 ): Promise<void> {
+  connection = redactedConnection(connection);
+  requireVersionedPayload(responsePayload);
   await connection.execute(
     `UPDATE action_requests
      SET state = 'completed', response_code = ?, response_payload = ?, updated_at = ?

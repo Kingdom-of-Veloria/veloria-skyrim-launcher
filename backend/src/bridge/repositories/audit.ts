@@ -1,4 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
+import { redactedConnection } from "./boundary.js";
 
 export interface GameplayAuditRecord {
   id: string;
@@ -19,6 +20,7 @@ export async function recordGameplayAudit(
   connection: PoolConnection,
   audit: GameplayAuditRecord,
 ): Promise<GameplayAuditRecord> {
+  connection = redactedConnection(connection);
   await connection.execute(
     `INSERT INTO gameplay_audit (
       id, server_id, account_id, character_id, action_type, aggregate_type, aggregate_id,

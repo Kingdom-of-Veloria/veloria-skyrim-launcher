@@ -1,4 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
+import { redactedConnection } from "./boundary.js";
 
 export interface SecurityNonce {
   id: string;
@@ -12,6 +13,7 @@ export async function createSecurityNonce(
   connection: PoolConnection,
   nonce: SecurityNonce,
 ): Promise<SecurityNonce> {
+  connection = redactedConnection(connection);
   try {
     await connection.execute(
       `INSERT INTO security_nonces (id, server_id, nonce_digest, expires_at, created_at)
@@ -25,14 +27,13 @@ export async function createSecurityNonce(
       ],
     );
     return nonce;
-  } catch {
-    throw new Error("bridge_repository_conflict");
-  }
+  } catch (error) { throw error; }
 }
 
 export async function pruneExpiredSecurityNonces(
   connection: PoolConnection,
   expiredBefore: Date,
 ): Promise<void> {
+  connection = redactedConnection(connection);
   await connection.execute("DELETE FROM security_nonces WHERE expires_at < ?", [expiredBefore]);
 }

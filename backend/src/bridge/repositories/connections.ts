@@ -1,4 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
+import { redactedConnection } from "./boundary.js";
 
 export type GameConnectionState = "active" | "closed" | "expired";
 
@@ -20,6 +21,7 @@ export async function createGameConnection(
   connection: PoolConnection,
   gameConnection: GameConnection,
 ): Promise<GameConnection> {
+  connection = redactedConnection(connection);
   await connection.execute(
     `INSERT INTO game_connections (
       id, server_id, account_id, character_id, game_ticket_id, actor_reference, state, version,
@@ -47,6 +49,7 @@ export async function closeGameConnection(
   connectionId: string,
   closedAt: Date,
 ): Promise<void> {
+  connection = redactedConnection(connection);
   await connection.execute(
     "UPDATE game_connections SET state = 'closed', closed_at = ?, version = version + 1 WHERE id = ? AND state = 'active'",
     [closedAt, connectionId],

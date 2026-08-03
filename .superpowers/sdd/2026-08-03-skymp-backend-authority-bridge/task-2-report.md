@@ -4,7 +4,8 @@
 
 - Status: complete.
 - Base commit: `b8c8bbae4c57053e4c0f3e89a18c8e4e92246aa2`.
-- Final commit: `HEAD` at the `feat: add SkyMP bridge persistence` commit. The report is included in that commit, so `HEAD` is used instead of a self-referential immutable hash.
+- Baseline implementation commit: `ccdca830a416b6bbf7e81914aad9b562f49a05ca` (`feat: add SkyMP bridge persistence`).
+- Final commit: `HEAD` at the accompanying `fix: harden SkyMP bridge persistence` commit. `HEAD` avoids a self-referential immutable hash while keeping the report in the reviewed fix range.
 
 ## Delivered files and interfaces
 
@@ -39,3 +40,13 @@
 
 - This repository snapshot does not include the predecessor `001_unified_accounts.sql`; the disposable test creates minimal synthetic `accounts`, `characters`, and `game_tickets` tables with matching ASCII-binary UUID FKs. Deployment must apply the bridge migration only after the account migration establishes the same UUID representation.
 - The workspace default Node is 24, which pnpm rejects for this Node 22-only project. Verification used a temporary official Node 22.20.0 binary and direct local Vitest/TypeScript entrypoints; the temporary runtime was removed after verification.
+
+## Fix round 1 evidence
+
+- Added canonical lowercase ASCII UUID `CHECK` constraints for every bridge UUID identifier and UUID foreign-key column. Bounded non-UUID values remain intentionally unconstrained by UUID format: actor references, lease names/owners, public names, state, and key-version metadata retain their own bounded column types.
+- Added fail-closed version-envelope checks for action responses, outbox events, and snapshots. MariaDB `CHECK` expressions use `COALESCE(..., 0)` because a missing JSON path otherwise evaluates to `UNKNOWN`; outbox payload versions must also equal the positive integer `schema_version`.
+- Added `BridgeRepositoryError` with safe `conflict`, `invalid_record`, and `unavailable` codes. A connection proxy redacts raw `mysql2` failures for every Task 2 repository method while retaining duplicate-key conflict classification for later idempotency work.
+- Reworked first lease acquisition to a single `INSERT ... ON DUPLICATE KEY UPDATE` ownership transition, followed by a typed ownership read. Two concurrent MariaDB transactions produce exactly one winner without a raw duplicate-key error.
+- Expanded the disposable MariaDB 11.4 suite to assert all required bridge foreign keys exactly, UUID constraint coverage and rejection, JSON/state CHECK rejection, UTF-8/InnoDB/index rules, lease name/owner/expiry, snapshot uniqueness/digest, non-UTC-session `DATETIME` stability, and concurrent lease acquisition.
+- Fresh verification: official Node `v22.20.0` ran 16 focused tests (12 repository-boundary plus 4 MariaDB integration) with zero failures; `tsc -p tsconfig.json` and `git diff --check` passed. Docker resources were disposable and automatically stopped; no production connection or secret was used.
+- Dependency gate remains: predecessor account tables are synthetic test parents with ASCII-binary UUID IDs. This Task 2 migration must follow account migration 001 that establishes the same representation; no account migration was defined or changed.

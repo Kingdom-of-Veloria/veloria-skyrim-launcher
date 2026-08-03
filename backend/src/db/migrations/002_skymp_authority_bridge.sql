@@ -182,3 +182,52 @@ CREATE TABLE gameplay_audit (
   CONSTRAINT fk_gameplay_audit_character FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE RESTRICT,
   CONSTRAINT chk_gameplay_audit_outcome CHECK (outcome IN ('accepted', 'rejected', 'failed'))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+ALTER TABLE game_connections
+  ADD CONSTRAINT chk_game_connections_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_game_connections_server_id_uuid CHECK (server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_game_connections_account_id_uuid CHECK (account_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_game_connections_character_id_uuid CHECK (character_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_game_connections_ticket_id_uuid CHECK (game_ticket_id IS NULL OR game_ticket_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+
+ALTER TABLE action_requests
+  ADD CONSTRAINT chk_action_requests_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_action_requests_server_id_uuid CHECK (server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_action_requests_character_id_uuid CHECK (character_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_action_requests_correlation_uuid CHECK (correlation_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_action_requests_response_version CHECK (response_payload IS NULL OR COALESCE(JSON_TYPE(JSON_EXTRACT(response_payload, '$.version')) = 'INTEGER' AND JSON_EXTRACT(response_payload, '$.version') >= 1, 0));
+
+ALTER TABLE character_event_streams
+  ADD CONSTRAINT chk_character_event_streams_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_character_event_streams_character_id_uuid CHECK (character_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+
+ALTER TABLE outbox_events
+  ADD CONSTRAINT chk_outbox_events_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_outbox_events_stream_id_uuid CHECK (stream_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_outbox_events_correlation_uuid CHECK (correlation_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_outbox_events_payload_version CHECK (COALESCE(JSON_TYPE(JSON_EXTRACT(payload, '$.version')) = 'INTEGER' AND JSON_EXTRACT(payload, '$.version') >= 1 AND JSON_EXTRACT(payload, '$.version') = schema_version, 0));
+
+ALTER TABLE event_consumer_cursors
+  ADD CONSTRAINT chk_event_consumer_cursors_server_id_uuid CHECK (server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_event_consumer_cursors_stream_id_uuid CHECK (stream_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+
+ALTER TABLE bridge_channel_credentials
+  ADD CONSTRAINT chk_bridge_channel_credentials_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_bridge_channel_credentials_server_id_uuid CHECK (server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+
+ALTER TABLE bridge_snapshots
+  ADD CONSTRAINT chk_bridge_snapshots_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_bridge_snapshots_stream_id_uuid CHECK (stream_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_bridge_snapshots_payload_version CHECK (COALESCE(JSON_TYPE(JSON_EXTRACT(payload, '$.version')) = 'INTEGER' AND JSON_EXTRACT(payload, '$.version') >= 1, 0));
+
+ALTER TABLE security_nonces
+  ADD CONSTRAINT chk_security_nonces_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_security_nonces_server_id_uuid CHECK (server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+
+ALTER TABLE gameplay_audit
+  ADD CONSTRAINT chk_gameplay_audit_id_uuid CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_gameplay_audit_server_id_uuid CHECK (server_id IS NULL OR server_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_gameplay_audit_account_id_uuid CHECK (account_id IS NULL OR account_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_gameplay_audit_character_id_uuid CHECK (character_id IS NULL OR character_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_gameplay_audit_aggregate_id_uuid CHECK (aggregate_id IS NULL OR aggregate_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
+  ADD CONSTRAINT chk_gameplay_audit_correlation_uuid CHECK (correlation_id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
