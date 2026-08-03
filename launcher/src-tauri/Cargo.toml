@@ -3,7 +3,7 @@ name = "veloria-launcher"
 version = "0.2.0"
 description = "Kingdoms of Veloria launcher integrity foundation"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.77.2"
 build = "build.rs"
 
 [lib]
@@ -25,6 +25,8 @@ sha2 = "0.10"
 thiserror = "2"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-process = "2.3.1"
+tauri-plugin-updater = "2.10.1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "time"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }

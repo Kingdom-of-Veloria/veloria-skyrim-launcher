@@ -18,6 +18,8 @@ pub fn run() {
             commands::development_trust_policy(),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             commands::login,
             commands::restore_session,

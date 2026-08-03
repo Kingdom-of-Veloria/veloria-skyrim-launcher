@@ -1,4 +1,5 @@
-import type { DownloadEvent } from "@tauri-apps/plugin-updater";
+import { check, type DownloadEvent } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
 import type { UpdateAdapter, UpdateGateState } from "./types";
 
@@ -13,6 +14,13 @@ export interface UpdateDependencies {
 }
 
 const blockedMessage = "Update check failed — Retry";
+
+export function createTauriUpdateAdapter(): UpdateAdapter {
+  return createUpdateAdapter({
+    check: () => check({ timeout: 10_000 }),
+    relaunch,
+  });
+}
 
 export function createUpdateAdapter(dependencies: UpdateDependencies): UpdateAdapter {
   return {

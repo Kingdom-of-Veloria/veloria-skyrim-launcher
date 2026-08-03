@@ -1,8 +1,49 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createUpdateAdapter } from "./updater";
+const tauriUpdater = vi.hoisted(() => ({
+  check: vi.fn(),
+}));
+
+const tauriProcess = vi.hoisted(() => ({
+  relaunch: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/plugin-updater", () => tauriUpdater);
+vi.mock("@tauri-apps/plugin-process", () => tauriProcess);
+
+import { createTauriUpdateAdapter, createUpdateAdapter } from "./updater";
 
 describe("mandatory update coordinator", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("uses the official fixed-timeout Tauri check through the mandatory gate", async () => {
+    const states: unknown[] = [];
+    tauriUpdater.check.mockResolvedValueOnce(null);
+    const adapter = createTauriUpdateAdapter();
+
+    await expect(adapter.run((state) => states.push(state))).resolves.toBe("current");
+
+    expect(states).toEqual([{ kind: "checking" }, { kind: "current" }]);
+    expect(tauriUpdater.check).toHaveBeenCalledWith({ timeout: 10_000 });
+    expect(tauriProcess.relaunch).not.toHaveBeenCalled();
+  });
+
+  it("uses the official Tauri relaunch after installing a detected update", async () => {
+    const downloadAndInstall = vi.fn(async (onEvent: (event: { event: "Finished" }) => void) => {
+      onEvent({ event: "Finished" });
+    });
+    tauriUpdater.check.mockResolvedValueOnce({ version: "0.2.1", downloadAndInstall });
+    const adapter = createTauriUpdateAdapter();
+
+    await expect(adapter.run(() => undefined)).resolves.toBe("relaunching");
+
+    expect(tauriUpdater.check).toHaveBeenCalledWith({ timeout: 10_000 });
+    expect(downloadAndInstall).toHaveBeenCalledOnce();
+    expect(tauriProcess.relaunch).toHaveBeenCalledOnce();
+  });
+
   it("reports current when no update is available", async () => {
     const states: unknown[] = [];
     const adapter = createUpdateAdapter({
