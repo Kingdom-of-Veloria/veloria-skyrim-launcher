@@ -352,8 +352,6 @@ pub fn select_game_directory(
 #[tauri::command]
 pub async fn verify_installation(
     installation_id: String,
-    manifest_bytes: Vec<u8>,
-    signature_bytes: Vec<u8>,
     progress: Channel<ProgressEvent>,
     state: State<'_, LauncherState>,
 ) -> Result<VerificationSummary, CommandError> {
@@ -362,14 +360,18 @@ pub async fn verify_installation(
     let sequencer = ProgressSequencer::new();
     let installation = state.installation_path(installation_id)?;
     send_progress(&progress, sequencer.next(ProgressStage::Scanning, 0, 1))?;
-    let manifest =
-        verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, Utc::now())
-            .map_err(|_| {
-                CommandError::safe(
-                    CommandErrorCode::ManifestRejected,
-                    "The signed launcher manifest was rejected.",
-                )
-            })?;
+    let manifest = verify_and_parse_manifest(
+        include_bytes!("../../public/manifest-v2.json"),
+        include_bytes!("../../public/manifest-v2.sig"),
+        &state.trust,
+        Utc::now(),
+    )
+    .map_err(|_| {
+        CommandError::safe(
+            CommandErrorCode::ManifestRejected,
+            "The signed launcher manifest was rejected.",
+        )
+    })?;
     send_progress(&progress, sequencer.next(ProgressStage::Hashing, 0, 1))?;
     let report = verify_managed_assets(&installation, &manifest.assets).map_err(|_| {
         CommandError::safe(

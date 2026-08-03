@@ -38,19 +38,10 @@ export function createTauriBridge(): LauncherBridge {
   return {
     selectGameDirectory: () => invoke("select_game_directory"),
     verifyInstallation: async (installationId, onProgress) => {
-      const [manifestResponse, signatureResponse] = await Promise.all([
-        fetch("/manifest-v2.json", { cache: "no-store" }),
-        fetch("/manifest-v2.sig", { cache: "no-store" }),
-      ]);
-      if (!manifestResponse.ok || !signatureResponse.ok) {
-        throw new Error("Signed launcher data is unavailable in this development build.");
-      }
       const progress = new Channel<ProgressEvent>();
       progress.onmessage = onProgress;
       return invoke("verify_installation", {
         installationId,
-        manifestBytes: Array.from(new Uint8Array(await manifestResponse.arrayBuffer())),
-        signatureBytes: Array.from(new Uint8Array(await signatureResponse.arrayBuffer())),
         progress,
       });
     },

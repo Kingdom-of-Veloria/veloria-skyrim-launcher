@@ -1,6 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { renderLauncher, type LauncherBridge } from "./main";
+const { invokeMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class<T> {
+    onmessage?: (message: T) => void;
+  },
+  invoke: invokeMock,
+}));
+
+import { createTauriBridge, renderLauncher, type LauncherBridge } from "./main";
 import type { ProgressEvent, VerificationSummary } from "./types";
 
 const validSummary: VerificationSummary = {
@@ -51,6 +62,21 @@ async function click(label: string): Promise<void> {
 describe("launcher interface", () => {
   beforeEach(() => {
     document.body.innerHTML = '<main id="app"></main>';
+    invokeMock.mockReset();
+  });
+
+  it("asks the native backend to verify the bundled signed manifest without fetching", async () => {
+    invokeMock.mockResolvedValue(validSummary);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    await createTauriBridge().verifyInstallation("installation-1", () => undefined);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith(
+      "verify_installation",
+      expect.objectContaining({ installationId: "installation-1" }),
+    );
+    fetchSpy.mockRestore();
   });
 
   it("keeps Verify and Play disabled until an installation is selected", () => {
