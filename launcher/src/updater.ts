@@ -17,9 +17,8 @@ const blockedMessage = "Update check failed — Retry";
 export function createUpdateAdapter(dependencies: UpdateDependencies): UpdateAdapter {
   return {
     async run(onState: (state: UpdateGateState) => void): Promise<"current" | "relaunching"> {
-      onState({ kind: "checking" });
-
       try {
+        onState({ kind: "checking" });
         const update = await dependencies.check();
         if (!update) {
           onState({ kind: "current" });
@@ -54,7 +53,11 @@ export function createUpdateAdapter(dependencies: UpdateDependencies): UpdateAda
         await dependencies.relaunch();
         return "relaunching";
       } catch {
-        onState({ kind: "blocked", message: blockedMessage });
+        try {
+          onState({ kind: "blocked", message: blockedMessage });
+        } catch {
+          // A failing observer must not replace the standardized gate error.
+        }
         throw new Error("update gate blocked");
       }
     },

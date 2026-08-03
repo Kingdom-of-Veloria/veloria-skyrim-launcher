@@ -64,4 +64,47 @@ describe("mandatory update coordinator", () => {
     expect(JSON.stringify(states)).not.toContain("secret-token");
     expect(JSON.stringify(states)).not.toContain("updates.example.test");
   });
+
+  it("fails closed when the initial state listener throws", async () => {
+    const states: unknown[] = [];
+    const adapter = createUpdateAdapter({
+      check: async () => null,
+      relaunch: async () => undefined,
+    });
+
+    const error = await adapter
+      .run((state) => {
+        states.push(state);
+        if (state.kind === "checking") {
+          throw new Error("listener-secret-token");
+        }
+      })
+      .catch((cause: unknown) => cause);
+
+    expect(error).toMatchObject({ message: "update gate blocked" });
+    expect(String(error)).not.toContain("listener-secret-token");
+    expect(states).toEqual([
+      { kind: "checking" },
+      { kind: "blocked", message: "Update check failed — Retry" },
+    ]);
+  });
+
+  it("keeps the standardized rejection when a listener also rejects the blocked state", async () => {
+    let notifications = 0;
+    const adapter = createUpdateAdapter({
+      check: async () => null,
+      relaunch: async () => undefined,
+    });
+
+    const error = await adapter
+      .run(() => {
+        notifications += 1;
+        throw new Error("listener-secret-token");
+      })
+      .catch((cause: unknown) => cause);
+
+    expect(error).toMatchObject({ message: "update gate blocked" });
+    expect(String(error)).not.toContain("listener-secret-token");
+    expect(notifications).toBe(2);
+  });
 });
