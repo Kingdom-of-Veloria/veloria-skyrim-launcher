@@ -1,0 +1,61 @@
+import type { FastifyPluginAsync } from "fastify";
+import type { BridgeClock } from "../bridge/types.js";
+import type { RedisStore } from "../redis/redis-store.js";
+import {
+  SkyMpAuthenticationError,
+  type AuthenticatedSkyMpServer,
+  type SkyMpServerMetadataProvider,
+  verifySkyMpRequest,
+} from "../bridge/security/hmac.js";
+import type { ServerKeyProvider } from "../bridge/security/server-keys.js";
+
+export interface SkyMpAuthPluginOptions {
+  serverKeys: ServerKeyProvider;
+  servers: SkyMpServerMetadataProvider;
+  redis: RedisStore;
+  clock: BridgeClock;
+}
+
+declare module "fastify" {
+  interface FastifyContextConfig {
+    skyMpAuthenticated?: boolean;
+  }
+  interface FastifyRequest {
+    readonly skyMpServer?: AuthenticatedSkyMpServer;
+  }
+}
+
+export const skyMpAuthPlugin: FastifyPluginAsync<SkyMpAuthPluginOptions> = async (fastify, options) => {
+  fastify.addHook("preValidation", async (request, reply) => {
+    if (request.routeOptions.config.skyMpAuthenticated !== true) return;
+    try {
+      const authenticated = await verifySkyMpRequest({
+        method: request.method,
+        target: request.raw.url ?? request.url,
+        rawBody: request.rawBody ?? Buffer.alloc(0),
+        headers: request.headers,
+        rawHeaders: request.raw.rawHeaders,
+        clock: options.clock,
+        redis: options.redis,
+        serverKeys: options.serverKeys,
+        servers: options.servers,
+      });
+      Object.defineProperty(request, "skyMpServer", {
+        value: authenticated,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    } catch (error) {
+      if (!(error instanceof SkyMpAuthenticationError)) {
+        return reply.code(401).send({ code: "skymp_auth_failed" });
+      }
+      return reply.code(error.code === "authentication_unavailable" ? 503 : 401).send({
+        code: "skymp_auth_failed",
+      });
+    }
+  });
+};
+
+Object.defineProperty(skyMpAuthPlugin, Symbol.for("skip-override"), { value: true });
+Object.defineProperty(skyMpAuthPlugin, Symbol.for("fastify.display-name"), { value: "kov-skymp-auth" });

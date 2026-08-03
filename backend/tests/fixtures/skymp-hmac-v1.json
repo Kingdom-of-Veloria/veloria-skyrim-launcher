@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "secretBase64Url": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY",
+  "vectors": [
+    {
+      "name": "empty-body",
+      "method": "POST",
+      "normalizedTarget": "/internal/bridge/v1/admit",
+      "bodyUtf8": "",
+      "bodyBase64": "",
+      "bodySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "timestamp": "1785715200",
+      "nonce": "empty-nonce-0123456789abcdef",
+      "serverId": "01989bf2-0000-7000-8000-000000000001",
+      "keyVersion": "v1",
+      "canonical": "KOV-HMAC-V1\nPOST\n/internal/bridge/v1/admit\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n1785715200\nempty-nonce-0123456789abcdef\n01989bf2-0000-7000-8000-000000000001\nv1",
+      "signature": "zouolpWThY89ufiQgA20tgyGTOZrf_JR8x7gSdb-S_4"
+    },
+    {
+      "name": "utf8-repeated-percent",
+      "method": "PATCH",
+      "normalizedTarget": "/internal/bridge/v1/action/%7E?escaped=%2F&plus=a+b&tag=a&tag=b",
+      "bodyUtf8": "{\"message\":\"Velória ⚔\",\"count\":2}",
+      "bodyBase64": "eyJtZXNzYWdlIjoiVmVsw7NyaWEg4pqUIiwiY291bnQiOjJ9",
+      "bodySha256": "e770b6c52c8bd0400645b262044ed0b2e58fd975cd2c990db4ace1e83414a577",
+      "timestamp": "1785715215",
+      "nonce": "utf8-nonce-0123456789abcdef",
+      "serverId": "01989bf2-0000-7000-8000-000000000001",
+      "keyVersion": "v1",
+      "canonical": "KOV-HMAC-V1\nPATCH\n/internal/bridge/v1/action/%7E?escaped=%2F&plus=a+b&tag=a&tag=b\ne770b6c52c8bd0400645b262044ed0b2e58fd975cd2c990db4ace1e83414a577\n1785715215\nutf8-nonce-0123456789abcdef\n01989bf2-0000-7000-8000-000000000001\nv1",
+      "signature": "pLB-mptV8Y2RCLj_60mva5nZxMha5JjMcUaJTUzBA6Y"
+    },
+    {
+      "name": "reordered-json-bytes",
+      "method": "PATCH",
+      "normalizedTarget": "/internal/bridge/v1/action/%7E?escaped=%2F&plus=a+b&tag=a&tag=b",
+      "bodyUtf8": "{\"count\":2,\"message\":\"Velória ⚔\"}",
+      "bodyBase64": "eyJjb3VudCI6MiwibWVzc2FnZSI6IlZlbMOzcmlhIOKalCJ9",
+      "bodySha256": "c068a4aa6f698b53398379b600db3853594d85b78af3d313314fe350514abb6f",
+      "timestamp": "1785715215",
+      "nonce": "reordered-nonce-0123456789abcdef",
+      "serverId": "01989bf2-0000-7000-8000-000000000001",
+      "keyVersion": "v1",
+      "canonical": "KOV-HMAC-V1\nPATCH\n/internal/bridge/v1/action/%7E?escaped=%2F&plus=a+b&tag=a&tag=b\nc068a4aa6f698b53398379b600db3853594d85b78af3d313314fe350514abb6f\n1785715215\nreordered-nonce-0123456789abcdef\n01989bf2-0000-7000-8000-000000000001\nv1",
+      "signature": "7lJG6SgLT7UwPSFD992wuB7MGYFBfvIvtA5lfwJwa8k"
+    }
+  ]
+}

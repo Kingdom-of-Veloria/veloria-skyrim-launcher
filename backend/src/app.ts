@@ -2,6 +2,10 @@ import { randomBytes } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import { v7 as uuidV7 } from "uuid";
 import type { BridgeClock, BridgeRandom } from "./bridge/types.js";
+import type { SkyMpServerMetadataProvider } from "./bridge/security/hmac.js";
+import type { ServerKeyProvider } from "./bridge/security/server-keys.js";
+import { rawBodyDigestPlugin } from "./plugins/raw-body-digest.js";
+import { skyMpAuthPlugin } from "./plugins/skymp-auth.js";
 import { healthRoute } from "./routes/health.js";
 import type { RedisStore } from "./redis/redis-store.js";
 
@@ -20,6 +24,10 @@ declare module "fastify" {
 export interface BuildAppOptions {
   mode: "development" | "production" | "test";
   dependencies?: Partial<BridgeDependencies>;
+  skyMpAuthentication?: {
+    serverKeys: ServerKeyProvider;
+    servers: SkyMpServerMetadataProvider;
+  };
 }
 
 class InMemoryRedisStore implements RedisStore {
@@ -109,6 +117,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.addHook("onClose", async () => {
     await dependencies.redis.close();
   });
+  await app.register(rawBodyDigestPlugin);
+  if (options.skyMpAuthentication) {
+    await app.register(skyMpAuthPlugin, {
+      ...options.skyMpAuthentication,
+      redis: dependencies.redis,
+      clock: dependencies.clock,
+    });
+  }
   await app.register(healthRoute);
   await app.ready();
   return app;
