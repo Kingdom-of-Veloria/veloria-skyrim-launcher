@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
 
 const tableNames = ["accounts", "account_sessions", "characters", "game_tickets"];
@@ -6,6 +8,13 @@ const tableNames = ["accounts", "account_sessions", "characters", "game_tickets"
 function fail() {
   console.error("database_connectivity_preflight_failed");
   process.exitCode = 1;
+}
+
+export function verifyTlsConnection(connection) {
+  const socket = connection?.connection?.stream;
+  if (!socket?.encrypted || socket.authorized !== true) {
+    throw new Error("tls_not_verified");
+  }
 }
 
 async function connectionOptions(databaseUrl) {
@@ -55,9 +64,7 @@ async function run() {
   try {
     connection = await mysql.createConnection(await connectionOptions(databaseUrl));
 
-    if (!connection.stream.encrypted || connection.stream.authorized !== true) {
-      throw new Error("tls_not_verified");
-    }
+    verifyTlsConnection(connection);
 
     const [[version]] = await connection.query("SELECT VERSION() AS serverVersion");
     const [[database]] = await connection.query("SELECT DATABASE() AS databaseName");
@@ -94,4 +101,7 @@ async function run() {
   }
 }
 
-await run();
+const entryPoint = process.argv[1];
+if (entryPoint && pathToFileURL(resolve(entryPoint)).href === import.meta.url) {
+  await run();
+}
