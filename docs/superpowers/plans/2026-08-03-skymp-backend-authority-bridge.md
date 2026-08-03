@@ -64,7 +64,7 @@
 
 - [ ] **Step 1: Write failing production-configuration tests**
 
-  Test that production requires `REDIS_URL`, `SKYMP_CHANNEL_SECRET`, `SKYMP_SERVER_KEYS_FILE`, `SKYMP_HMAC_CLOCK_SKEW_SECONDS`, and `SKYMP_NONCE_TTL_SECONDS`; rejects unknown `NODE_ENV`; requires integer windows of 30 and 120 seconds respectively; and never includes secret values or file contents in thrown errors.
+  Test that production requires `REDIS_URL`, `SKYMP_CHANNEL_KEYS_FILE`, `SKYMP_SERVER_KEYS_FILE`, `SKYMP_HMAC_CLOCK_SKEW_SECONDS`, and `SKYMP_NONCE_TTL_SECONDS`; rejects unknown `NODE_ENV`; requires integer windows of 30 and 120 seconds respectively; and never includes secret values or file contents in thrown errors.
 
   ```ts
   expect(() => loadConfig(productionEnv({ REDIS_URL: "" }))).toThrow("configuration_invalid");
@@ -117,7 +117,7 @@
 
 - [ ] **Step 5: Implement fail-closed configuration**
 
-  Extend `AppConfig` with a `bridge` object. Production accepts exactly 30 seconds of HMAC clock skew, a 120-second nonce TTL, an exact `rediss://` Redis URL, and an absolute `SKYMP_SERVER_KEYS_FILE` path outside the repository. The key file maps each enabled `server_id` to current and optional next versioned base64url secrets of at least 32 random bytes. Non-production may use `redis://127.0.0.1` and a synthetic fixture key provider only when explicitly configured.
+  Extend `AppConfig` with a `bridge` object. Production accepts exactly 30 seconds of HMAC clock skew, a 120-second nonce TTL, an exact `rediss://` Redis URL, and absolute `SKYMP_SERVER_KEYS_FILE` and `SKYMP_CHANNEL_KEYS_FILE` paths outside the repository. The server-key file maps each enabled `server_id` to current and optional next versioned base64url secrets of at least 32 random bytes. The channel-key file contains current and optional next versioned event-MAC secrets of at least 32 random bytes, supporting overlapping zero-downtime verification while only the current version signs new events. Non-production may use `redis://127.0.0.1` and synthetic fixture key providers only when explicitly configured.
 
 - [ ] **Step 6: Verify boundaries**
 
