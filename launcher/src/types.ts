@@ -61,3 +61,7 @@ export interface AccountSession {
   approvedCharacter: boolean;
   refreshExpiresAt: string;
 }
+
+export interface LaunchReceipt {
+  launched: boolean;
+}

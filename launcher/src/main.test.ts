@@ -58,6 +58,7 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     })),
     verifyInstallation: vi.fn(async () => validSummary),
     repairInstallation: vi.fn(async () => validSummary),
+    launchGame: vi.fn(async () => ({ launched: true })),
     ...overrides,
   };
 }
@@ -286,7 +287,7 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="progress-stage"]')).toBeNull();
   });
 
-  it("repairs eligible files and only then unlocks the non-launching Play control", async () => {
+  it("repairs eligible files and launches through the native ticket handoff", async () => {
     const broken: VerificationSummary = {
       ...validSummary,
       report: {
@@ -308,9 +309,15 @@ describe("launcher interface", () => {
     const play = document.querySelector('[data-action="play"]') as HTMLButtonElement;
     expect(play.disabled).toBe(false);
     play.click();
-    expect(document.querySelector('[role="status"]')?.textContent).toContain(
-      "Game launching is not enabled in this build.",
-    );
-    expect(Object.hasOwn(bridge, "launchGame")).toBe(false);
+    await vi.waitFor(() => {
+      expect(bridge.launchGame).toHaveBeenCalledWith(
+        "session-1",
+        "installation-1",
+        "verification-1",
+      );
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector('[role="status"]')?.textContent).toContain("Skyrim started");
+    });
   });
 });

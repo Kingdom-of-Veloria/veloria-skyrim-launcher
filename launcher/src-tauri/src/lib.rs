@@ -1,10 +1,13 @@
 pub mod auth;
 pub mod commands;
 pub mod credentials;
+pub mod handoff;
+pub mod launch;
 pub mod manifest;
 pub mod paths;
 pub mod readiness;
 pub mod repair;
+pub mod ticket;
 pub mod verifier;
 
 pub const APP_IDENTIFIER: &str = "com.kingdomsofveloria.launcher";
@@ -23,6 +26,7 @@ pub fn run() {
             commands::select_game_directory,
             commands::verify_installation,
             commands::repair_installation,
+            commands::launch_game,
             commands::get_operation_status,
         ])
         .run(tauri::generate_context!())

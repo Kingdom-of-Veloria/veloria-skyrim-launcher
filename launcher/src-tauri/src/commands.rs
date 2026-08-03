@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,9 +17,12 @@ use zeroize::Zeroize;
 
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
+use crate::handoff::create_ticket_handoff;
+use crate::launch::resolve_skse_launch_target;
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::readiness::{evaluate_client_readiness, ClientReadiness};
 use crate::repair::{build_download_client, repair_asset, DownloadPolicy, RepairRequest};
+use crate::ticket::TicketClient;
 use crate::verifier::{verify_managed_assets, IntegrityStatus, VerificationReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,6 +44,8 @@ pub enum CommandErrorCode {
     SessionExpired,
     SecureStorageUnavailable,
     StateUnavailable,
+    LaunchNotAllowed,
+    LaunchFailed,
 }
 
 #[derive(Debug, thiserror::Error, Serialize)]
@@ -156,6 +162,7 @@ pub struct LauncherState {
     operations: Mutex<HashMap<Uuid, OperationStatus>>,
     operation_active: AtomicBool,
     auth: AuthClient,
+    tickets: TicketClient,
     credentials: Arc<dyn CredentialVault>,
     sessions: Mutex<HashMap<Uuid, SessionRecord>>,
 }
@@ -187,6 +194,7 @@ impl LauncherState {
             operations: Mutex::new(HashMap::new()),
             operation_active: AtomicBool::new(false),
             auth,
+            tickets: TicketClient::production().expect("fixed production ticket client must build"),
             credentials,
             sessions: Mutex::new(HashMap::new()),
         }
@@ -478,6 +486,11 @@ pub struct VerificationSummary {
     pub readiness: ClientReadiness,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LaunchReceipt {
+    pub launched: bool,
+}
+
 pub fn development_trust_policy() -> TrustPolicy {
     const DEVELOPMENT_PUBLIC_KEY: [u8; 32] = [
         0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
@@ -679,6 +692,72 @@ pub async fn repair_installation(
 }
 
 #[tauri::command]
+pub async fn launch_game(
+    session_id: String,
+    installation_id: String,
+    verification_id: String,
+    state: State<'_, LauncherState>,
+) -> Result<LaunchReceipt, CommandError> {
+    let session_id = parse_id(&session_id)?;
+    let installation_id = parse_id(&installation_id)?;
+    let verification_id = parse_id(&verification_id)?;
+    let now = Utc::now();
+    let session = state
+        .sessions
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(session_unknown)?;
+    if session.access_expires_at <= now || session.refresh_expires_at <= now {
+        return Err(session_expired());
+    }
+    if !session.account.whitelisted || !session.account.approved_character {
+        return Err(launch_not_allowed());
+    }
+
+    let installation = state.installation_path(installation_id)?;
+    let stored = stored_verification(&state, installation_id, verification_id, now)?;
+    let manifest = stored.manifest.ok_or_else(launch_not_allowed)?;
+    let readiness = evaluate_client_readiness(&installation, &manifest.assets, &stored.report);
+    if stored
+        .report
+        .components
+        .iter()
+        .any(|component| component.status != IntegrityStatus::Valid)
+        || !readiness.skse_ready
+        || !readiness.skymp_ready
+    {
+        return Err(launch_not_allowed());
+    }
+
+    let receipt = state
+        .tickets
+        .issue(
+            &manifest.authentication.ticket_endpoint,
+            &session.access_token,
+            now,
+        )
+        .await
+        .map_err(|_| launch_not_allowed())?;
+    if receipt.expires_at <= Utc::now() {
+        return Err(launch_not_allowed());
+    }
+    let handoff = create_ticket_handoff(&installation, receipt.ticket.expose())
+        .map_err(|_| launch_failed())?;
+    let executable = resolve_skse_launch_target(&installation).map_err(|_| launch_failed())?;
+    Command::new(executable)
+        .current_dir(&installation)
+        .spawn()
+        .map_err(|_| launch_failed())?;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(120));
+        drop(handoff);
+    });
+    Ok(LaunchReceipt { launched: true })
+}
+
+#[tauri::command]
 pub fn get_operation_status(
     operation_id: String,
     state: State<'_, LauncherState>,
@@ -785,6 +864,20 @@ fn session_expired() -> CommandError {
     CommandError::safe(
         CommandErrorCode::SessionExpired,
         "Your launcher session has expired. Sign in again.",
+    )
+}
+
+fn launch_not_allowed() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::LaunchNotAllowed,
+        "Your account, character, ticket, or verified client is not ready to play.",
+    )
+}
+
+fn launch_failed() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::LaunchFailed,
+        "The launcher could not safely start Skyrim through SKSE.",
     )
 }
 

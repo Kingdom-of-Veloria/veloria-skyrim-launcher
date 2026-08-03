@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import "./styles.css";
 import type {
   AccountSession,
+  LaunchReceipt,
   ProgressEvent,
   SelectedInstallation,
   VerificationSummary,
@@ -22,6 +23,11 @@ export interface LauncherBridge {
     verificationId: string,
     onProgress: (event: ProgressEvent) => void,
   ): Promise<VerificationSummary>;
+  launchGame(
+    sessionId: string,
+    installationId: string,
+    verificationId: string,
+  ): Promise<LaunchReceipt>;
 }
 
 interface LauncherView {
@@ -34,7 +40,7 @@ interface ViewState {
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   lastProgressSequence: number;
-  busy: "auth" | "select" | "verify" | "repair" | null;
+  busy: "auth" | "select" | "verify" | "repair" | "launch" | null;
   message: string;
   error: string;
 }
@@ -62,6 +68,11 @@ export function createTauriBridge(): LauncherBridge {
         progress,
       });
     },
+    launchGame: (sessionId, installationId, verificationId) => invoke("launch_game", {
+      sessionId,
+      installationId,
+      verificationId,
+    }),
   };
 }
 
@@ -285,9 +296,15 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
     });
     root.querySelector('[data-action="play"]')?.addEventListener("click", () => {
-      if (!allValid()) return;
-      state.message = "Game launching is not enabled in this build.";
-      paint();
+      if (!allValid() || !state.session || !state.installation || !state.verification) return;
+      void run("launch", async () => {
+        await bridge.launchGame(
+          state.session!.sessionId,
+          state.installation!.installationId,
+          state.verification!.verificationId,
+        );
+        state.message = "Skyrim started. Your one-time Veloria ticket will be removed automatically.";
+      });
     });
   };
 
