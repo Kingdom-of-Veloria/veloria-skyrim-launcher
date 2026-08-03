@@ -33,7 +33,18 @@ const validSummary: VerificationSummary = {
 };
 
 function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
+  const defaultSession = {
+    sessionId: "session-1",
+    username: "Dagmar",
+    role: "owner",
+    whitelisted: true,
+    approvedCharacter: true,
+    refreshExpiresAt: "2026-09-02T12:00:00Z",
+  };
   return {
+    restoreSession: vi.fn(async () => defaultSession),
+    login: vi.fn(async () => defaultSession),
+    logout: vi.fn(async () => undefined),
     selectGameDirectory: vi.fn(async () => ({
       installationId: "installation-1",
       skyrimRuntime: null,
@@ -63,6 +74,48 @@ describe("launcher interface", () => {
   beforeEach(() => {
     document.body.innerHTML = '<main id="app"></main>';
     invokeMock.mockReset();
+  });
+
+  it("signs in without retaining or rendering the password", async () => {
+    renderLauncher(
+      fakeBridge({ restoreSession: vi.fn(async () => null) }),
+      document.querySelector("#app")!,
+    );
+    const identity = document.querySelector('[data-field="identity"]') as HTMLInputElement;
+    const password = document.querySelector('[data-field="password"]') as HTMLInputElement;
+    identity.value = "Dagmar";
+    password.value = "a-secret-password";
+
+    await click("Sign in");
+
+    expect(document.body.textContent).toContain("Dagmar");
+    expect(document.body.textContent).toContain("Owner");
+    expect(document.body.textContent).not.toContain("a-secret-password");
+    expect(document.querySelector('[data-field="password"]')).toBeNull();
+  });
+
+  it("keeps Play locked when the account is not whitelisted or approved", async () => {
+    const login = vi.fn(async () => ({
+      sessionId: "session-1",
+      username: "PendingPlayer",
+      role: "player",
+      whitelisted: false,
+      approvedCharacter: false,
+      refreshExpiresAt: "2026-09-02T12:00:00Z",
+    }));
+    renderLauncher(
+      fakeBridge({ login, restoreSession: vi.fn(async () => null) }),
+      document.querySelector("#app")!,
+    );
+
+    (document.querySelector('[data-field="identity"]') as HTMLInputElement).value = "PendingPlayer";
+    (document.querySelector('[data-field="password"]') as HTMLInputElement).value = "safe-password";
+    await click("Sign in");
+    await click("Select Skyrim");
+    await click("Verify");
+
+    expect(document.body.textContent).toContain("Whitelist required");
+    expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("asks the native backend to verify the bundled signed manifest without fetching", async () => {

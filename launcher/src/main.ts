@@ -2,12 +2,16 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 import "./styles.css";
 import type {
+  AccountSession,
   ProgressEvent,
   SelectedInstallation,
   VerificationSummary,
 } from "./types";
 
 export interface LauncherBridge {
+  restoreSession(): Promise<AccountSession | null>;
+  login(identity: string, password: string, remember: boolean): Promise<AccountSession>;
+  logout(sessionId: string): Promise<void>;
   selectGameDirectory(): Promise<SelectedInstallation | null>;
   verifyInstallation(
     installationId: string,
@@ -25,17 +29,21 @@ interface LauncherView {
 }
 
 interface ViewState {
+  session: AccountSession | null;
   installation: SelectedInstallation | null;
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   lastProgressSequence: number;
-  busy: "select" | "verify" | "repair" | null;
+  busy: "auth" | "select" | "verify" | "repair" | null;
   message: string;
   error: string;
 }
 
 export function createTauriBridge(): LauncherBridge {
   return {
+    restoreSession: () => invoke("restore_session"),
+    login: (identity, password, remember) => invoke("login", { identity, password, remember }),
+    logout: (sessionId) => invoke("logout", { sessionId }),
     selectGameDirectory: () => invoke("select_game_directory"),
     verifyInstallation: async (installationId, onProgress) => {
       const progress = new Channel<ProgressEvent>();
@@ -60,6 +68,7 @@ export function createTauriBridge(): LauncherBridge {
 export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): LauncherView {
   let disposed = false;
   const state: ViewState = {
+    session: null,
     installation: null,
     verification: null,
     progress: null,
@@ -79,6 +88,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   const allValid = (): boolean =>
     Boolean(state.verification) &&
     state.verification!.report.components.every((component) => component.status === "valid");
+
+  const accountReady = (): boolean =>
+    Boolean(state.session?.whitelisted && state.session?.approvedCharacter);
 
   const hasRepairable = (): boolean =>
     Boolean(state.verification?.report.components.some(
@@ -113,6 +125,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     const totalCount = state.verification?.report.components.length ?? 0;
     const warnings = state.verification?.warnings ?? [];
     const ready = allValid();
+    const launchReady = ready && accountReady();
     const progressPercent = state.progress && state.progress.total > 0
       ? Math.min(100, Math.round((state.progress.completed / state.progress.total) * 100))
       : 0;
@@ -136,6 +149,28 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           </section>
 
           <section class="integrity-panel" aria-label="Integrity controls">
+            <div class="selection-row account-row">
+              ${state.session ? `
+                <div>
+                  <span class="field-label">Account</span>
+                  <strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong>
+                  <small>${state.session.whitelisted ? state.session.approvedCharacter ? "Account and character approved" : "Approved character required" : "Whitelist required"}</small>
+                </div>
+                <button class="button secondary" data-action="logout" type="button" ${state.busy ? "disabled" : ""}>Sign out</button>
+              ` : `
+                <form class="login-form" data-action="login">
+                  <div>
+                    <span class="field-label">Account sign in</span>
+                    <div class="login-fields">
+                      <input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" required>
+                      <input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" required>
+                    </div>
+                    <label class="remember"><input data-field="remember" type="checkbox" checked> Remember me securely for up to 30 days</label>
+                  </div>
+                  <button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button>
+                </form>
+              `}
+            </div>
             <div class="selection-row">
               <div>
                 <span class="field-label">Skyrim installation</span>
@@ -177,7 +212,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
             <div class="actions">
               <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Verify</button>
               <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair eligible files</button>
-              <button class="button play" data-action="play" type="button" ${!ready || state.busy ? "disabled" : ""}>Play</button>
+              <button class="button play" data-action="play" type="button" ${!launchReady || state.busy ? "disabled" : ""}>Play</button>
             </div>
 
             <p class="message" role="status" aria-live="polite">${escapeHtml(state.error || state.message)}</p>
@@ -195,6 +230,26 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.installation = selected;
         state.verification = null;
         state.message = "Installation selected. Verification is ready.";
+      });
+    });
+    root.querySelector('[data-action="login"]')?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const identity = (root.querySelector('[data-field="identity"]') as HTMLInputElement).value;
+      const passwordInput = root.querySelector('[data-field="password"]') as HTMLInputElement;
+      const password = passwordInput.value;
+      const remember = (root.querySelector('[data-field="remember"]') as HTMLInputElement).checked;
+      passwordInput.value = "";
+      void run("auth", async () => {
+        state.session = await bridge.login(identity, password, remember);
+        state.message = `Welcome, ${state.session.username}.`;
+      });
+    });
+    root.querySelector('[data-action="logout"]')?.addEventListener("click", () => {
+      if (!state.session) return;
+      void run("auth", async () => {
+        await bridge.logout(state.session!.sessionId);
+        state.session = null;
+        state.message = "Signed out securely.";
       });
     });
     root.querySelector('[data-action="verify"]')?.addEventListener("click", () => {
@@ -230,12 +285,26 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   };
 
   paint();
+  void bridge
+    .restoreSession()
+    .then((session) => {
+      if (!disposed && session) {
+        state.session = session;
+        state.message = `Welcome back, ${session.username}.`;
+        paint();
+      }
+    })
+    .catch(() => undefined);
   return {
     dispose: () => {
       disposed = true;
       root.replaceChildren();
     },
   };
+}
+
+function titleCase(value: string): string {
+  return value ? value[0].toUpperCase() + value.slice(1).toLowerCase() : "Player";
 }
 
 function stageLabel(stage: ProgressEvent["stage"]): string {

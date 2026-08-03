@@ -44,3 +44,12 @@ export interface ProgressEvent {
   completed: number;
   total: number;
 }
+
+export interface AccountSession {
+  sessionId: string;
+  username: string;
+  role: string;
+  whitelisted: boolean;
+  approvedCharacter: boolean;
+  refreshExpiresAt: string;
+}

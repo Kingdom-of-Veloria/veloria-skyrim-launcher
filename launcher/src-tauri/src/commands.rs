@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,7 +12,10 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
+use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
+use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::repair::{build_download_client, repair_asset, DownloadPolicy, RepairRequest};
 use crate::verifier::{verify_managed_assets, IntegrityStatus, VerificationReport};
@@ -31,6 +34,10 @@ pub enum CommandErrorCode {
     ManifestRejected,
     VerificationFailed,
     RepairFailed,
+    AuthenticationFailed,
+    SessionUnknown,
+    SessionExpired,
+    SecureStorageUnavailable,
     StateUnavailable,
 }
 
@@ -133,28 +140,63 @@ struct StoredVerification {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+struct SessionRecord {
+    access_token: crate::auth::AccessToken,
+    access_expires_at: DateTime<Utc>,
+    refresh_expires_at: DateTime<Utc>,
+    account: PublicAccount,
+}
+
 pub struct LauncherState {
     trust: TrustPolicy,
     installations: Mutex<HashMap<Uuid, InstallationRecord>>,
     verifications: Mutex<HashMap<Uuid, StoredVerification>>,
     operations: Mutex<HashMap<Uuid, OperationStatus>>,
     operation_active: AtomicBool,
+    auth: AuthClient,
+    credentials: Arc<dyn CredentialVault>,
+    sessions: Mutex<HashMap<Uuid, SessionRecord>>,
+}
+
+impl std::fmt::Debug for LauncherState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LauncherState([REDACTED])")
+    }
 }
 
 impl LauncherState {
     pub fn new(trust: TrustPolicy) -> Self {
+        Self::with_services(
+            trust,
+            AuthClient::production().expect("fixed production auth client must build"),
+            Arc::new(WindowsCredentialVault),
+        )
+    }
+
+    fn with_services(
+        trust: TrustPolicy,
+        auth: AuthClient,
+        credentials: Arc<dyn CredentialVault>,
+    ) -> Self {
         Self {
             trust,
             installations: Mutex::new(HashMap::new()),
             verifications: Mutex::new(HashMap::new()),
             operations: Mutex::new(HashMap::new()),
             operation_active: AtomicBool::new(false),
+            auth,
+            credentials,
+            sessions: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn for_test() -> Self {
-        Self::new(development_trust_policy())
+        Self::with_services(
+            development_trust_policy(),
+            AuthClient::production().expect("fixed production auth client must build"),
+            Arc::new(MemoryCredentialVault::default()),
+        )
     }
 
     pub fn register_installation_for_test(
@@ -281,6 +323,149 @@ impl LauncherState {
         }
         Ok(stored.report.clone())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSession {
+    pub session_id: String,
+    pub username: String,
+    pub role: String,
+    pub whitelisted: bool,
+    pub approved_character: bool,
+    pub refresh_expires_at: DateTime<Utc>,
+}
+
+fn store_session(
+    state: &LauncherState,
+    login: ParsedLogin,
+) -> Result<AccountSession, CommandError> {
+    let session_id = Uuid::new_v4();
+    let public = AccountSession {
+        session_id: session_id.to_string(),
+        username: login.account.username.clone(),
+        role: login.account.role.clone(),
+        whitelisted: login.account.whitelisted,
+        approved_character: login.account.approved_character,
+        refresh_expires_at: login.refresh_expires_at,
+    };
+    state
+        .sessions
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .insert(
+            session_id,
+            SessionRecord {
+                access_token: login.access_token,
+                access_expires_at: login.access_expires_at,
+                refresh_expires_at: login.refresh_expires_at,
+                account: login.account,
+            },
+        );
+    Ok(public)
+}
+
+#[tauri::command]
+pub async fn login(
+    identity: String,
+    mut password: String,
+    remember: bool,
+    state: State<'_, LauncherState>,
+) -> Result<AccountSession, CommandError> {
+    if identity.trim().is_empty()
+        || identity.len() > 320
+        || password.is_empty()
+        || password.len() > 1024
+    {
+        password.zeroize();
+        return Err(authentication_failed());
+    }
+    let result = state
+        .auth
+        .login(identity.trim(), &password, Utc::now())
+        .await;
+    password.zeroize();
+    let parsed = result.map_err(map_auth_error)?;
+    if remember {
+        state
+            .credentials
+            .store_refresh(&parsed.refresh_token)
+            .map_err(|_| secure_storage_unavailable())?;
+    } else {
+        state
+            .credentials
+            .delete_refresh()
+            .map_err(|_| secure_storage_unavailable())?;
+    }
+    store_session(&state, parsed)
+}
+
+#[tauri::command]
+pub async fn restore_session(
+    state: State<'_, LauncherState>,
+) -> Result<Option<AccountSession>, CommandError> {
+    let Some(refresh) = state
+        .credentials
+        .load_refresh()
+        .map_err(|_| secure_storage_unavailable())?
+    else {
+        return Ok(None);
+    };
+    match state.auth.refresh(&refresh, Utc::now()).await {
+        Ok(parsed) => {
+            state
+                .credentials
+                .store_refresh(&parsed.refresh_token)
+                .map_err(|_| secure_storage_unavailable())?;
+            store_session(&state, parsed).map(Some)
+        }
+        Err(error) => {
+            state
+                .credentials
+                .delete_refresh()
+                .map_err(|_| secure_storage_unavailable())?;
+            Err(map_auth_error(error))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn logout(session_id: String, state: State<'_, LauncherState>) -> Result<(), CommandError> {
+    let session_id = parse_id(&session_id)?;
+    state
+        .sessions
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .remove(&session_id);
+    state
+        .credentials
+        .delete_refresh()
+        .map_err(|_| secure_storage_unavailable())
+}
+
+#[tauri::command]
+pub fn get_account_readiness(
+    session_id: String,
+    state: State<'_, LauncherState>,
+) -> Result<AccountSession, CommandError> {
+    let session_id = parse_id(&session_id)?;
+    let sessions = state.sessions.lock().map_err(|_| state_unavailable())?;
+    let record = sessions.get(&session_id).ok_or_else(session_unknown)?;
+    let now = Utc::now();
+    if record.access_expires_at <= now
+        || record.refresh_expires_at <= now
+        || record.access_token.expose().is_empty()
+    {
+        return Err(session_expired());
+    }
+    Ok(AccountSession {
+        session_id: session_id.to_string(),
+        username: record.account.username.clone(),
+        role: record.account.role.clone(),
+        whitelisted: record.account.whitelisted,
+        approved_character: record.account.approved_character,
+        refresh_expires_at: record.refresh_expires_at,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -574,6 +759,50 @@ fn repair_failed() -> CommandError {
         CommandErrorCode::RepairFailed,
         "The launcher could not safely repair the managed component.",
     )
+}
+
+fn authentication_failed() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::AuthenticationFailed,
+        "The username, email, or password was not accepted.",
+    )
+}
+
+fn session_unknown() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::SessionUnknown,
+        "Sign in before continuing.",
+    )
+}
+
+fn session_expired() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::SessionExpired,
+        "Your launcher session has expired. Sign in again.",
+    )
+}
+
+fn secure_storage_unavailable() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::SecureStorageUnavailable,
+        "Windows secure credential storage is unavailable.",
+    )
+}
+
+fn map_auth_error(error: crate::auth::AuthError) -> CommandError {
+    match error.code() {
+        AuthErrorCode::Forbidden => CommandError::safe(
+            CommandErrorCode::AuthenticationFailed,
+            "This account cannot enter the realm yet.",
+        ),
+        AuthErrorCode::Unauthorized => authentication_failed(),
+        AuthErrorCode::InvalidOrigin
+        | AuthErrorCode::InvalidResponse
+        | AuthErrorCode::RequestFailed => CommandError::safe(
+            CommandErrorCode::AuthenticationFailed,
+            "The account service could not complete sign-in.",
+        ),
+    }
 }
 
 #[derive(Debug)]

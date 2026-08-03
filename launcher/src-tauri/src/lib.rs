@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod commands;
 pub mod credentials;
 pub mod manifest;
@@ -14,6 +15,10 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            commands::login,
+            commands::restore_session,
+            commands::logout,
+            commands::get_account_readiness,
             commands::select_game_directory,
             commands::verify_installation,
             commands::repair_installation,
