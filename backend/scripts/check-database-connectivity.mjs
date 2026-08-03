@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import mysql from "mysql2/promise";
 
 const tableNames = ["accounts", "account_sessions", "characters", "game_tickets"];
@@ -5,6 +6,41 @@ const tableNames = ["accounts", "account_sessions", "characters", "game_tickets"
 function fail() {
   console.error("database_connectivity_preflight_failed");
   process.exitCode = 1;
+}
+
+async function connectionOptions(databaseUrl) {
+  const url = new URL(databaseUrl);
+  const port = url.port === "" ? 3306 : Number(url.port);
+  const database = url.pathname.slice(1);
+
+  if (
+    url.protocol !== "mysql:" ||
+    !url.hostname ||
+    !database ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw new Error("invalid_database_url");
+  }
+
+  const ca = process.env.DATABASE_CA_CERT_PATH
+    ? await readFile(process.env.DATABASE_CA_CERT_PATH, "utf8")
+    : undefined;
+
+  return {
+    host: url.hostname,
+    port,
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    database,
+    connectTimeout: 10_000,
+    ssl: {
+      ca,
+      rejectUnauthorized: true,
+      minVersion: "TLSv1.2",
+    },
+  };
 }
 
 async function run() {
@@ -16,14 +52,7 @@ async function run() {
 
   let connection;
   try {
-    new URL(databaseUrl);
-    connection = await mysql.createConnection({
-      uri: databaseUrl,
-      ssl: {
-        rejectUnauthorized: true,
-        minVersion: "TLSv1.2",
-      },
-    });
+    connection = await mysql.createConnection(await connectionOptions(databaseUrl));
 
     if (!connection.stream.encrypted || connection.stream.authorized !== true) {
       throw new Error("tls_not_verified");
