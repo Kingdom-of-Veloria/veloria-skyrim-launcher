@@ -42,3 +42,16 @@ The repository must not contain Bethesda game files, paid content, third-party m
 ## Current deployment status
 
 Production deployment remains intentionally disabled. The public SkyMP listener, permanent ticket bridge, and real two-client synchronization test are separate gates and are not completed by this generator.
+
+## Account API boundary
+
+The TypeScript account API lives in `backend/`. Its only production public origin is `https://api.kingdomsofveloria.com`; it is intended to sit behind a TLS-terminating reverse proxy while the Fastify process listens on loopback. Runtime configuration is supplied only through environment variables and is rejected when required production values are missing.
+
+```powershell
+cd backend
+pnpm.cmd install --frozen-lockfile
+pnpm.cmd test -- tests/health.test.ts
+pnpm.cmd build
+```
+
+`backend/scripts/check-database-connectivity.mjs` is a read-only deployment preflight. It requires `DATABASE_URL`, verifies TLS, reads only the server version, selected database name, and row counts for `accounts`, `account_sessions`, `characters`, and `game_tickets`, and exits nonzero unless every count is zero. Run it only against a disposable local database during development; run it against IONOS only from the intended Fastify VPS during the production preflight. Never paste a database URL into a command, chat, or repository.
