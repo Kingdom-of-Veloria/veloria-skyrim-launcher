@@ -19,23 +19,28 @@ declare module "fastify" {
 
 export interface BuildAppOptions {
   mode: "development" | "production" | "test";
-  dependencies?: BridgeDependencies;
+  dependencies?: Partial<BridgeDependencies>;
 }
 
 class InMemoryRedisStore implements RedisStore {
-  readonly #values = new Map<string, string>();
+  readonly #values = new Map<string, { value: string; expiresAt: number }>();
 
-  async setIfAbsent(key: string, value: string): Promise<boolean> {
-    if (this.#values.has(key)) {
+  constructor(private readonly clock: BridgeClock) {}
+
+  async setIfAbsent(key: string, value: string, ttlSeconds: number): Promise<boolean> {
+    if (this.getStoredValue(key) !== undefined) {
       return false;
     }
 
-    this.#values.set(key, value);
+    this.#values.set(key, {
+      value,
+      expiresAt: this.clock.now().getTime() + ttlSeconds * 1_000,
+    });
     return true;
   }
 
   async get(key: string): Promise<string | null> {
-    return this.#values.get(key) ?? null;
+    return this.getStoredValue(key)?.value ?? null;
   }
 
   async delete(key: string): Promise<void> {
@@ -48,6 +53,16 @@ class InMemoryRedisStore implements RedisStore {
 
   async close(): Promise<void> {
     this.#values.clear();
+  }
+
+  private getStoredValue(key: string): { value: string; expiresAt: number } | undefined {
+    const storedValue = this.#values.get(key);
+    if (storedValue && storedValue.expiresAt <= this.clock.now().getTime()) {
+      this.#values.delete(key);
+      return undefined;
+    }
+
+    return storedValue;
   }
 }
 
@@ -71,11 +86,15 @@ class UnconfiguredRedisStore implements RedisStore {
   async close(): Promise<void> {}
 }
 
-function defaultDependencies(mode: BuildAppOptions["mode"]): BridgeDependencies {
+function defaultDependencies(
+  mode: BuildAppOptions["mode"],
+  overrides: Partial<BridgeDependencies>,
+): BridgeDependencies {
+  const clock = overrides.clock ?? { now: () => new Date() };
   return {
-    redis: mode === "test" ? new InMemoryRedisStore() : new UnconfiguredRedisStore(),
-    clock: { now: () => new Date() },
-    random: {
+    redis: overrides.redis ?? (mode === "test" ? new InMemoryRedisStore(clock) : new UnconfiguredRedisStore()),
+    clock,
+    random: overrides.random ?? {
       bytes: (length) => randomBytes(length),
       uuidV7,
     },
@@ -83,7 +102,7 @@ function defaultDependencies(mode: BuildAppOptions["mode"]): BridgeDependencies 
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
-  const dependencies = options.dependencies ?? defaultDependencies(options.mode);
+  const dependencies = defaultDependencies(options.mode, options.dependencies ?? {});
 
   const app = Fastify({ logger: options.mode !== "test" });
   app.decorate("bridgeDependencies", dependencies);

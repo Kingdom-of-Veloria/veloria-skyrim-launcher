@@ -1,4 +1,5 @@
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "./bridge/types.js";
 
 export interface AppConfig {
@@ -18,6 +19,8 @@ const productionApiOrigin = "https://api.kingdomsofveloria.com";
 const allowedNodeEnvironments = new Set(["development", "production", "test"]);
 const hmacClockSkewSeconds = 30;
 const nonceTtlSeconds = 120;
+const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repositoryRoot = path.resolve(backendRoot, "..");
 
 function requiredValue(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -77,8 +80,7 @@ function isInsidePath(root: string, candidate: string): boolean {
 }
 
 function isOutsideRepository(value: string): boolean {
-  const repositoryRoot = path.resolve(process.cwd(), "..");
-  return !isInsidePath(repositoryRoot, value) && !isInsidePath(process.cwd(), value);
+  return !isInsidePath(repositoryRoot, value) && !isInsidePath(backendRoot, value);
 }
 
 function loadKeyFile(

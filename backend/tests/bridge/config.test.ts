@@ -1,7 +1,12 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/config.js";
 
 const secretValue = "synthetic-secret-value";
+const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const repositoryRoot = path.resolve(backendRoot, "..");
+const externalKeyDirectory = path.join(path.dirname(repositoryRoot), "bridge-fixtures");
 
 function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
@@ -63,10 +68,42 @@ describe("SkyMP bridge configuration", () => {
     expect(() =>
       loadConfig(
         productionEnv({
-          SKYMP_CHANNEL_KEYS_FILE: "C:\\Users\\Sarah\\.codex\\worktrees\\38a2\\Kingdoms-of-Veloria\\keys.json",
+          SKYMP_CHANNEL_KEYS_FILE: path.join(repositoryRoot, "keys.json"),
         }),
       ),
     ).toThrow("configuration_invalid");
+  });
+
+  it("rejects repository and backend key paths regardless of the launch directory", () => {
+    const originalWorkingDirectory = process.cwd();
+    process.chdir(path.join(backendRoot, "tests"));
+
+    try {
+      expect(() =>
+        loadConfig(
+          productionEnv({
+            SKYMP_SERVER_KEYS_FILE: path.join(repositoryRoot, "server-keys.json"),
+          }),
+        ),
+      ).toThrow("configuration_invalid");
+      expect(() =>
+        loadConfig(
+          productionEnv({
+            SKYMP_CHANNEL_KEYS_FILE: path.join(backendRoot, "channel-keys.json"),
+          }),
+        ),
+      ).toThrow("configuration_invalid");
+      expect(() =>
+        loadConfig(
+          productionEnv({
+            SKYMP_SERVER_KEYS_FILE: path.join(externalKeyDirectory, "server-keys.json"),
+            SKYMP_CHANNEL_KEYS_FILE: path.join(externalKeyDirectory, "channel-keys.json"),
+          }),
+        ),
+      ).not.toThrow();
+    } finally {
+      process.chdir(originalWorkingDirectory);
+    }
   });
 
   it("never includes supplied values or key paths in configuration errors", () => {
