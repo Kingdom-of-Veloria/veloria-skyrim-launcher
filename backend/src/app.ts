@@ -11,6 +11,7 @@ import type { RedisStore } from "./redis/redis-store.js";
 import type { Pool } from "mysql2/promise";
 import { MySqlSkyMpServerMetadataProvider } from "./bridge/repositories/servers.js";
 import { FileServerKeyProvider } from "./bridge/security/server-keys.js";
+import { IoredisStore, type IoredisClientFactory } from "./redis/ioredis-store.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -34,7 +35,10 @@ export interface BuildAppOptions {
   authoritativeSkyMpAuthentication?: {
     databasePool: Pool;
     serverKeysFile: string;
+    redisUrl?: string;
+    redisClientFactory?: IoredisClientFactory;
   };
+  registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
 }
 
 class InMemoryRedisStore implements RedisStore {
@@ -123,34 +127,71 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.mode === "production" && !options.authoritativeSkyMpAuthentication) {
     throw new Error("bridge_dependencies_required");
   }
-  const dependencies = defaultDependencies(options.mode, options.dependencies ?? {});
+  if (options.mode === "production" && options.dependencies?.redis) {
+    throw new Error("bridge_dependencies_required");
+  }
+
+  let productionRedis: IoredisStore | undefined;
+  if (options.mode === "production") {
+    const redisUrl = options.authoritativeSkyMpAuthentication?.redisUrl;
+    try {
+      if (!redisUrl) {
+        throw new Error("bridge_dependencies_required");
+      }
+      const parsed = new URL(redisUrl);
+      if (parsed.protocol !== "rediss:" || !parsed.hostname) {
+        throw new Error("bridge_dependencies_required");
+      }
+      productionRedis = new IoredisStore(
+        redisUrl,
+        options.authoritativeSkyMpAuthentication?.redisClientFactory,
+      );
+    } catch {
+      throw new Error("bridge_dependencies_required");
+    }
+  }
+
+  const dependencies = defaultDependencies(options.mode, {
+    ...(options.dependencies ?? {}),
+    ...(productionRedis ? { redis: productionRedis } : {}),
+  });
 
   const app = Fastify({ logger: options.mode !== "test" });
   app.decorate("bridgeDependencies", dependencies);
   app.addHook("onClose", async () => {
     await dependencies.redis.close();
   });
-  await app.register(rawBodyDigestPlugin);
-  if (options.skyMpAuthentication) {
-    await app.register(skyMpAuthPlugin, {
-      ...options.skyMpAuthentication,
-      redis: dependencies.redis,
-      clock: dependencies.clock,
-      expectedEnvironment: "test",
-    });
+  try {
+    await app.register(rawBodyDigestPlugin);
+    if (options.skyMpAuthentication) {
+      await app.register(skyMpAuthPlugin, {
+        ...options.skyMpAuthentication,
+        redis: dependencies.redis,
+        clock: dependencies.clock,
+        expectedEnvironment: "test",
+      });
+    }
+    if (options.authoritativeSkyMpAuthentication) {
+      const { databasePool, serverKeysFile } = options.authoritativeSkyMpAuthentication;
+      await app.register(skyMpAuthPlugin, {
+        serverKeys: new FileServerKeyProvider(serverKeysFile),
+        servers: new MySqlSkyMpServerMetadataProvider(databasePool),
+        redis: dependencies.redis,
+        clock: dependencies.clock,
+        expectedEnvironment: options.mode === "production" ? "production" : "development",
+      });
+      app.addHook("onClose", async () => { await databasePool.end(); });
+    }
+    await app.register(healthRoute);
+    await options.registerRoutes?.(app);
+    await app.ready();
+    return app;
+  } catch (error) {
+    try {
+      await app.close();
+    } catch {
+      // Preserve the startup error; close adapters redact their own failures.
+    }
+    throw error;
   }
-  if (options.authoritativeSkyMpAuthentication) {
-    const { databasePool, serverKeysFile } = options.authoritativeSkyMpAuthentication;
-    await app.register(skyMpAuthPlugin, {
-      serverKeys: new FileServerKeyProvider(serverKeysFile),
-      servers: new MySqlSkyMpServerMetadataProvider(databasePool),
-      redis: dependencies.redis,
-      clock: dependencies.clock,
-      expectedEnvironment: options.mode === "production" ? "production" : "development",
-    });
-    app.addHook("onClose", async () => { await databasePool.end(); });
-  }
-  await app.register(healthRoute);
-  await app.ready();
-  return app;
 }

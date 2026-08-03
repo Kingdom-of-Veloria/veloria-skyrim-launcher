@@ -377,6 +377,7 @@ describe("Fastify SkyMP authentication plugins", () => {
 
   it("constructs the authoritative MySQL metadata adapter for production", async () => {
     let poolClosed = false;
+    let redisClosed = false;
     const databasePool = {
       getConnection: async () => { throw new Error("not queried during registration"); },
       end: async () => { poolClosed = true; },
@@ -386,11 +387,150 @@ describe("Fastify SkyMP authentication plugins", () => {
       authoritativeSkyMpAuthentication: {
         databasePool: databasePool as never,
         serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+        redisUrl: "rediss://synthetic.invalid:6380",
+        redisClientFactory: () => ({
+          set: async () => "OK",
+          get: async () => null,
+          del: async () => 0,
+          ping: async () => "PONG",
+          quit: async () => { redisClosed = true; return "OK"; },
+        }),
       },
     });
     expect(app.hasPlugin("kov-skymp-auth")).toBe(true);
     await app.close();
     expect(poolClosed).toBe(true);
+    expect(redisClosed).toBe(true);
+  });
+
+  it("wires signed production authentication through its owned Redis adapter", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "kov-production-wiring-"));
+    tempDirectories.push(directory);
+    const keyFile = path.join(directory, "server-keys.json");
+    await writeFile(keyFile, JSON.stringify({
+      schemaVersion: 1,
+      servers: [{
+        serverId,
+        current: { version: "v1", secret: currentSecret.toString("base64url") },
+      }],
+    }), "utf8");
+
+    const nonce = "production-nonce-0123456789";
+    const target = "/production-secure";
+    const reservations: unknown[][] = [];
+    let redisAvailable = true;
+    let redisCloseCount = 0;
+    let poolCloseCount = 0;
+    const connection = {
+      execute: async () => [[{
+        id: serverId,
+        environment: "production",
+        status: "active",
+        public_name: "Synthetic production SkyMP",
+        current_key_version: "v1",
+        next_key_version: null,
+        capabilities: JSON.stringify({ version: 1, allowed: ["admission"] }),
+        created_at: fixedNow,
+        updated_at: fixedNow,
+      }], []],
+      release: () => {},
+    };
+    const databasePool = {
+      getConnection: async () => connection,
+      end: async () => { poolCloseCount += 1; },
+    };
+
+    const app = await buildApp({
+      mode: "production",
+      dependencies: { clock: { now: () => fixedNow } },
+      authoritativeSkyMpAuthentication: {
+        databasePool: databasePool as never,
+        serverKeysFile: keyFile,
+        redisUrl: "rediss://synthetic.invalid:6380",
+        redisClientFactory: () => ({
+          set: async (...args: unknown[]) => {
+            if (!redisAvailable) throw new Error("rediss://user:secret@synthetic.invalid:6380");
+            reservations.push(args);
+            return "OK";
+          },
+          get: async () => null,
+          del: async () => 0,
+          ping: async () => "PONG",
+          quit: async () => { redisCloseCount += 1; return "OK"; },
+        }),
+      },
+      registerRoutes: async (instance) => {
+        instance.post(target, { config: { skyMpAuthenticated: true } }, async (request) => ({
+          serverId: request.skyMpServer?.id,
+        }));
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: target,
+      headers: {
+        "content-type": "application/json",
+        "x-kov-server-id": serverId,
+        "x-kov-key-version": "v1",
+        "x-kov-timestamp": timestamp,
+        "x-kov-nonce": nonce,
+        "x-kov-signature": signatureFor({ body: rawBody, target, nonce }),
+      },
+      payload: rawBody.toString("utf8"),
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ serverId });
+    expect(reservations).toHaveLength(1);
+    expect(reservations[0]).toEqual([
+      expect.stringMatching(`^nonce:${serverId}:[a-f0-9]{64}$`),
+      "used",
+      "EX",
+      120,
+      "NX",
+    ]);
+
+    redisAvailable = false;
+    const unavailableNonce = "production-nonce-unavailable-01";
+    const unavailable = await app.inject({
+      method: "POST",
+      url: target,
+      headers: {
+        "content-type": "application/json",
+        "x-kov-server-id": serverId,
+        "x-kov-key-version": "v1",
+        "x-kov-timestamp": timestamp,
+        "x-kov-nonce": unavailableNonce,
+        "x-kov-signature": signatureFor({ body: rawBody, target, nonce: unavailableNonce }),
+      },
+      payload: rawBody.toString("utf8"),
+    });
+    expect(unavailable.statusCode).toBe(503);
+    expect(unavailable.json()).toEqual({ code: "skymp_auth_failed" });
+    expect(unavailable.body).not.toContain("secret");
+    expect(unavailable.body).not.toContain("synthetic.invalid");
+
+    await app.close();
+    await app.close();
+    expect(redisCloseCount).toBe(1);
+    expect(poolCloseCount).toBe(1);
+  });
+
+  it("rejects arbitrary production RedisStore injection and missing production Redis configuration", async () => {
+    const authority = {
+      databasePool: { getConnection: async () => { throw new Error("unused"); }, end: async () => {} } as never,
+      serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+    };
+    await expect(buildApp({
+      mode: "production",
+      dependencies: { redis: new TestRedis() },
+      authoritativeSkyMpAuthentication: { ...authority, redisUrl: "rediss://synthetic.invalid:6380" },
+    })).rejects.toThrow("bridge_dependencies_required");
+    await expect(buildApp({
+      mode: "production",
+      authoritativeSkyMpAuthentication: authority,
+    })).rejects.toThrow("bridge_dependencies_required");
   });
 
   it("authenticates the digest of exact JSON bytes and installs immutable identity", async () => {

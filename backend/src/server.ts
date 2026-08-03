@@ -7,6 +7,7 @@ const authoritativeSkyMpAuthentication = config.databaseUrl && config.bridge.ser
   ? {
       databasePool: mysql.createPool(config.databaseUrl),
       serverKeysFile: config.bridge.serverKeysFile,
+      ...(config.bridge.redisUrl ? { redisUrl: config.bridge.redisUrl } : {}),
     }
   : undefined;
 const app = await buildApp({
