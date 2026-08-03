@@ -29,6 +29,12 @@ const validSummary: VerificationSummary = {
       },
     ],
   },
+  readiness: {
+    skseReady: true,
+    skympReady: true,
+    missingComponents: [],
+    blockingReasons: [],
+  },
   warnings: [],
 };
 
@@ -217,6 +223,28 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
       "Signed offline test manifest verified; no managed assets listed.",
     );
+  });
+
+  it("keeps Play locked when the signed manifest lacks SkyMP prerequisites", async () => {
+    const incomplete: VerificationSummary = {
+      ...validSummary,
+      readiness: {
+        skseReady: false,
+        skympReady: false,
+        missingComponents: ["skse64_loader.exe"],
+        blockingReasons: ["Install SKSE at the Skyrim installation root."],
+      },
+    };
+    renderLauncher(
+      fakeBridge({ verifyInstallation: vi.fn(async () => incomplete) }),
+      document.querySelector("#app")!,
+    );
+
+    await click("Select Skyrim");
+    await click("Verify");
+
+    expect(document.body.textContent).toContain("Install SKSE at the Skyrim installation root.");
+    expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("ignores stale progress messages", async () => {

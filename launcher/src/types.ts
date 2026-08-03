@@ -35,7 +35,15 @@ export interface VerificationSummary {
   operationId: string;
   verificationId: string;
   report: VerificationReport;
+  readiness: ClientReadiness;
   warnings?: string[];
+}
+
+export interface ClientReadiness {
+  skseReady: boolean;
+  skympReady: boolean;
+  missingComponents: string[];
+  blockingReasons: string[];
 }
 
 export interface ProgressEvent {

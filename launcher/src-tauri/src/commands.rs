@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
+use crate::readiness::{evaluate_client_readiness, ClientReadiness};
 use crate::repair::{build_download_client, repair_asset, DownloadPolicy, RepairRequest};
 use crate::verifier::{verify_managed_assets, IntegrityStatus, VerificationReport};
 
@@ -474,6 +475,7 @@ pub struct VerificationSummary {
     pub operation_id: String,
     pub verification_id: String,
     pub report: VerificationReport,
+    pub readiness: ClientReadiness,
 }
 
 pub fn development_trust_policy() -> TrustPolicy {
@@ -564,6 +566,7 @@ pub async fn verify_installation(
             "The launcher could not verify the selected installation.",
         )
     })?;
+    let readiness = evaluate_client_readiness(&installation, &manifest.assets, &report);
     let verification_id = store_verification(
         &state,
         installation_id,
@@ -577,6 +580,7 @@ pub async fn verify_installation(
         operation_id: lease.operation_id().to_string(),
         verification_id: verification_id.to_string(),
         report,
+        readiness,
     })
 }
 
@@ -653,6 +657,7 @@ pub async fn repair_installation(
             "The launcher could not reverify the repaired installation.",
         )
     })?;
+    let readiness = evaluate_client_readiness(&installation, &manifest.assets, &report);
     let new_verification_id = store_verification(
         &state,
         installation_id,
@@ -669,6 +674,7 @@ pub async fn repair_installation(
         operation_id: lease.operation_id().to_string(),
         verification_id: new_verification_id.to_string(),
         report,
+        readiness,
     })
 }
 

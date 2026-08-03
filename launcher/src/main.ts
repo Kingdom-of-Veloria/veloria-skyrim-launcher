@@ -125,7 +125,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     const totalCount = state.verification?.report.components.length ?? 0;
     const warnings = state.verification?.warnings ?? [];
     const ready = allValid();
-    const launchReady = ready && accountReady();
+    const launchReady = ready
+      && accountReady()
+      && Boolean(state.verification?.readiness.skseReady)
+      && Boolean(state.verification?.readiness.skympReady);
     const progressPercent = state.progress && state.progress.total > 0
       ? Math.min(100, Math.round((state.progress.completed / state.progress.total) * 100))
       : 0;
@@ -193,7 +196,11 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <div class="status-block" data-testid="compatibility-warnings">
                 <span class="field-label">Compatibility</span>
                 <strong class="status-title">${warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "No warnings"}</strong>
-                <small>${warnings.length ? escapeHtml(warnings.join(" · ")) : "Detect-only findings will appear here."}</small>
+                <small>${state.verification?.readiness.blockingReasons.length
+                  ? escapeHtml(state.verification.readiness.blockingReasons.join(" · "))
+                  : warnings.length
+                    ? escapeHtml(warnings.join(" · "))
+                    : "Detect-only findings will appear here."}</small>
               </div>
             </div>
 

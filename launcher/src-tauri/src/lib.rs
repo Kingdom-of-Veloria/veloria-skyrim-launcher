@@ -3,6 +3,7 @@ pub mod commands;
 pub mod credentials;
 pub mod manifest;
 pub mod paths;
+pub mod readiness;
 pub mod repair;
 pub mod verifier;
 
