@@ -9,6 +9,14 @@ describe("backend boundary", () => {
     );
   });
 
+  it("rejects an unknown NODE_ENV instead of using development defaults", () => {
+    expect(() => loadConfig({ NODE_ENV: "prod" })).toThrow("configuration_invalid");
+  });
+
+  it("rejects a missing NODE_ENV", () => {
+    expect(() => loadConfig({})).toThrow("configuration_invalid");
+  });
+
   it("rejects a production public origin outside the approved API domain", () => {
     expect(() =>
       loadConfig({

@@ -11,6 +11,7 @@ export interface AppConfig {
 }
 
 const productionApiOrigin = "https://api.kingdomsofveloria.com";
+const allowedNodeEnvironments = new Set(["development", "production", "test"]);
 
 function requiredValue(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -35,7 +36,11 @@ function loadPort(value: string | undefined): number {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
-  const nodeEnv = env.NODE_ENV ?? "development";
+  const nodeEnv = env.NODE_ENV?.trim();
+  if (!nodeEnv || !allowedNodeEnvironments.has(nodeEnv)) {
+    throw new Error("configuration_invalid");
+  }
+
   const isProduction = nodeEnv === "production";
 
   const config: AppConfig = {
