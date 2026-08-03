@@ -9,3 +9,7 @@ manifest.json.sig
 dist/
 build/
 *.egg-info/
+launcher/node_modules/
+launcher/dist/
+launcher/src-tauri/target/
+launcher/src-tauri/gen/

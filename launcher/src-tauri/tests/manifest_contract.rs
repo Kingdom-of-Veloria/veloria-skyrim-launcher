@@ -1,0 +1,254 @@
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signer, SigningKey};
+use rand::rngs::OsRng;
+use veloria_launcher_lib::manifest::{verify_and_parse_manifest, ErrorCode, TrustPolicy};
+
+const VALID_MANIFEST: &str = r#"{
+  "schema_version": "2.0.0",
+  "release_id": "veloria-test-2026.08.03.1",
+  "generated_at": "2026-08-03T12:00:00Z",
+  "expires_at": "2026-08-10T12:00:00Z",
+  "minimum_launcher_version": "0.1.0",
+  "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
+  "game_server": {"host": "play.kingdomsofveloria.com", "port": 7777},
+  "authentication": {"ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"},
+  "signing_key_id": "veloria-launcher-test-2026-01",
+  "policy_defaults": {
+    "managed-strict": {"enforce_integrity": true, "block_on_mismatch": true, "auto_repair": true},
+    "detect-only": {"enforce_integrity": false, "block_on_mismatch": false, "auto_repair": false, "log_telemetry": true},
+    "ignored": {"enforce_integrity": false, "block_on_mismatch": false, "auto_repair": false, "log_telemetry": false}
+  },
+  "assets": [{
+    "id": "veloria.sample-core",
+    "name": "Veloria Sample Core",
+    "version": "1.0.0",
+    "path": "Data/Veloria/sample-core.txt",
+    "policy": "managed-strict",
+    "required": true,
+    "download_url": "https://cdn.kingdomsofveloria.com/samples/sample-core.txt",
+    "redistribution": "veloria-owned",
+    "license_reference": "samples/ASSET-NOTICE.md",
+    "sha256": "b4f73aaadacb72979b20ec21f6f5c8d1d32ecf5b129c0cd24e17d6475ed345c5",
+    "size": 41
+  }],
+  "compatibility_rules": [{
+    "id": "compat.sample-warning",
+    "name": "Sample warning",
+    "paths": ["Data/SKSE/Plugins/SampleConflict.dll"],
+    "method": "presence",
+    "severity": "warning",
+    "message": "A reviewed compatibility warning.",
+    "help_url": "https://kingdomsofveloria.com/help/launcher"
+  }],
+  "ignored_patterns": ["Data/Visuals/**"]
+}"#;
+
+fn fixed_now() -> DateTime<Utc> {
+    "2026-08-03T13:00:00Z".parse().unwrap()
+}
+
+fn trust_for(signing_key: &SigningKey) -> TrustPolicy {
+    TrustPolicy {
+        accepted_schema_versions: BTreeSet::from(["2.0.0".to_owned()]),
+        accepted_signing_key_id: "veloria-launcher-test-2026-01".to_owned(),
+        launcher_version: "0.1.0".parse().unwrap(),
+        public_key: signing_key.verifying_key(),
+        allowed_download_hosts: BTreeSet::from(["cdn.kingdomsofveloria.com".to_owned()]),
+        allowed_download_ports: BTreeSet::from([443]),
+    }
+}
+
+#[test]
+fn accepts_a_valid_signed_manifest_v2_payload() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let signature = signing_key.sign(VALID_MANIFEST.as_bytes()).to_bytes();
+
+    let manifest = verify_and_parse_manifest(
+        VALID_MANIFEST.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap();
+
+    assert_eq!(manifest.schema_version, "2.0.0");
+    assert_eq!(manifest.assets.len(), 1);
+    assert_eq!(manifest.assets[0].id, "veloria.sample-core");
+}
+
+#[test]
+fn rejects_payload_bytes_modified_after_signing() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let signature = signing_key.sign(VALID_MANIFEST.as_bytes()).to_bytes();
+    let tampered = VALID_MANIFEST.replace("Veloria Sample Core", "Tampered Core");
+
+    let error = verify_and_parse_manifest(
+        tampered.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestSignatureInvalid);
+}
+
+#[test]
+fn verifies_signature_before_reporting_invalid_json() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let signature = signing_key.sign(VALID_MANIFEST.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        br#"{"schema_version":"2.0.0""#,
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestSignatureInvalid);
+}
+
+#[test]
+fn rejects_validly_signed_unsupported_schema() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let unsupported = VALID_MANIFEST.replace("\"2.0.0\"", "\"9.9.9\"");
+    let signature = signing_key.sign(unsupported.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        unsupported.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestSchemaUnsupported);
+}
+
+#[test]
+fn reports_invalid_json_only_after_a_valid_signature() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let invalid_json = br#"{"schema_version":"2.0.0""#;
+    let signature = signing_key.sign(invalid_json).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        invalid_json,
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestJsonInvalid);
+}
+
+#[test]
+fn rejects_a_signature_from_an_untrusted_key() {
+    let trusted_key = SigningKey::generate(&mut OsRng);
+    let untrusted_key = SigningKey::generate(&mut OsRng);
+    let signature = untrusted_key.sign(VALID_MANIFEST.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        VALID_MANIFEST.as_bytes(),
+        &signature,
+        &trust_for(&trusted_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestSignatureInvalid);
+}
+
+#[test]
+fn rejects_an_untrusted_signing_key_identifier() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace(
+        "veloria-launcher-test-2026-01",
+        "veloria-launcher-unknown-2026-01",
+    );
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestSigningKeyUntrusted);
+}
+
+#[test]
+fn rejects_an_expired_manifest() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let signature = signing_key.sign(VALID_MANIFEST.as_bytes()).to_bytes();
+    let after_expiry = "2026-08-11T00:00:00Z".parse().unwrap();
+
+    let error = verify_and_parse_manifest(
+        VALID_MANIFEST.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        after_expiry,
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestExpired);
+}
+
+#[test]
+fn rejects_a_manifest_requiring_a_newer_launcher() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace("\"0.1.0\"", "\"0.2.0\"");
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::LauncherVersionUnsupported);
+}
+
+#[test]
+fn rejects_an_unsupported_skyrim_runtime() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace("1.6.1170.0", "1.6.640.0");
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::RuntimeUnsupported);
+}
+
+#[test]
+fn rejects_an_unapproved_asset_download_hostname() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace(
+        "cdn.kingdomsofveloria.com/samples",
+        "downloads.evil.example/samples",
+    );
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestDownloadUrlUnapproved);
+}

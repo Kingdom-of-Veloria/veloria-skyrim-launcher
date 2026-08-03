@@ -1,0 +1,228 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signature, VerifyingKey};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorCode {
+    ManifestSignatureMalformed,
+    ManifestSignatureInvalid,
+    ManifestJsonInvalid,
+    ManifestSchemaUnsupported,
+    ManifestSigningKeyUntrusted,
+    ManifestExpired,
+    LauncherVersionUnsupported,
+    RuntimeUnsupported,
+    ManifestDownloadUrlUnapproved,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct LauncherError {
+    code: ErrorCode,
+    message: &'static str,
+}
+
+impl LauncherError {
+    fn safe(code: ErrorCode, message: &'static str) -> Self {
+        Self { code, message }
+    }
+
+    pub fn code(&self) -> ErrorCode {
+        self.code
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustPolicy {
+    pub accepted_schema_versions: BTreeSet<String>,
+    pub accepted_signing_key_id: String,
+    pub launcher_version: Version,
+    pub public_key: VerifyingKey,
+    pub allowed_download_hosts: BTreeSet<String>,
+    pub allowed_download_ports: BTreeSet<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedManifest {
+    pub schema_version: String,
+    pub release_id: String,
+    pub generated_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub minimum_launcher_version: String,
+    pub runtime: RuntimeContract,
+    pub game_server: GameServer,
+    pub authentication: Authentication,
+    pub signing_key_id: String,
+    pub policy_defaults: BTreeMap<String, PolicyDefaults>,
+    pub assets: Vec<ManagedAsset>,
+    pub compatibility_rules: Vec<CompatibilityRule>,
+    pub ignored_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeContract {
+    pub skyrim: String,
+    pub skse: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameServer {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authentication {
+    pub ticket_endpoint: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyDefaults {
+    pub enforce_integrity: bool,
+    pub block_on_mismatch: bool,
+    pub auto_repair: bool,
+    #[serde(default)]
+    pub log_telemetry: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedAsset {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub path: String,
+    pub policy: String,
+    pub required: bool,
+    pub download_url: String,
+    pub redistribution: String,
+    pub license_reference: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompatibilityRule {
+    pub id: String,
+    pub name: String,
+    pub paths: Vec<String>,
+    pub method: String,
+    pub severity: String,
+    pub message: String,
+    pub help_url: Option<String>,
+}
+
+pub fn verify_and_parse_manifest(
+    manifest_bytes: &[u8],
+    signature_bytes: &[u8],
+    trust: &TrustPolicy,
+    _now: DateTime<Utc>,
+) -> Result<VerifiedManifest, LauncherError> {
+    let signature = Signature::from_slice(signature_bytes).map_err(|_| {
+        LauncherError::safe(
+            ErrorCode::ManifestSignatureMalformed,
+            "The manifest signature has an invalid format.",
+        )
+    })?;
+
+    trust
+        .public_key
+        .verify_strict(manifest_bytes, &signature)
+        .map_err(|_| {
+            LauncherError::safe(
+                ErrorCode::ManifestSignatureInvalid,
+                "The launcher manifest could not be authenticated.",
+            )
+        })?;
+
+    let manifest: VerifiedManifest = serde_json::from_slice(manifest_bytes).map_err(|_| {
+        LauncherError::safe(
+            ErrorCode::ManifestJsonInvalid,
+            "The launcher manifest is not valid JSON.",
+        )
+    })?;
+
+    if !trust
+        .accepted_schema_versions
+        .contains(&manifest.schema_version)
+    {
+        return Err(LauncherError::safe(
+            ErrorCode::ManifestSchemaUnsupported,
+            "This launcher does not support the manifest schema.",
+        ));
+    }
+
+    if manifest.signing_key_id != trust.accepted_signing_key_id {
+        return Err(LauncherError::safe(
+            ErrorCode::ManifestSigningKeyUntrusted,
+            "The manifest signing key is not trusted by this launcher.",
+        ));
+    }
+
+    if manifest.expires_at <= _now {
+        return Err(LauncherError::safe(
+            ErrorCode::ManifestExpired,
+            "The launcher manifest has expired.",
+        ));
+    }
+
+    let minimum_launcher = Version::parse(&manifest.minimum_launcher_version).map_err(|_| {
+        LauncherError::safe(
+            ErrorCode::LauncherVersionUnsupported,
+            "The manifest contains an invalid minimum launcher version.",
+        )
+    })?;
+    if minimum_launcher > trust.launcher_version {
+        return Err(LauncherError::safe(
+            ErrorCode::LauncherVersionUnsupported,
+            "A newer launcher version is required.",
+        ));
+    }
+
+    if manifest.runtime.skyrim != "1.6.1170.0" || manifest.runtime.skse != "2.2.6" {
+        return Err(LauncherError::safe(
+            ErrorCode::RuntimeUnsupported,
+            "The manifest targets an unsupported Skyrim or SKSE runtime.",
+        ));
+    }
+
+    for asset in &manifest.assets {
+        let parsed = url::Url::parse(&asset.download_url).map_err(|_| {
+            LauncherError::safe(
+                ErrorCode::ManifestDownloadUrlUnapproved,
+                "A managed asset download URL is not approved.",
+            )
+        })?;
+        let approved = parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                trust
+                    .allowed_download_hosts
+                    .contains(&host.to_ascii_lowercase())
+            })
+            && parsed
+                .port_or_known_default()
+                .is_some_and(|port| trust.allowed_download_ports.contains(&port));
+        if !approved {
+            return Err(LauncherError::safe(
+                ErrorCode::ManifestDownloadUrlUnapproved,
+                "A managed asset download URL is not approved.",
+            ));
+        }
+    }
+
+    Ok(manifest)
+}

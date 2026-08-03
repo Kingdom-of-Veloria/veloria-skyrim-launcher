@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Veloria development launcher icon">
+  <rect width="512" height="512" rx="88" fill="#07141b"/>
+  <path d="M92 104 256 424 420 104h-82l-82 174-82-174Z" fill="#48d4df"/>
+  <path d="M170 104h70l16 34 16-34h70l-86 188Z" fill="#d8b66d"/>
+</svg>
