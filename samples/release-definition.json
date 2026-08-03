@@ -1,0 +1,48 @@
+{
+  "schema_version": "2.0.0",
+  "release_id": "veloria-staging-2026.08.03.1",
+  "generated_at": "2026-08-03T12:00:00Z",
+  "expires_at": "2026-08-10T12:00:00Z",
+  "minimum_launcher_version": "0.1.2",
+  "runtime": {
+    "skyrim": "1.6.1170.0",
+    "skse": "2.2.6"
+  },
+  "game_server": {
+    "host": "74.208.126.158",
+    "port": 7777
+  },
+  "authentication": {
+    "ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"
+  },
+  "signing_key_id": "veloria-launcher-test-2026-01",
+  "managed_assets": [
+    {
+      "id": "veloria.sample-core",
+      "name": "Veloria Sample Core",
+      "version": "1.0.0",
+      "path": "Data/Veloria/sample-core.txt",
+      "policy": "managed-strict",
+      "required": true,
+      "download_url": "https://cdn.kingdomsofveloria.com/samples/sample-core.txt",
+      "redistribution": "veloria-owned",
+      "license_reference": "samples/ASSET-NOTICE.md"
+    }
+  ],
+  "compatibility_rules": [
+    {
+      "id": "compat.sample-warning",
+      "name": "Sample compatibility warning",
+      "paths": [
+        "Data/SKSE/Plugins/SampleConflict.dll"
+      ],
+      "method": "presence",
+      "severity": "warning",
+      "message": "This sample component represents a reviewed compatibility warning.",
+      "help_url": "https://kingdomsofveloria.com/help/launcher"
+    }
+  ],
+  "ignored_patterns": [
+    "Data/Visuals/**"
+  ]
+}
