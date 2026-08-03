@@ -38,6 +38,7 @@ async function connectionOptions(databaseUrl) {
     ssl: {
       ca,
       rejectUnauthorized: true,
+      verifyIdentity: true,
       minVersion: "TLSv1.2",
     },
   };
