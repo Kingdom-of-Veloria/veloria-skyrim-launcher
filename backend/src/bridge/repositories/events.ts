@@ -1,0 +1,188 @@
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { VersionedPayload } from "./actions.js";
+
+export interface CharacterEventStream {
+  id: string;
+  characterId: string;
+  streamKind: "character";
+  nextSequence: bigint;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface OutboxEvent {
+  id: string;
+  streamId: string;
+  sequenceNumber: bigint;
+  eventType: string;
+  schemaVersion: number;
+  payload: VersionedPayload;
+  payloadDigest: Uint8Array;
+  deliveryState: "pending" | "leased" | "delivered" | "quarantined";
+  availableAt: Date;
+  correlationId: string;
+  createdAt: Date;
+}
+
+export interface BridgeSnapshot {
+  id: string;
+  streamId: string;
+  snapshotVersion: bigint;
+  payload: VersionedPayload;
+  payloadDigest: Uint8Array;
+  createdAt: Date;
+}
+
+function invalidRecord(): never {
+  throw new Error("bridge_repository_invalid_record");
+}
+
+function asSequence(value: unknown): bigint {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return BigInt(value);
+  }
+  return invalidRecord();
+}
+
+export async function createCharacterEventStream(
+  connection: PoolConnection,
+  stream: CharacterEventStream,
+): Promise<CharacterEventStream> {
+  await connection.execute(
+    `INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
+      stream.id,
+      stream.characterId,
+      stream.streamKind,
+      stream.nextSequence.toString(),
+      stream.createdAt,
+      stream.updatedAt,
+    ],
+  );
+  return stream;
+}
+
+export async function reserveNextSequence(
+  connection: PoolConnection,
+  streamId: string,
+  updatedAt: Date,
+): Promise<bigint> {
+  try {
+    const [rows] = await connection.execute<RowDataPacket[]>(
+      "SELECT next_sequence FROM character_event_streams WHERE id = ? FOR UPDATE",
+      [streamId],
+    );
+    const row = rows[0] as Record<string, unknown> | undefined;
+    if (!row) {
+      return invalidRecord();
+    }
+    const sequence = asSequence(row.next_sequence);
+    await connection.execute(
+      "UPDATE character_event_streams SET next_sequence = ?, updated_at = ? WHERE id = ?",
+      [(sequence + 1n).toString(), updatedAt, streamId],
+    );
+    return sequence;
+  } catch (error) {
+    if (error instanceof Error && error.message === "bridge_repository_invalid_record") {
+      throw error;
+    }
+    throw new Error("bridge_repository_unavailable");
+  }
+}
+
+export async function appendOutboxEvent(
+  connection: PoolConnection,
+  event: OutboxEvent,
+): Promise<OutboxEvent> {
+  await connection.execute(
+    `INSERT INTO outbox_events (
+      id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
+      delivery_state, available_at, correlation_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      event.id,
+      event.streamId,
+      event.sequenceNumber.toString(),
+      event.eventType,
+      event.schemaVersion,
+      JSON.stringify(event.payload),
+      Buffer.from(event.payloadDigest),
+      event.deliveryState,
+      event.availableAt,
+      event.correlationId,
+      event.createdAt,
+    ],
+  );
+  return event;
+}
+
+export async function acknowledgeEventSequence(
+  connection: PoolConnection,
+  serverId: string,
+  streamId: string,
+  acknowledgedSequence: bigint,
+  updatedAt: Date,
+): Promise<void> {
+  await connection.execute(
+    `INSERT INTO event_consumer_cursors (server_id, stream_id, acknowledged_sequence, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE acknowledged_sequence = GREATEST(acknowledged_sequence, VALUES(acknowledged_sequence)),
+       updated_at = VALUES(updated_at)`,
+    [serverId, streamId, acknowledgedSequence.toString(), updatedAt],
+  );
+}
+
+export async function createBridgeSnapshot(
+  connection: PoolConnection,
+  snapshot: BridgeSnapshot,
+): Promise<BridgeSnapshot> {
+  await connection.execute(
+    `INSERT INTO bridge_snapshots (id, stream_id, snapshot_version, payload, payload_digest, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [
+      snapshot.id,
+      snapshot.streamId,
+      snapshot.snapshotVersion.toString(),
+      JSON.stringify(snapshot.payload),
+      Buffer.from(snapshot.payloadDigest),
+      snapshot.createdAt,
+    ],
+  );
+  return snapshot;
+}
+
+export async function acquireWorkerLease(
+  connection: PoolConnection,
+  leaseName: string,
+  ownerId: string,
+  expiresAt: Date,
+  now: Date,
+): Promise<boolean> {
+  const [rows] = await connection.execute<RowDataPacket[]>(
+    "SELECT owner_id, expires_at FROM bridge_worker_leases WHERE lease_name = ? FOR UPDATE",
+    [leaseName],
+  );
+  const row = rows[0] as Record<string, unknown> | undefined;
+  if (!row) {
+    await connection.execute(
+      "INSERT INTO bridge_worker_leases (lease_name, owner_id, expires_at, updated_at) VALUES (?, ?, ?, ?)",
+      [leaseName, ownerId, expiresAt, now],
+    );
+    return true;
+  }
+  if (!(row.expires_at instanceof Date) || typeof row.owner_id !== "string") {
+    return invalidRecord();
+  }
+  if (row.owner_id !== ownerId && row.expires_at > now) {
+    return false;
+  }
+  await connection.execute(
+    "UPDATE bridge_worker_leases SET owner_id = ?, expires_at = ?, updated_at = ? WHERE lease_name = ?",
+    [ownerId, expiresAt, now, leaseName],
+  );
+  return true;
+}
