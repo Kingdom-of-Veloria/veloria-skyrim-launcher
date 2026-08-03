@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import re
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -91,6 +93,18 @@ def _scan_forbidden(value: Any, location: str = "definition") -> None:
             _scan_forbidden(child, f"{location}[{index}]")
 
 
+def _utc_timestamp(value: str, label: str) -> datetime:
+    if not value.endswith("Z"):
+        raise ValidationError(f"{label} must be an ISO 8601 UTC timestamp ending in Z")
+    try:
+        parsed = datetime.fromisoformat(f"{value[:-1]}+00:00")
+    except ValueError as exc:
+        raise ValidationError(f"{label} must be an ISO 8601 UTC timestamp ending in Z") from exc
+    if parsed.tzinfo != timezone.utc:
+        raise ValidationError(f"{label} must be an ISO 8601 UTC timestamp ending in Z")
+    return parsed
+
+
 def validate_definition(data: object) -> dict[str, object]:
     definition = copy.deepcopy(_require_mapping(data, "definition"))
     _scan_forbidden(definition)
@@ -108,6 +122,10 @@ def validate_definition(data: object) -> dict[str, object]:
         "signing_key_id",
     ):
         _require_string(definition, key, "definition")
+    generated_at = _utc_timestamp(definition["generated_at"], "generated_at")
+    expires_at = _utc_timestamp(definition["expires_at"], "expires_at")
+    if expires_at <= generated_at:
+        raise ValidationError("expires_at must be later than generated_at")
 
     runtime = _require_mapping(definition["runtime"], "runtime")
     if runtime.get("skyrim") != "1.6.1170.0" or runtime.get("skse") != "2.2.6":
@@ -127,6 +145,7 @@ def validate_definition(data: object) -> dict[str, object]:
         raise ValidationError("managed_assets must be an array")
     seen_ids: set[str] = set()
     seen_paths: set[str] = set()
+    managed_paths: list[str] = []
     for index, raw_asset in enumerate(assets):
         asset = _require_mapping(raw_asset, f"managed_assets[{index}]")
         asset_id = _require_string(asset, "id", f"managed_assets[{index}]")
@@ -144,6 +163,7 @@ def validate_definition(data: object) -> dict[str, object]:
         if path_key in seen_paths:
             raise ValidationError(f"duplicate managed path: {path}")
         seen_paths.add(path_key)
+        managed_paths.append(path)
         asset["path"] = path
         download_url = _require_string(asset, "download_url", f"managed_assets[{index}]")
         _require_https(download_url, f"managed_assets[{index}].download_url")
@@ -180,7 +200,9 @@ def validate_definition(data: object) -> dict[str, object]:
         raise ValidationError("ignored_patterns must be an array")
     normalized_ignored = [normalize_relative_path(pattern) for pattern in ignored]
     for pattern in normalized_ignored:
-        if pattern.casefold() in seen_paths:
-            raise ValidationError(f"ignored pattern shadows managed path: {pattern}")
+        folded_pattern = pattern.casefold()
+        for managed_path in managed_paths:
+            if fnmatchcase(managed_path.casefold(), folded_pattern):
+                raise ValidationError(f"ignored pattern shadows managed path: {pattern}")
     definition["ignored_patterns"] = normalized_ignored
     return definition

@@ -103,6 +103,24 @@ def test_validate_definition_rejects_ignored_shadow_of_managed_file() -> None:
         validate_definition(definition)
 
 
+def test_validate_definition_rejects_wildcard_ignored_shadow() -> None:
+    definition = valid_definition()
+    definition["ignored_patterns"] = ["Data/**"]
+    with pytest.raises(ValidationError, match="shadows managed"):
+        validate_definition(definition)
+
+
+def test_validate_definition_rejects_invalid_or_reversed_timestamps() -> None:
+    invalid = valid_definition()
+    invalid["generated_at"] = "not-a-timestamp"
+    with pytest.raises(ValidationError, match="UTC timestamp"):
+        validate_definition(invalid)
+    reversed_dates = valid_definition()
+    reversed_dates["expires_at"] = "2026-08-02T12:00:00Z"
+    with pytest.raises(ValidationError, match="later than generated_at"):
+        validate_definition(reversed_dates)
+
+
 @pytest.mark.parametrize("forbidden", ["ticket", "service_secret", "skymp_profile_id", "database_url"])
 def test_validate_definition_rejects_forbidden_fields(forbidden: str) -> None:
     definition = valid_definition()
