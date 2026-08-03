@@ -16,8 +16,8 @@
 - Passwords contain at least 12 characters and have a strict 1,024-byte UTF-8 maximum.
 - Access credentials expire in no more than 900 seconds; launcher refresh credentials expire in no more than 2,592,000 seconds; game tickets expire in no more than 60 seconds; password-reset tokens expire in 1,800 seconds.
 - Password reset and administrative disable revoke every web session and launcher refresh family for the account.
-- Discord OAuth, social linking, inventories, guilds, trading, forum authorization, and multi-character selection are outside this plan.
-- The website Discord control remains an outbound community link labeled `Join our Discord`; it does not call this API, authenticate a user, create an account, or link an identity.
+- Website Discord OAuth sign-up/sign-in, explicit account linking, and official-server joining are included. Discord authentication inside the Tauri launcher, inventories, guild management, trading, forum authorization, and multi-character selection are outside this plan.
+- `Continue with Discord` starts website OAuth; `Join our Discord` remains a separate outbound invite and never changes authentication state.
 - No existing table is dropped and no record is changed until a verified backup exists and the four observed legacy tables are reconfirmed empty.
 
 ---
@@ -543,7 +543,80 @@
 
 ---
 
-### Task 9: Add Production Gates, Backup Checks, and Deployment Runbook
+### Task 9: Add Discord Website OAuth, Explicit Linking, and Server Join
+
+**Files:**
+- Create: `backend/src/services/discord-oauth.ts`
+- Create: `backend/src/routes/discord-auth.ts`
+- Create: `backend/src/repositories/external-identities.ts`
+- Create: `backend/tests/discord-auth.test.ts`
+- Create: `backend/tests/discord-guild-join.test.ts`
+- Modify: `backend/src/db/migrations/001_unified_accounts.sql`
+- Modify: `backend/src/config.ts`
+- Modify: `backend/src/app.ts`
+
+**Interfaces:**
+- Produces: `GET /auth/discord/start`, `GET /auth/discord/callback`, `POST /auth/discord/complete`, and `POST /auth/discord/link`.
+- Consumes: Discord authorization-code endpoints, authenticated user endpoint, `identify email guilds.join` scopes, exact callback `https://api.kingdomsofveloria.com/auth/discord/callback`, and a server-side bot token used only for official-server joining.
+- Produces: a restricted completion session for new Discord identities; never returns Discord tokens to browser JavaScript.
+
+- [ ] **Step 1: Write failing OAuth state and callback tests**
+
+  Cover a 10-minute maximum state lifetime, state digest-only storage, single use, replay, wrong intent, mismatched authenticated account on link, Discord denial, code-exchange failure, exact callback URI, exact scope set, and safe redirect to the website.
+
+  ```ts
+  const start = await app.inject({ method: "GET", url: "/auth/discord/start?intent=signup" });
+  expect(start.statusCode).toBe(302);
+  const authorization = new URL(start.headers.location!);
+  expect(authorization.origin).toBe("https://discord.com");
+  expect(authorization.searchParams.get("scope")).toBe("identify email guilds.join");
+  expect(authorization.searchParams.get("redirect_uri")).toBe("https://api.kingdomsofveloria.com/auth/discord/callback");
+  ```
+
+- [ ] **Step 2: Write failing collision and completion tests**
+
+  Cover new Discord identity, unique Discord ID, existing Discord sign-in, matching-email refusal to auto-link, explicit password-confirmed link, already-linked Discord refusal, character-name collision, launcher-password policy, Seven Edicts acceptance, and email verification state.
+
+- [ ] **Step 3: Write failing official-server join tests**
+
+  Assert the Discord user access token is sent only in the server-side guild-member request body, the bot token only in its authorization header, the configured guild ID cannot come from the browser, successful `201/204` is accepted, and Discord failure preserves the Veloria account while returning `discord_join_retry_available` plus the configured public invite URL.
+
+- [ ] **Step 4: Verify RED**
+
+  Run: `cd backend; pnpm.cmd test -- tests/discord-auth.test.ts tests/discord-guild-join.test.ts`
+
+- [ ] **Step 5: Extend the schema and configuration**
+
+  Add `external_identities` with unique `(provider, provider_user_id)` and one Discord identity per account. Add `oauth_states` with state digest, intent, optional bound account, return-path key, expiry, and consumed time. Validate `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, and `DISCORD_INVITE_URL` only in production; errors never include their values.
+
+- [ ] **Step 6: Implement the authorization-code flow**
+
+  Generate random state, store only its digest, request only `identify email guilds.join`, consume state before mutation, exchange the code server-side, fetch `/users/@me`, and discard Discord access/refresh tokens after identity processing and the bounded server-join attempt. Do not store them in sessions, cookies, audit rows, or logs.
+
+- [ ] **Step 7: Implement safe sign-up, sign-in, and linking**
+
+  New identities receive a restricted, opaque, HttpOnly completion session. Completion requires character name, launcher password, terms acceptance, and verification policy. Existing Discord links create a web session. Matching email without an existing link returns `explicit_link_required`; linking requires a current web session plus recent Veloria password confirmation.
+
+- [ ] **Step 8: Implement official-server joining and invite fallback**
+
+  Use the configured guild ID and bot token only on the server. Treat successful existing membership as success. On rate limit or Discord failure, retain the Veloria account, record a redacted audit event, and show a retry action plus the separately configured `Join our Discord` invite.
+
+- [ ] **Step 9: Run focused and full tests**
+
+  Run: `cd backend; pnpm.cmd test -- tests/discord-auth.test.ts tests/discord-guild-join.test.ts`
+
+  Run: `cd backend; pnpm.cmd test`
+
+- [ ] **Step 10: Commit**
+
+  ```powershell
+  git add backend/src backend/tests
+  git commit -m "feat: add Discord website account flow"
+  ```
+
+---
+
+### Task 10: Add Production Gates, Backup Checks, and Deployment Runbook
 
 **Files:**
 - Create: `backend/scripts/check-production-contract.mjs`
@@ -611,7 +684,7 @@
 
 ## Backend Completion Gate
 
-The backend may be called integration-ready only when Tasks 1-9 pass locally and in CI. It may be called production-ready only after:
+The backend may be called integration-ready only when Tasks 1-10 pass locally and in CI. It may be called production-ready only after:
 
 1. the IONOS backup has been restored successfully into a disposable database;
 2. the intended Fastify VPS reaches IONOS MariaDB over verified TLS without exposing the database publicly;
@@ -624,6 +697,6 @@ The backend may be called integration-ready only when Tasks 1-9 pass locally and
 After this backend contract is integration-ready:
 
 - write the website integration plan against the actual supplied website source, preserving its current design and live content;
-- in that website plan, rename the misleading `Join via Discord instead` control to `Join our Discord`, retain the approved official community destination, and verify that activating it never changes website authentication state;
+- in that website plan, add distinct `Continue with Discord` and `Join our Discord` controls, retain the approved official invite destination, and prove only the OAuth control changes authentication state;
 - write the launcher integration plan to replace the fixed legacy origin and update the signed manifest ticket endpoint; and
 - write the production cutover plan covering signed launcher release, two-client validation, reversible legacy redirect, monitoring, and rollback.

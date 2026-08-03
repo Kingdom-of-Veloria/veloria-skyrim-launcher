@@ -25,9 +25,9 @@ This milestone includes:
 - website and launcher integration with the shared API; and
 - a final redirect from the legacy account portal to the new sign-in page.
 
-Discord OAuth, social account linking, inventories, guild management, trading, forum authorization, production SkyMP asset distribution, and character selection beyond the registered primary character are separate milestones. The schema may support those later capabilities, but this milestone does not implement them.
+Website Discord OAuth sign-up/sign-in, explicit Discord linking, and joining the official Discord server are included. Discord authentication in the Tauri launcher remains outside this milestone: Discord-created accounts choose a character name and launcher password before completion, then use the launcher's normal email-or-character-name login. Inventories, guild management, trading, forum authorization, production SkyMP asset distribution, and character selection beyond the registered primary character remain separate milestones.
 
-The website's Discord control is a community link only. It must be labeled `Join our Discord`, open the approved official Discord destination, and never claim or imply that Discord authenticates the website, creates an account, links an identity, or grants launcher access.
+The website exposes two distinct Discord controls. `Continue with Discord` starts website OAuth and may create or authenticate an account. `Join our Discord` opens the approved official server invite without changing website authentication state. Neither control may be mislabeled or silently perform the other's action.
 
 ## Architecture
 
@@ -135,6 +135,12 @@ Refresh credentials are never stored in plaintext. A replayed replaced credentia
 
 Retention and access are restricted by an explicit operational policy.
 
+### `external_identities` and `oauth_states`
+
+`external_identities` stores a unique Discord user ID, its owning Veloria account ID, creation/update times, and only the minimum display metadata required by the website. Discord access and refresh tokens are not retained after the identity and optional server join are completed.
+
+`oauth_states` stores only a hash of a cryptographically random, single-use state value, the requested intent (`signup`, `signin`, or `link`), an optional authenticated account binding for linking, the post-authentication return path allow-list key, and a short expiration. State is consumed atomically before account or identity mutation.
+
 ## Password Policy
 
 New passwords must contain at least 12 characters and remain within a strict maximum byte length to prevent resource-exhaustion attacks. The system does not impose composition rules that encourage predictable substitutions.
@@ -227,6 +233,16 @@ Access lifetime may be shorter but must not exceed 15 minutes. Refresh lifetime 
 
 The returned ticket is random, single-use, audience-bound, and valid for no more than 60 seconds. The database stores only its hash. Consumption is atomic; reused, expired, malformed, wrong-audience, or revoked tickets fail closed.
 
+### Discord website OAuth and server join
+
+`GET /auth/discord/start` creates a short-lived single-use state record and redirects to Discord's authorization-code flow with the exact registered callback `https://api.kingdomsofveloria.com/auth/discord/callback`. The requested scopes are limited to `identify`, `email`, and `guilds.join`.
+
+`GET /auth/discord/callback` validates and consumes state before exchanging the code server-side. The Discord client secret, bot token, authorization code, and access token never enter website JavaScript, browser storage, URLs after callback handling, logs, or the database. The API accepts identity data only from Discord's authenticated user endpoint.
+
+A new Discord user enters a restricted completion session and must choose a unique character name, set a policy-compliant launcher password, accept the Seven Edicts, and satisfy email verification policy before the Veloria account becomes active. A matching email never silently links to an existing account. Existing accounts must authenticate with their current Veloria password and explicitly approve linking. A Discord user ID can belong to only one Veloria account.
+
+After successful completion or linking, the API may add the Discord user to the configured Veloria server using Discord's `guilds.join` grant and a bot token held only in the production secret store. The bot must already be installed in that server with minimum required permissions. Server-join failure does not roll back or delete the Veloria account; the website shows a safe retry and the separate official invite link.
+
 ## Email Verification and Recovery
 
 Verification and reset links point to the official website and carry only random single-use tokens. Tokens are stored hashed, expire, and are consumed atomically. Email content never includes passwords or launcher credentials.
@@ -290,6 +306,7 @@ Automated tests must cover:
 - password-reset revocation of every web and launcher session;
 - role, whitelist, verification, disabled-account, and approved-character gates;
 - game-ticket lifetime, atomic consumption, audience binding, replay, and cleanup;
+- Discord state expiry/replay, exact callback, scope restriction, identity collision, explicit linking, completion gates, secret redaction, and server-join fallback;
 - request size, malformed JSON, unexpected fields, redirect, and origin rejection;
 - endpoint-specific rate limits and safe audit records; and
 - backup restoration and routing rollback without account loss.
@@ -300,6 +317,7 @@ Production validation includes a database backup restore drill, mail-delivery co
 
 - New players can register on the new website and verify their email.
 - Verified players can sign in using either email or character name.
+- Players can create or access a website account through Discord, explicitly link existing accounts, and join the official Discord server without exposing Discord secrets.
 - The website and launcher use the same authoritative account record and authorization rules.
 - The launcher securely rotates and stores refresh credentials and obtains a one-time 60-second game ticket.
 - Password reset and administrative disable revoke all active sessions.
