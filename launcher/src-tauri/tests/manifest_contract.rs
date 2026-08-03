@@ -252,3 +252,56 @@ fn rejects_an_unapproved_asset_download_hostname() {
 
     assert_eq!(error.code(), ErrorCode::ManifestDownloadUrlUnapproved);
 }
+
+#[test]
+fn rejects_a_signed_manifest_with_path_traversal() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload =
+        VALID_MANIFEST.replace("Data/Veloria/sample-core.txt", "Data/../outside-core.txt");
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestPathUnsafe);
+}
+
+#[test]
+fn rejects_case_insensitive_managed_destination_collisions() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut payload: serde_json::Value = serde_json::from_str(VALID_MANIFEST).unwrap();
+    let mut duplicate = payload["assets"][0].clone();
+    duplicate["id"] = serde_json::json!("veloria.sample-core-copy");
+    duplicate["path"] = serde_json::json!("data/veloria/SAMPLE-CORE.TXT");
+    payload["assets"].as_array_mut().unwrap().push(duplicate);
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let signature = signing_key.sign(&bytes).to_bytes();
+
+    let error =
+        verify_and_parse_manifest(&bytes, &signature, &trust_for(&signing_key), fixed_now())
+            .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestPathCollision);
+}
+
+#[test]
+fn rejects_an_ignored_pattern_that_shadows_a_managed_asset() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace("Data/Visuals/**", "Data/Veloria/**");
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+
+    let error = verify_and_parse_manifest(
+        payload.as_bytes(),
+        &signature,
+        &trust_for(&signing_key),
+        fixed_now(),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code(), ErrorCode::ManifestIgnoredPathOverlap);
+}

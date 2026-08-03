@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
+use globset::GlobBuilder;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+
+use crate::paths::{validate_manifest_path, validate_no_case_collisions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -17,6 +20,9 @@ pub enum ErrorCode {
     LauncherVersionUnsupported,
     RuntimeUnsupported,
     ManifestDownloadUrlUnapproved,
+    ManifestPathUnsafe,
+    ManifestPathCollision,
+    ManifestIgnoredPathOverlap,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -199,6 +205,12 @@ pub fn verify_and_parse_manifest(
     }
 
     for asset in &manifest.assets {
+        validate_manifest_path(&asset.path).map_err(|_| {
+            LauncherError::safe(
+                ErrorCode::ManifestPathUnsafe,
+                "The manifest contains an unsafe managed destination.",
+            )
+        })?;
         let parsed = url::Url::parse(&asset.download_url).map_err(|_| {
             LauncherError::safe(
                 ErrorCode::ManifestDownloadUrlUnapproved,
@@ -220,6 +232,56 @@ pub fn verify_and_parse_manifest(
             return Err(LauncherError::safe(
                 ErrorCode::ManifestDownloadUrlUnapproved,
                 "A managed asset download URL is not approved.",
+            ));
+        }
+    }
+
+    validate_no_case_collisions(manifest.assets.iter().map(|asset| asset.path.as_str())).map_err(
+        |_| {
+            LauncherError::safe(
+                ErrorCode::ManifestPathCollision,
+                "The manifest contains colliding managed destinations.",
+            )
+        },
+    )?;
+
+    for rule in &manifest.compatibility_rules {
+        for path in &rule.paths {
+            validate_manifest_path(path).map_err(|_| {
+                LauncherError::safe(
+                    ErrorCode::ManifestPathUnsafe,
+                    "The manifest contains an unsafe compatibility path.",
+                )
+            })?;
+        }
+    }
+
+    for pattern in &manifest.ignored_patterns {
+        validate_manifest_path(pattern).map_err(|_| {
+            LauncherError::safe(
+                ErrorCode::ManifestPathUnsafe,
+                "The manifest contains an unsafe ignored pattern.",
+            )
+        })?;
+        let matcher = GlobBuilder::new(pattern)
+            .case_insensitive(true)
+            .literal_separator(true)
+            .build()
+            .map_err(|_| {
+                LauncherError::safe(
+                    ErrorCode::ManifestPathUnsafe,
+                    "The manifest contains an invalid ignored pattern.",
+                )
+            })?
+            .compile_matcher();
+        if manifest
+            .assets
+            .iter()
+            .any(|asset| matcher.is_match(&asset.path))
+        {
+            return Err(LauncherError::safe(
+                ErrorCode::ManifestIgnoredPathOverlap,
+                "An ignored pattern overlaps a managed destination.",
             ));
         }
     }

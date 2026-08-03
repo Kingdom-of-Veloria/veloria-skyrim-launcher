@@ -1,4 +1,5 @@
 pub mod manifest;
+pub mod paths;
 
 pub const APP_IDENTIFIER: &str = "com.kingdomsofveloria.launcher";
 
