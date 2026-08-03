@@ -162,7 +162,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
                 <strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">
                   ${ready ? "Ready" : hasRepairable() ? "Required repair" : "Awaiting verification"}
                 </strong>
-                <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : "Signed managed files have not been checked."}</small>
+                <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : ready ? "Signed offline test manifest verified; no managed assets listed." : "Signed managed files have not been checked."}</small>
               </div>
               <div class="status-block" data-testid="compatibility-warnings">
                 <span class="field-label">Compatibility</span>

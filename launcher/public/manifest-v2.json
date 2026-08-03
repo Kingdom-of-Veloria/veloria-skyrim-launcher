@@ -1,0 +1,41 @@
+{
+  "schema_version": "2.0.0",
+  "release_id": "veloria-offline-test-2026.08.03.1",
+  "generated_at": "2026-08-03T12:00:00Z",
+  "expires_at": "2030-08-03T12:00:00Z",
+  "minimum_launcher_version": "0.1.0",
+  "runtime": {
+    "skyrim": "1.6.1170.0",
+    "skse": "2.2.6"
+  },
+  "game_server": {
+    "host": "play.kingdomsofveloria.com",
+    "port": 7777
+  },
+  "authentication": {
+    "ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"
+  },
+  "signing_key_id": "veloria-launcher-development-2026-01",
+  "policy_defaults": {
+    "managed-strict": {
+      "enforce_integrity": true,
+      "block_on_mismatch": true,
+      "auto_repair": false
+    },
+    "detect-only": {
+      "enforce_integrity": false,
+      "block_on_mismatch": false,
+      "auto_repair": false,
+      "log_telemetry": false
+    },
+    "ignored": {
+      "enforce_integrity": false,
+      "block_on_mismatch": false,
+      "auto_repair": false,
+      "log_telemetry": false
+    }
+  },
+  "assets": [],
+  "compatibility_rules": [],
+  "ignored_patterns": []
+}

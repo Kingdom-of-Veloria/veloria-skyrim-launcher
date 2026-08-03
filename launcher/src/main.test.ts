@@ -119,6 +119,27 @@ describe("launcher interface", () => {
     );
   });
 
+  it("identifies a successful zero-asset report as an authenticated offline test", async () => {
+    const zeroAssetSummary: VerificationSummary = {
+      ...validSummary,
+      report: { components: [] },
+    };
+    renderLauncher(
+      fakeBridge({ verifyInstallation: vi.fn(async () => zeroAssetSummary) }),
+      document.querySelector("#app")!,
+    );
+
+    await click("Select Skyrim");
+    await click("Verify");
+
+    expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
+      "Ready",
+    );
+    expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
+      "Signed offline test manifest verified; no managed assets listed.",
+    );
+  });
+
   it("ignores stale progress messages", async () => {
     const bridge = fakeBridge({
       verifyInstallation: vi.fn(async (_id, onProgress) => {

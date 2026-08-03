@@ -7,6 +7,8 @@ $configPath = Join-Path $launcherRoot 'src-tauri\tauri.conf.json'
 $capabilityPath = Join-Path $launcherRoot 'src-tauri\capabilities\default.json'
 $bundleRoot = Join-Path $launcherRoot 'src-tauri\target\release\bundle'
 $failures = [System.Collections.Generic.List[string]]::new()
+$manifestPath = Join-Path $launcherRoot 'public\manifest-v2.json'
+$signaturePath = Join-Path $launcherRoot 'public\manifest-v2.sig'
 
 function Add-Failure([string]$Message) {
     $failures.Add($Message)
@@ -26,6 +28,14 @@ if ($config.version -ne '0.1.0') {
 }
 if ($config.identifier -ne 'com.kingdomsofveloria.launcher') {
     Add-Failure 'The application identifier changed unexpectedly.'
+}
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    Add-Failure 'The bundled offline manifest is missing.'
+}
+if (-not (Test-Path -LiteralPath $signaturePath -PathType Leaf)) {
+    Add-Failure 'The bundled detached signature is missing.'
+} elseif ((Get-Item -LiteralPath $signaturePath).Length -ne 64) {
+    Add-Failure 'The bundled detached Ed25519 signature must be exactly 64 bytes.'
 }
 
 $capabilityText = Get-Content -Raw -LiteralPath $capabilityPath
