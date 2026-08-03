@@ -147,7 +147,7 @@
 - Create: `backend/src/bridge/repositories/events.ts`
 - Create: `backend/src/bridge/repositories/nonces.ts`
 - Create: `backend/src/bridge/repositories/audit.ts`
-- Create: `backend/tests/integration/bridge/schema.test.ts`
+- Modify: `backend/tests/integration/bridge/schema.test.ts`
 - Create: `backend/tests/bridge/repository-boundary.test.ts`
 
 **Interfaces:**
@@ -157,7 +157,7 @@
 
 - [ ] **Step 1: Write failing schema invariants**
 
-  Assert InnoDB, `utf8mb4`, UTC timestamps, binary UUID storage or validated ASCII UUID columns, unique `(server_id, idempotency_key)`, unique `(stream_id, sequence_number)`, foreign keys, no secret column, and no `FLOAT` or `DOUBLE` column.
+  Assert InnoDB, `utf8mb4`, UTC timestamps, `BINARY(16)` storage for every persistent UUID column, unique `(server_id, idempotency_key)`, unique `(stream_id, sequence_number)`, foreign keys, no secret column, and no `FLOAT` or `DOUBLE` column.
 
   ```ts
   expect(columnTypes).not.toContain("float");
