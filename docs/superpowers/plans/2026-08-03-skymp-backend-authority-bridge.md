@@ -153,7 +153,7 @@
 **Interfaces:**
 - Produces: `withTransaction<T>(pool, operation): Promise<T>` and repositories that accept a `PoolConnection` for all mutations.
 - Produces tables: `skymp_servers`, `game_connections`, `action_requests`, `character_event_streams`, `outbox_events`, `event_consumer_cursors`, `bridge_channel_credentials`, `bridge_worker_leases`, `bridge_snapshots`, `security_nonces`, and `gameplay_audit`.
-- Consumes: account API tables `accounts`, `characters`, and `game_tickets` without redefining them.
+- Consumes: account API tables `accounts` and `game_tickets` without redefining them. In v1, `accounts.id` is the one-to-one playable character identity; the empty legacy `characters` table is not used.
 
 - [ ] **Step 1: Write failing schema invariants**
 
@@ -298,7 +298,7 @@
 - Modify: `backend/src/app.ts`
 
 **Interfaces:**
-- Produces: `POST /internal/skymp/v1/admissions/consume` and `POST /internal/skymp/v1/connections/:bindingId/close`.
+- Produces: `POST /internal/skymp/v1/admissions/consume` and `POST /internal/skymp/v1/connections/:bindingId/close`. The returned v1 `character.id` is the admitted account's `BINARY(16)` identity encoded only at the protocol boundary.
 - Produces response: `{ bindingId, character: { id, displayName }, expiresAt, eventStreamId }`.
 - Consumes: account API `game_tickets` repository, HMAC authentication, durable nonce, `skymp_servers`, and `game_connections`.
 

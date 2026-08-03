@@ -48,7 +48,7 @@ The SkyMP server adapter owns live connection state, character presence, movemen
 
 ### 2.3 Hardened Fastify backend
 
-The Fastify backend owns accounts, characters, admission tickets, durable connection bindings, currency, persistent inventory, permissions, ownership, audit history, idempotency outcomes, and authoritative gameplay results. Redis accelerates replay filtering, rate limiting, leases, and short-lived coordination, but MySQL remains the durable source of truth.
+The Fastify backend owns accounts, v1 playable-character identities, admission tickets, durable connection bindings, currency, persistent inventory, permissions, ownership, audit history, idempotency outcomes, and authoritative gameplay results. In v1, one account is one playable character and the account's `BINARY(16)` ID is the bridge character identity. Redis accelerates replay filtering, rate limiting, leases, and short-lived coordination, but MySQL remains the durable source of truth.
 
 ## 3. Components
 
@@ -142,7 +142,7 @@ Stores server identity, environment, operational status, allowed capabilities, a
 
 ### `game_connections`
 
-Stores the character-to-server binding, safe SkyMP actor reference, connection lifecycle state, creation time, expiry or closure time, and version.
+Stores the v1 account/character-to-server binding using the account's `BINARY(16)` ID, safe SkyMP actor reference, connection lifecycle state, creation time, expiry or closure time, and version.
 
 ### `action_requests`
 

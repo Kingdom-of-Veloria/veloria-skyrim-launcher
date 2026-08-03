@@ -75,6 +75,8 @@ Login accepts a single `identity` field. The API normalizes it as an email when 
 - `email_normalized`: unique indexed lookup value.
 - `character_name`: display character name.
 - `character_name_normalized`: unique binary-collated indexed lookup value.
+
+For the v1 release, one account represents exactly one playable character. The account's `BINARY(16)` `id` is therefore also the authoritative character identity used by game tickets and the SkyMP bridge. The empty legacy `characters` table is not migrated, dropped, or used by v1. Supporting multiple characters per account requires a separate approved schema and migration design.
 - `password_hash`: versioned Argon2id or approved bcrypt hash; plaintext and reversible passwords are forbidden.
 - `role`: constrained account role with least-privilege default.
 - `whitelist_state`: constrained pending, approved, or denied state.

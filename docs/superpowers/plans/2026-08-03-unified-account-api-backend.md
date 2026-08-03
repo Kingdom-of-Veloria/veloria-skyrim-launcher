@@ -178,6 +178,8 @@
   - `game_tickets` with ticket hash, audience, expiry, and atomic consumption field; and
   - `auth_audit` with event category/result, optional account ID, correlation ID, reduced source hash, and timestamp.
 
+  For v1, `accounts.id` is also the one-to-one playable character identity consumed by game tickets and the SkyMP bridge. Do not create, migrate, drop, or write the empty legacy `characters` table. Update the already-authored bridge migration `002_skymp_authority_bridge.sql` so every account/character reference uses `BINARY(16)` and references `accounts(id)`; replace its prior ASCII `CHAR(36)` account/character assumption without weakening its UUID checks for bridge-owned UUID fields.
+
   Add foreign keys with `ON DELETE RESTRICT`. Do not add cascade deletion for accounts.
 
 - [ ] **Step 4: Implement focused repositories**
