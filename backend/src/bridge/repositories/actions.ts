@@ -1,5 +1,5 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
-import { invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
+import { BridgeRepositoryError, invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
 
 export type ActionRequestState = "received" | "processing" | "completed" | "rejected" | "failed";
 export type VersionedPayload = { version: number; [key: string]: unknown };
@@ -129,10 +129,10 @@ export async function findActionRequest(
     const row = rows[0];
     return row ? actionRequestFromRow(row) : null;
   } catch (error) {
-    if (error instanceof Error && error.message === "bridge_repository_invalid_record") {
+    if (error instanceof BridgeRepositoryError) {
       throw error;
     }
-    throw new Error("bridge_repository_unavailable");
+    throw error;
   }
 }
 

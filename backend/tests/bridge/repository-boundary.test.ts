@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createActionRequest, findActionRequest } from "../../src/bridge/repositories/actions.js";
-import { appendOutboxEvent, createBridgeSnapshot } from "../../src/bridge/repositories/events.js";
+import { BridgeRepositoryError } from "../../src/bridge/repositories/boundary.js";
+import { appendOutboxEvent, createBridgeSnapshot, reserveNextSequence } from "../../src/bridge/repositories/events.js";
 import { withTransaction } from "../../src/db/transaction.js";
 
 describe("SkyMP bridge repository boundary", () => {
@@ -208,5 +209,32 @@ describe("SkyMP bridge repository boundary", () => {
       "bridge_repository_conflict",
     );
     await expect(createActionRequest(connection as never, request)).rejects.not.toThrow(privateMessage);
+  });
+
+  it.each([
+    {
+      name: "findActionRequest",
+      operation: (connection: never) => findActionRequest(connection, "01987056-0000-7000-8000-000000000030"),
+    },
+    {
+      name: "reserveNextSequence",
+      operation: (connection: never) => reserveNextSequence(connection, "01987056-0000-7000-8000-000000000031", new Date("2026-08-03T00:00:00.000Z")),
+    },
+  ])("preserves a typed safe database failure from %s", async ({ operation }) => {
+    const privateMessage = "ER_ACCESS_DENIED mysql://private-user:private-password@db.example.test/veloria";
+    const connection = {
+      execute: async () => {
+        const error = new Error(privateMessage) as Error & { code: string };
+        error.code = "ER_ACCESS_DENIED_ERROR";
+        throw error;
+      },
+    };
+
+    await expect(operation(connection as never)).rejects.toSatisfy((error: unknown) => {
+      return error instanceof BridgeRepositoryError &&
+        error.code === "bridge_repository_unavailable" &&
+        !error.message.includes(privateMessage) &&
+        !error.message.includes("mysql://");
+    });
   });
 });

@@ -50,3 +50,9 @@
 - Expanded the disposable MariaDB 11.4 suite to assert all required bridge foreign keys exactly, UUID constraint coverage and rejection, JSON/state CHECK rejection, UTF-8/InnoDB/index rules, lease name/owner/expiry, snapshot uniqueness/digest, non-UTC-session `DATETIME` stability, and concurrent lease acquisition.
 - Fresh verification: official Node `v22.20.0` ran 16 focused tests (12 repository-boundary plus 4 MariaDB integration) with zero failures; `tsc -p tsconfig.json` and `git diff --check` passed. Docker resources were disposable and automatically stopped; no production connection or secret was used.
 - Dependency gate remains: predecessor account tables are synthetic test parents with ASCII-binary UUID IDs. This Task 2 migration must follow account migration 001 that establishes the same representation; no account migration was defined or changed.
+
+## Fix round 2 evidence
+
+- `findActionRequest` and `reserveNextSequence` now preserve `BridgeRepositoryError` instances emitted by the redacted `mysql2` boundary. Malformed persisted JSON, invalid action state, missing sequence rows, and invalid numeric values still use the explicit `bridge_repository_invalid_record` domain error.
+- Added focused regressions that inject credential-bearing `ER_ACCESS_DENIED` errors into both methods and assert the typed `BridgeRepositoryError` with code `bridge_repository_unavailable`; neither raw URL nor credential-bearing message is exposed.
+- Fresh official Node `v22.20.0` verification: repository-boundary suite passed 14 tests, `tsc -p tsconfig.json` passed, and `git diff --check` passed. No database/container was started for this read-path-only fix.

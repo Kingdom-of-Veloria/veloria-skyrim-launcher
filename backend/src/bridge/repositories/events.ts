@@ -1,6 +1,6 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import type { VersionedPayload } from "./actions.js";
-import { invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
+import { BridgeRepositoryError, invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
 
 export interface CharacterEventStream {
   id: string;
@@ -86,10 +86,10 @@ export async function reserveNextSequence(
     );
     return sequence;
   } catch (error) {
-    if (error instanceof Error && error.message === "bridge_repository_invalid_record") {
+    if (error instanceof BridgeRepositoryError) {
       throw error;
     }
-    throw new Error("bridge_repository_unavailable");
+    throw error;
   }
 }
 
