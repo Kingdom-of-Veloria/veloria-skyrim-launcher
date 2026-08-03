@@ -202,7 +202,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <div class="status-block" data-testid="integrity-summary">
                 <span class="field-label">Integrity state</span>
                 <strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">
-                  ${ready ? "Ready" : hasRepairable() ? "Required repair" : integrityValid() ? "Client Not Ready" : "Awaiting verification"}
+                  ${ready ? "Ready" : hasRepairable() ? "Required Repair" : integrityValid() ? "Client Not Ready" : "Awaiting Verification"}
                 </strong>
                 <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small>
               </div>

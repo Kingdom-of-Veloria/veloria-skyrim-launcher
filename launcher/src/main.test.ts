@@ -85,6 +85,10 @@ function integritySummary(): string {
   return document.querySelector('[data-testid="integrity-summary"]')?.textContent ?? "";
 }
 
+function integrityStatus(): string {
+  return document.querySelector('[data-testid="integrity-summary"] .status-title')?.textContent?.trim() ?? "";
+}
+
 describe("launcher interface", () => {
   beforeEach(() => {
     document.body.innerHTML = '<main id="app"></main>';
@@ -178,9 +182,7 @@ describe("launcher interface", () => {
     await click("Select Skyrim");
     await click("Verify");
 
-    expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
-      "Required repair",
-    );
+    expect(integrityStatus()).toBe("Required Repair");
     expect((document.querySelector('[data-action="repair"]') as HTMLButtonElement).disabled).toBe(
       false,
     );
@@ -232,6 +234,30 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
       "Signed development manifest verified; required SkyMP assets are not published.",
     );
+  });
+
+  it("uses Awaiting Verification when a non-repairable integrity failure blocks readiness", async () => {
+    const summary: VerificationSummary = {
+      ...validSummary,
+      report: {
+        components: [
+          {
+            ...validSummary.report.components[0],
+            status: "hash-mismatch",
+            repair_eligible: false,
+          },
+        ],
+      },
+    };
+    renderLauncher(
+      fakeBridge({ verifyInstallation: vi.fn(async () => summary) }),
+      root(),
+    );
+
+    await click("Select Skyrim");
+    await click("Verify");
+
+    expect(integrityStatus()).toBe("Awaiting Verification");
   });
 
   it("labels a valid empty manifest as Client Not Ready", async () => {
