@@ -1,3 +1,4 @@
+pub mod commands;
 pub mod manifest;
 pub mod paths;
 pub mod repair;
@@ -7,7 +8,16 @@ pub const APP_IDENTIFIER: &str = "com.kingdomsofveloria.launcher";
 
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::LauncherState::new(
+            commands::development_trust_policy(),
+        ))
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            commands::select_game_directory,
+            commands::verify_installation,
+            commands::repair_installation,
+            commands::get_operation_status,
+        ])
         .run(tauri::generate_context!())
         .expect("failed to run Kingdoms of Veloria launcher");
 }
