@@ -56,6 +56,7 @@ export interface SkyMpVerificationContext {
   redis: RedisStore;
   serverKeys: ServerKeyProvider;
   servers: SkyMpServerMetadataProvider;
+  expectedEnvironment: SkyMpServerMetadata["environment"];
 }
 
 const signingHeaders = [
@@ -161,7 +162,9 @@ export async function verifySkyMpRequest(
     return reject("authentication_unavailable");
   }
   if (!server) return reject("unknown_server");
-  if (server.status !== "active") return reject("server_disabled");
+  if (server.status !== "active" || server.environment !== context.expectedEnvironment) {
+    return reject("server_disabled");
+  }
 
   const allowedVersion = headers.keyVersion === server.currentKeyVersion ||
     (server.nextKeyVersion !== null && headers.keyVersion === server.nextKeyVersion);

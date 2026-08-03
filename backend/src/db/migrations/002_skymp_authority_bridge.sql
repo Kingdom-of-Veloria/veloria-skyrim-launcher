@@ -8,12 +8,23 @@ CREATE TABLE skymp_servers (
   public_name VARCHAR(128) NOT NULL,
   current_key_version VARCHAR(64) NOT NULL,
   next_key_version VARCHAR(64) NULL,
+  capabilities JSON NOT NULL,
   created_at DATETIME(6) NOT NULL,
   updated_at DATETIME(6) NOT NULL,
   PRIMARY KEY (id),
   CONSTRAINT chk_skymp_servers_id CHECK (id REGEXP '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'),
   CONSTRAINT chk_skymp_servers_environment CHECK (environment IN ('development', 'test', 'production')),
-  CONSTRAINT chk_skymp_servers_status CHECK (status IN ('active', 'disabled', 'draining'))
+  CONSTRAINT chk_skymp_servers_status CHECK (status IN ('active', 'disabled', 'draining')),
+  CONSTRAINT chk_skymp_servers_capabilities CHECK (
+    COALESCE(
+      JSON_TYPE(capabilities) = 'OBJECT'
+      AND JSON_LENGTH(capabilities) = 2
+      AND JSON_TYPE(JSON_EXTRACT(capabilities, '$.version')) = 'INTEGER'
+      AND JSON_EXTRACT(capabilities, '$.version') = 1
+      AND JSON_TYPE(JSON_EXTRACT(capabilities, '$.allowed')) = 'ARRAY',
+      0
+    )
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE game_connections (

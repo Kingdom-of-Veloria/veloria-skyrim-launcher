@@ -8,6 +8,9 @@ import { rawBodyDigestPlugin } from "./plugins/raw-body-digest.js";
 import { skyMpAuthPlugin } from "./plugins/skymp-auth.js";
 import { healthRoute } from "./routes/health.js";
 import type { RedisStore } from "./redis/redis-store.js";
+import type { Pool } from "mysql2/promise";
+import { MySqlSkyMpServerMetadataProvider } from "./bridge/repositories/servers.js";
+import { FileServerKeyProvider } from "./bridge/security/server-keys.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -27,6 +30,10 @@ export interface BuildAppOptions {
   skyMpAuthentication?: {
     serverKeys: ServerKeyProvider;
     servers: SkyMpServerMetadataProvider;
+  };
+  authoritativeSkyMpAuthentication?: {
+    databasePool: Pool;
+    serverKeysFile: string;
   };
 }
 
@@ -110,6 +117,12 @@ function defaultDependencies(
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
+  if (options.skyMpAuthentication && options.mode !== "test") {
+    throw new Error("bridge_dependencies_required");
+  }
+  if (options.mode === "production" && !options.authoritativeSkyMpAuthentication) {
+    throw new Error("bridge_dependencies_required");
+  }
   const dependencies = defaultDependencies(options.mode, options.dependencies ?? {});
 
   const app = Fastify({ logger: options.mode !== "test" });
@@ -123,7 +136,19 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       ...options.skyMpAuthentication,
       redis: dependencies.redis,
       clock: dependencies.clock,
+      expectedEnvironment: "test",
     });
+  }
+  if (options.authoritativeSkyMpAuthentication) {
+    const { databasePool, serverKeysFile } = options.authoritativeSkyMpAuthentication;
+    await app.register(skyMpAuthPlugin, {
+      serverKeys: new FileServerKeyProvider(serverKeysFile),
+      servers: new MySqlSkyMpServerMetadataProvider(databasePool),
+      redis: dependencies.redis,
+      clock: dependencies.clock,
+      expectedEnvironment: options.mode === "production" ? "production" : "development",
+    });
+    app.addHook("onClose", async () => { await databasePool.end(); });
   }
   await app.register(healthRoute);
   await app.ready();

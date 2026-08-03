@@ -4,6 +4,7 @@ import mysql from "mysql2/promise";
 import { GenericContainer, Wait } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { acquireWorkerLease } from "../../../src/bridge/repositories/events.js";
+import { MySqlSkyMpServerMetadataProvider } from "../../../src/bridge/repositories/servers.js";
 import { withTransaction } from "../../../src/db/transaction.js";
 
 const migrationPath = fileURLToPath(
@@ -82,6 +83,7 @@ describe("SkyMP bridge schema", () => {
     expect(columnTypes).not.toContain("double");
     expect(columns.filter((column) => String(column.column_name).endsWith("_at")).every((column) => String(column.column_type).includes("datetime"))).toBe(true);
     expect(columns.some((column) => column.column_name === "credential_digest" && column.data_type === "binary")).toBe(true);
+    expect(columns.some((column) => column.table_name === "skymp_servers" && column.column_name === "capabilities" && column.data_type === "longtext")).toBe(true);
     expect(columns.some((column) => /secret|hmac.*key|channel.*key/i.test(String(column.column_name)))).toBe(false);
     const [uuidChecks] = await connection.query<mysql.RowDataPacket[]>(`
       SELECT constraint_name FROM information_schema.table_constraints
@@ -160,11 +162,13 @@ describe("SkyMP bridge schema", () => {
     const at = "2026-08-03 00:00:00.000000";
     await connection.query("INSERT INTO accounts (id) VALUES (?)", [accountId]);
     await connection.query("INSERT INTO characters (id, account_id) VALUES (?, ?)", [characterId, accountId]);
-    await connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, created_at, updated_at) VALUES (?, 'test', 'active', 'synthetic', 'v1', ?, ?)", [serverId, at, at]);
+    await connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at) VALUES (?, 'test', 'active', 'synthetic', 'v1', '{\"version\":1,\"allowed\":[\"admission\"]}', ?, ?)", [serverId, at, at]);
     await connection.query("INSERT INTO character_event_streams (id, character_id, stream_kind, created_at, updated_at) VALUES (?, ?, 'character', ?, ?)", [streamId, characterId, at, at]);
 
-    await expect(connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, created_at, updated_at) VALUES ('not-a-uuid', 'test', 'active', 'synthetic', 'v1', ?, ?)", [at, at])).rejects.toThrow();
+    await expect(connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at) VALUES ('not-a-uuid', 'test', 'active', 'synthetic', 'v1', '{\"version\":1,\"allowed\":[]}', ?, ?)", [at, at])).rejects.toThrow();
     await expect(connection.query("UPDATE skymp_servers SET status = 'unknown' WHERE id = ?", [serverId])).rejects.toThrow();
+    await expect(connection.query("UPDATE skymp_servers SET capabilities = '{\"version\":2,\"allowed\":[]}' WHERE id = ?", [serverId])).rejects.toThrow();
+    await expect(connection.query("UPDATE skymp_servers SET capabilities = '{\"version\":1,\"allowed\":[],\"unknown\":true}' WHERE id = ?", [serverId])).rejects.toThrow();
     await expect(connection.query("INSERT INTO action_requests (id, server_id, character_id, idempotency_key, request_digest, action_type, action_version, state, correlation_id, created_at, updated_at) VALUES ('01987056-0000-7000-8000-000000000110', ?, ?, 'b', UNHEX(REPEAT('a', 64)), 'test', 1, 'received', 'bad-correlation', ?, ?)", [serverId, characterId, at, at])).rejects.toThrow();
     await expect(connection.query("INSERT INTO action_requests (id, server_id, character_id, idempotency_key, request_digest, action_type, action_version, state, response_code, response_payload, correlation_id, created_at, updated_at) VALUES ('01987056-0000-7000-8000-000000000105', ?, ?, 'a', UNHEX(REPEAT('a', 64)), 'test', 1, 'completed', 'ok', '{\"result\":true}', '01987056-0000-7000-8000-000000000106', ?, ?)", [serverId, characterId, at, at])).rejects.toThrow();
     await expect(connection.query("INSERT INTO outbox_events (id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest, delivery_state, available_at, correlation_id, created_at) VALUES ('01987056-0000-7000-8000-000000000107', ?, 1, 'test', 1, '{\"version\":0}', UNHEX(REPEAT('a', 64)), 'pending', ?, '01987056-0000-7000-8000-000000000108', ?)", [streamId, at, at])).rejects.toThrow();
@@ -180,7 +184,7 @@ describe("SkyMP bridge schema", () => {
     await connection.query("SET time_zone = '+05:00'");
     await connection.query("INSERT INTO accounts (id) VALUES (?)", [accountId]);
     await connection.query("INSERT INTO characters (id, account_id) VALUES (?, ?)", [characterId, accountId]);
-    await connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, created_at, updated_at) VALUES (?, 'test', 'active', 'utc', 'v1', ?, ?)", [serverId, at, at]);
+    await connection.query("INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at) VALUES (?, 'test', 'active', 'utc', 'v1', '{\"version\":1,\"allowed\":[]}', ?, ?)", [serverId, at, at]);
     await connection.query("INSERT INTO character_event_streams (id, character_id, stream_kind, created_at, updated_at) VALUES (?, ?, 'character', ?, ?)", [streamId, characterId, at, at]);
     const [stored] = await connection.query<mysql.RowDataPacket[]>("SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS value FROM skymp_servers WHERE id = ?", [serverId]);
     expect(stored[0]?.value).toBe(at);
@@ -193,6 +197,25 @@ describe("SkyMP bridge schema", () => {
     await expect(connection.query("INSERT INTO bridge_snapshots (id, stream_id, snapshot_version, payload, payload_digest, created_at) VALUES ('01987056-0000-7000-8000-000000000206', ?, 1, '{\"version\":1}', UNHEX(REPEAT('c', 64)), ?)", [streamId, at])).rejects.toThrow();
     const [snapshot] = await connection.query<mysql.RowDataPacket[]>("SELECT HEX(payload_digest) AS digest FROM bridge_snapshots WHERE stream_id = ?", [streamId]);
     expect(snapshot[0]?.digest).toBe("B".repeat(64));
+  });
+
+  it("reads authoritative server status, key versions, and capabilities through the MySQL provider", async () => {
+    const serverId = "01987056-0000-7000-8000-000000000301";
+    const at = "2026-08-03 00:00:00.000000";
+    await connection.query(
+      "INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, next_key_version, capabilities, created_at, updated_at) VALUES (?, 'production', 'disabled', 'authority', 'v7', 'v8', '{\"version\":1,\"allowed\":[\"admission\",\"actions.write\"]}', ?, ?)",
+      [serverId, at, at],
+    );
+    const provider = new MySqlSkyMpServerMetadataProvider(pool);
+    await expect(provider.findServerById(serverId)).resolves.toMatchObject({
+      id: serverId,
+      environment: "production",
+      status: "disabled",
+      currentKeyVersion: "v7",
+      nextKeyVersion: "v8",
+      capabilities: ["admission", "actions.write"],
+    });
+    await expect(provider.findServerById("01987056-0000-7000-8000-000000000399")).resolves.toBeNull();
   });
 
   it("allows exactly one concurrent first worker-lease acquisition", async () => {

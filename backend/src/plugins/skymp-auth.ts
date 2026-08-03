@@ -8,12 +8,14 @@ import {
   verifySkyMpRequest,
 } from "../bridge/security/hmac.js";
 import type { ServerKeyProvider } from "../bridge/security/server-keys.js";
+import { applyCapturedBodySemantics, SkyMpBodyError } from "./raw-body-digest.js";
 
 export interface SkyMpAuthPluginOptions {
   serverKeys: ServerKeyProvider;
   servers: SkyMpServerMetadataProvider;
   redis: RedisStore;
   clock: BridgeClock;
+  expectedEnvironment: "development" | "test" | "production";
 }
 
 declare module "fastify" {
@@ -32,13 +34,16 @@ export const skyMpAuthPlugin: FastifyPluginAsync<SkyMpAuthPluginOptions> = async
       const authenticated = await verifySkyMpRequest({
         method: request.method,
         target: request.raw.url ?? request.url,
-        rawBody: request.rawBody ?? Buffer.alloc(0),
+        rawBody: request.rawBodyCaptureComplete && request.rawBody
+          ? request.rawBody
+          : (() => { throw new SkyMpAuthenticationError("invalid_request"); })(),
         headers: request.headers,
         rawHeaders: request.raw.rawHeaders,
         clock: options.clock,
         redis: options.redis,
         serverKeys: options.serverKeys,
         servers: options.servers,
+        expectedEnvironment: options.expectedEnvironment,
       });
       Object.defineProperty(request, "skyMpServer", {
         value: authenticated,
@@ -46,6 +51,14 @@ export const skyMpAuthPlugin: FastifyPluginAsync<SkyMpAuthPluginOptions> = async
         writable: false,
         configurable: false,
       });
+      try {
+        applyCapturedBodySemantics(request);
+      } catch (error) {
+        if (error instanceof SkyMpBodyError) {
+          return reply.code(error.statusCode).send({ code: error.code });
+        }
+        return reply.code(400).send({ code: "invalid_body" });
+      }
     } catch (error) {
       if (!(error instanceof SkyMpAuthenticationError)) {
         return reply.code(401).send({ code: "skymp_auth_failed" });

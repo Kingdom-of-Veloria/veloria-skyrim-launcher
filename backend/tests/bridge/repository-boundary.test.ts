@@ -2,9 +2,110 @@ import { describe, expect, it } from "vitest";
 import { createActionRequest, findActionRequest } from "../../src/bridge/repositories/actions.js";
 import { BridgeRepositoryError } from "../../src/bridge/repositories/boundary.js";
 import { appendOutboxEvent, createBridgeSnapshot, reserveNextSequence } from "../../src/bridge/repositories/events.js";
+import {
+  createSkyMpServer,
+  findSkyMpServer,
+  MySqlSkyMpServerMetadataProvider,
+} from "../../src/bridge/repositories/servers.js";
 import { withTransaction } from "../../src/db/transaction.js";
 
 describe("SkyMP bridge repository boundary", () => {
+  it("writes versioned capability metadata without any secret material", async () => {
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        calls.push({ sql, values });
+        return [{ affectedRows: 1 }];
+      },
+    };
+    await createSkyMpServer(connection as never, {
+      id: "01987056-0000-7000-8000-000000000001",
+      environment: "test",
+      status: "active",
+      publicName: "Synthetic",
+      currentKeyVersion: "v1",
+      nextKeyVersion: null,
+      capabilities: ["admission", "actions.write"],
+      createdAt: new Date("2026-08-03T00:00:00.000Z"),
+      updatedAt: new Date("2026-08-03T00:00:00.000Z"),
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sql).toContain("capabilities");
+    expect(calls[0]?.values).toContain('{"version":1,"allowed":["admission","actions.write"]}');
+    expect(JSON.stringify(calls)).not.toMatch(/secret|hmac/i);
+  });
+
+  it("strictly decodes versioned authoritative server capabilities", async () => {
+    const connection = {
+      execute: async () => [[{
+        id: "01987056-0000-7000-8000-000000000001",
+        environment: "production",
+        status: "active",
+        public_name: "Veloria One",
+        current_key_version: "v1",
+        next_key_version: "v2",
+        capabilities: '{"version":1,"allowed":["admission","actions.write"]}',
+        created_at: new Date("2026-08-03T00:00:00.000Z"),
+        updated_at: new Date("2026-08-03T00:00:00.000Z"),
+      }]],
+    };
+
+    await expect(findSkyMpServer(connection as never, "01987056-0000-7000-8000-000000000001"))
+      .resolves.toMatchObject({
+        environment: "production",
+        status: "active",
+        currentKeyVersion: "v1",
+        nextKeyVersion: "v2",
+        capabilities: ["admission", "actions.write"],
+      });
+  });
+
+  it.each([
+    '{"version":2,"allowed":["admission"]}',
+    '{"version":1,"allowed":"admission"}',
+    '{"version":1,"allowed":["admission","admission"]}',
+    '{"version":1,"allowed":["INVALID CAPABILITY"]}',
+    '{"version":1,"allowed":[],"unknown":true}',
+    "{malformed-json",
+  ])("fails closed on malformed authoritative capabilities: %s", async (capabilities) => {
+    const connection = { execute: async () => [[{
+      id: "01987056-0000-7000-8000-000000000001",
+      environment: "test",
+      status: "active",
+      public_name: "Synthetic",
+      current_key_version: "v1",
+      next_key_version: null,
+      capabilities,
+      created_at: new Date("2026-08-03T00:00:00.000Z"),
+      updated_at: new Date("2026-08-03T00:00:00.000Z"),
+    }]] };
+    await expect(findSkyMpServer(connection as never, "01987056-0000-7000-8000-000000000001"))
+      .rejects.toMatchObject({ code: "bridge_repository_invalid_record" });
+  });
+
+  it("returns null for a missing authoritative server", async () => {
+    const connection = { execute: async () => [[]] };
+    await expect(findSkyMpServer(connection as never, "01987056-0000-7000-8000-000000000099"))
+      .resolves.toBeNull();
+  });
+
+  it("releases provider connections and preserves only safe repository errors", async () => {
+    let released = false;
+    const privateMessage = "ER_ACCESS_DENIED mysql://private-user:private-password@db.example.test/veloria";
+    const connection = {
+      execute: async () => { throw new Error(privateMessage); },
+      release: () => { released = true; },
+    };
+    const provider = new MySqlSkyMpServerMetadataProvider({
+      getConnection: async () => connection,
+    } as never);
+    const failure = await provider.findServerById("01987056-0000-7000-8000-000000000001")
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "bridge_repository_unavailable" });
+    expect(JSON.stringify(failure)).not.toContain("private-password");
+    expect(released).toBe(true);
+  });
+
   it("commits a caller operation on one acquired connection and always releases it", async () => {
     const calls: string[] = [];
     const connection = {

@@ -140,6 +140,7 @@ function request(options: {
     redis: options.redis ?? new TestRedis(),
     serverKeys: options.keyProvider ?? keys,
     servers: servers(options.metadata === undefined ? activeServer : options.metadata),
+    expectedEnvironment: "test" as const,
   };
 }
 
@@ -190,6 +191,7 @@ describe("SkyMP HMAC authentication", () => {
     ["unknown server", { requestedServerId: "01989bf2-0000-7000-8000-000000000099", metadata: null }, "unknown_server"],
     ["disabled server", { metadata: { ...activeServer, status: "disabled" as const } }, "server_disabled"],
     ["draining server", { metadata: { ...activeServer, status: "draining" as const } }, "server_disabled"],
+    ["wrong environment", { metadata: { ...activeServer, environment: "production" as const } }, "server_disabled"],
     ["wrong version", { keyVersion: "v9" }, "key_version_rejected"],
   ])("rejects %s before granting file-based trust", async (_name, options, code) => {
     await expect(verifySkyMpRequest(request(options))).rejects.toMatchObject({ code });
@@ -317,6 +319,45 @@ describe("external SkyMP server key file", () => {
 });
 
 describe("Fastify SkyMP authentication plugins", () => {
+  async function buildPayloadApp() {
+    const app = Fastify({ logger: false });
+    await app.register(rawBodyDigestPlugin);
+    await app.register(skyMpAuthPlugin, {
+      serverKeys: keys,
+      servers: servers(),
+      redis: new TestRedis(),
+      clock: { now: () => fixedNow },
+      expectedEnvironment: "test",
+    });
+    app.post("/payload", {
+      config: { skyMpAuthenticated: true },
+      schema: {
+        body: {
+          anyOf: [
+            { type: "object" },
+            { type: "string" },
+          ],
+        },
+      },
+    }, async (request) => ({
+      kind: Buffer.isBuffer(request.body) ? "buffer" : typeof request.body,
+      value: Buffer.isBuffer(request.body) ? request.body.toString("base64") : request.body,
+      digest: request.rawBodySha256,
+    }));
+    await app.ready();
+    return app;
+  }
+
+  function authHeaders(body: Buffer, nonce: string) {
+    return {
+      "x-kov-server-id": serverId,
+      "x-kov-key-version": "v1",
+      "x-kov-timestamp": timestamp,
+      "x-kov-nonce": nonce,
+      "x-kov-signature": signatureFor({ body, target: "/payload", nonce }),
+    };
+  }
+
   it("registers injected authentication plugins through the application boundary", async () => {
     const app = await buildApp({
       mode: "test",
@@ -327,11 +368,37 @@ describe("Fastify SkyMP authentication plugins", () => {
     await app.close();
   });
 
+  it("rejects arbitrary metadata providers in production mode", async () => {
+    await expect(buildApp({
+      mode: "production",
+      skyMpAuthentication: { serverKeys: keys, servers: servers() },
+    })).rejects.toThrow("bridge_dependencies_required");
+  });
+
+  it("constructs the authoritative MySQL metadata adapter for production", async () => {
+    let poolClosed = false;
+    const databasePool = {
+      getConnection: async () => { throw new Error("not queried during registration"); },
+      end: async () => { poolClosed = true; },
+    };
+    const app = await buildApp({
+      mode: "production",
+      authoritativeSkyMpAuthentication: {
+        databasePool: databasePool as never,
+        serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+      },
+    });
+    expect(app.hasPlugin("kov-skymp-auth")).toBe(true);
+    await app.close();
+    expect(poolClosed).toBe(true);
+  });
+
   it("authenticates the digest of exact JSON bytes and installs immutable identity", async () => {
     const app = Fastify({ logger: false });
     await app.register(rawBodyDigestPlugin);
     await app.register(skyMpAuthPlugin, {
       serverKeys: keys, servers: servers(), redis: new TestRedis(), clock: { now: () => fixedNow },
+      expectedEnvironment: "test",
     });
     app.post("/secure", { config: { skyMpAuthenticated: true } }, async (request) => ({
       server: request.skyMpServer,
@@ -369,6 +436,7 @@ describe("Fastify SkyMP authentication plugins", () => {
     await app.register(rawBodyDigestPlugin);
     await app.register(skyMpAuthPlugin, {
       serverKeys: keys, servers: servers(), redis: new TestRedis(), clock: { now: () => fixedNow },
+      expectedEnvironment: "test",
     });
     app.post("/secure", {
       config: { skyMpAuthenticated: true },
@@ -389,6 +457,141 @@ describe("Fastify SkyMP authentication plugins", () => {
     expect(response.json()).toEqual({ code: "skymp_auth_failed" });
     expect(response.body).not.toContain("signature");
     expect(response.body).not.toContain(currentSecret.toString("base64url"));
+    await app.close();
+  });
+
+  it.each([
+    ["text/plain", Buffer.from("exact text bytes", "utf8"), "string", "exact text bytes"],
+    ["application/octet-stream", Buffer.from([0, 1, 2, 127, 128, 255]), "buffer", "AAECf4D/"],
+  ])("authenticates exact non-JSON %s bytes", async (contentType, body, kind, value) => {
+    const app = await buildPayloadApp();
+    const nonce = `non-json-${kind}-0123456789abcdef`;
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: { "content-type": contentType, ...authHeaders(body, nonce) },
+      payload: body,
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ kind, value });
+    await app.close();
+  });
+
+  it("does not authenticate altered text bytes as an empty payload", async () => {
+    const app = await buildPayloadApp();
+    const nonce = "altered-text-0123456789abcdef";
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: {
+        "content-type": "text/plain",
+        ...authHeaders(Buffer.alloc(0), nonce),
+      },
+      payload: "altered",
+    });
+    expect(response.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("authenticates a definitively empty payload without inventing bytes", async () => {
+    const app = await buildPayloadApp();
+    const body = Buffer.alloc(0);
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: authHeaders(body, "empty-payload-0123456789abcdef"),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ kind: "undefined" });
+    await app.close();
+  });
+
+  it("captures a non-empty chunked payload without relying on content-length", async () => {
+    const app = await buildPayloadApp();
+    const body = Buffer.from("chunked exact bytes", "utf8");
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: {
+        "content-type": "text/plain",
+        "transfer-encoding": "chunked",
+        ...authHeaders(body, "chunked-payload-0123456789abcdef"),
+      },
+      payload: body,
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ value: "chunked exact bytes" });
+    await app.close();
+  });
+
+  it("fails closed on a lying content-length without reaching the handler", async () => {
+    const app = await buildPayloadApp();
+    const body = Buffer.from("short", "utf8");
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: {
+        "content-type": "text/plain",
+        "content-length": "99",
+        ...authHeaders(body, "lying-length-0123456789abcdef"),
+      },
+      payload: body,
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ code: "FST_ERR_CTP_INVALID_CONTENT_LENGTH" });
+    await app.close();
+  });
+
+  it("authenticates malformed JSON before applying JSON semantics", async () => {
+    const app = await buildPayloadApp();
+    const body = Buffer.from("{malformed", "utf8");
+    const unauthenticated = await app.inject({
+      method: "POST", url: "/payload", headers: { "content-type": "application/json" }, payload: body,
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+
+    const nonce = "malformed-json-0123456789abcdef";
+    const headers = { "content-type": "application/json", ...authHeaders(body, nonce) };
+    const authenticated = await app.inject({ method: "POST", url: "/payload", headers, payload: body });
+    expect(authenticated.statusCode).toBe(400);
+    expect(authenticated.json()).toEqual({ code: "invalid_body" });
+    const replay = await app.inject({ method: "POST", url: "/payload", headers, payload: body });
+    expect(replay.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it("authenticates before rejecting an unsupported content type", async () => {
+    const app = await buildPayloadApp();
+    const body = Buffer.from("unsupported", "utf8");
+    const unauthenticated = await app.inject({
+      method: "POST", url: "/payload", headers: { "content-type": "image/png" }, payload: body,
+    });
+    expect(unauthenticated.statusCode).toBe(401);
+
+    const nonce = "unsupported-type-0123456789abcdef";
+    const headers = { "content-type": "image/png", ...authHeaders(body, nonce) };
+    const authenticated = await app.inject({ method: "POST", url: "/payload", headers, payload: body });
+    expect(authenticated.statusCode).toBe(415);
+    expect(authenticated.json()).toEqual({ code: "unsupported_media_type" });
+    const replay = await app.inject({ method: "POST", url: "/payload", headers, payload: body });
+    expect(replay.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it.each([false, true])("rejects an oversized octet body before semantic parsing (authenticated=%s)", async (authenticated) => {
+    const app = await buildPayloadApp();
+    const body = Buffer.alloc(65_537, 0x61);
+    const response = await app.inject({
+      method: "POST",
+      url: "/payload",
+      headers: {
+        "content-type": "application/octet-stream",
+        ...(authenticated ? authHeaders(body, "oversized-body-0123456789abcdef") : {}),
+      },
+      payload: body,
+    });
+    expect(response.statusCode).toBe(413);
+    expect(response.json()).toMatchObject({ code: "FST_ERR_CTP_BODY_TOO_LARGE" });
     await app.close();
   });
 });
