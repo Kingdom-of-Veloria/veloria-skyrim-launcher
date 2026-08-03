@@ -1,0 +1,11 @@
+.worktrees/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pem
+manifest.json
+manifest.json.sig
+dist/
+build/
+*.egg-info/
