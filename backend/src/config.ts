@@ -1,3 +1,6 @@
+import path from "node:path";
+import type { BridgeConfig } from "./bridge/types.js";
+
 export interface AppConfig {
   nodeEnv: string;
   port: number;
@@ -8,10 +11,13 @@ export interface AppConfig {
   cookieSecret: string;
   smtpUrl: string;
   breachedPasswordApi: string;
+  bridge: BridgeConfig;
 }
 
 const productionApiOrigin = "https://api.kingdomsofveloria.com";
 const allowedNodeEnvironments = new Set(["development", "production", "test"]);
+const hmacClockSkewSeconds = 30;
+const nonceTtlSeconds = 120;
 
 function requiredValue(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -33,6 +39,111 @@ function loadPort(value: string | undefined): number {
   }
 
   return port;
+}
+
+function loadExactWindow(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  expected: 30 | 120,
+  required: boolean,
+): 30 | 120 {
+  const value = env[key]?.trim();
+  if (!value) {
+    if (required) {
+      throw new Error("configuration_invalid");
+    }
+
+    return expected;
+  }
+
+  if (!/^\d+$/.test(value) || Number(value) !== expected) {
+    throw new Error("configuration_invalid");
+  }
+
+  return expected;
+}
+
+function isAbsolutePath(value: string): boolean {
+  return path.isAbsolute(value);
+}
+
+function isInsidePath(root: string, candidate: string): boolean {
+  if (!path.isAbsolute(root)) {
+    return false;
+  }
+
+  const relative = path.relative(path.normalize(root), path.normalize(candidate));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function isOutsideRepository(value: string): boolean {
+  const repositoryRoot = path.resolve(process.cwd(), "..");
+  return !isInsidePath(repositoryRoot, value) && !isInsidePath(process.cwd(), value);
+}
+
+function loadKeyFile(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  required: boolean,
+): string | undefined {
+  const value = env[key]?.trim();
+  if (!value) {
+    if (required) {
+      throw new Error("configuration_invalid");
+    }
+
+    return undefined;
+  }
+
+  if (!isAbsolutePath(value) || !isOutsideRepository(value)) {
+    throw new Error("configuration_invalid");
+  }
+
+  return value;
+}
+
+function loadRedisUrl(env: NodeJS.ProcessEnv, required: boolean): string | undefined {
+  const value = env.REDIS_URL?.trim();
+  if (!value) {
+    if (required) {
+      throw new Error("configuration_invalid");
+    }
+
+    return undefined;
+  }
+
+  try {
+    const url = new URL(value);
+    const isProductionUrl = url.protocol === "rediss:" && Boolean(url.hostname);
+    const isLocalTestUrl = value === "redis://127.0.0.1";
+    if ((required && !isProductionUrl) || (!required && !isProductionUrl && !isLocalTestUrl)) {
+      throw new Error("configuration_invalid");
+    }
+  } catch {
+    throw new Error("configuration_invalid");
+  }
+
+  return value;
+}
+
+function loadBridgeConfig(env: NodeJS.ProcessEnv, isProduction: boolean): BridgeConfig {
+  return {
+    redisUrl: loadRedisUrl(env, isProduction),
+    serverKeysFile: loadKeyFile(env, "SKYMP_SERVER_KEYS_FILE", isProduction),
+    channelKeysFile: loadKeyFile(env, "SKYMP_CHANNEL_KEYS_FILE", isProduction),
+    hmacClockSkewSeconds: loadExactWindow(
+      env,
+      "SKYMP_HMAC_CLOCK_SKEW_SECONDS",
+      hmacClockSkewSeconds,
+      isProduction,
+    ) as 30,
+    nonceTtlSeconds: loadExactWindow(
+      env,
+      "SKYMP_NONCE_TTL_SECONDS",
+      nonceTtlSeconds,
+      isProduction,
+    ) as 120,
+  };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
@@ -59,6 +170,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     breachedPasswordApi: isProduction
       ? requiredValue(env, "BREACHED_PASSWORD_API")
       : (env.BREACHED_PASSWORD_API ?? ""),
+    bridge: loadBridgeConfig(env, isProduction),
   };
 
   if (isProduction && config.publicOrigin !== productionApiOrigin) {

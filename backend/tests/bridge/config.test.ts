@@ -1,0 +1,93 @@
+import { describe, expect, it } from "vitest";
+import { loadConfig } from "../../src/config.js";
+
+const secretValue = "synthetic-secret-value";
+
+function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: "production",
+    PORT: "3000",
+    PUBLIC_ORIGIN: "https://api.kingdomsofveloria.com",
+    WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
+    DATABASE_URL: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+    TOKEN_PEPPER: secretValue,
+    COOKIE_SECRET: secretValue,
+    SMTP_URL: "smtps://smtp.example.test",
+    BREACHED_PASSWORD_API: "https://api.pwnedpasswords.com",
+    REDIS_URL: "rediss://cache.example.test:6380",
+    SKYMP_SERVER_KEYS_FILE: "C:\\bridge-secrets\\server-keys.json",
+    SKYMP_CHANNEL_KEYS_FILE: "C:\\bridge-secrets\\channel-keys.json",
+    SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
+    SKYMP_NONCE_TTL_SECONDS: "120",
+    ...overrides,
+  };
+}
+
+describe("SkyMP bridge configuration", () => {
+  it.each([
+    "REDIS_URL",
+    "SKYMP_CHANNEL_KEYS_FILE",
+    "SKYMP_SERVER_KEYS_FILE",
+    "SKYMP_HMAC_CLOCK_SKEW_SECONDS",
+  "SKYMP_NONCE_TTL_SECONDS",
+  ])("rejects production when %s is missing without echoing secrets", (key) => {
+    expect(() => loadConfig(productionEnv({ [key]: "" }))).toThrow(
+      "configuration_invalid",
+    );
+  });
+
+  it("rejects an unknown NODE_ENV", () => {
+    expect(() => loadConfig(productionEnv({ NODE_ENV: "staging" }))).toThrow(
+      "configuration_invalid",
+    );
+  });
+
+  it("accepts exactly 30 seconds of clock skew and 120 seconds of nonce TTL", () => {
+    expect(() => loadConfig(productionEnv())).not.toThrow();
+    expect(() => loadConfig(productionEnv({ SKYMP_HMAC_CLOCK_SKEW_SECONDS: "31" }))).toThrow(
+      "configuration_invalid",
+    );
+    expect(() => loadConfig(productionEnv({ SKYMP_NONCE_TTL_SECONDS: "120" }))).not.toThrow();
+    expect(() => loadConfig(productionEnv({ SKYMP_NONCE_TTL_SECONDS: "121" }))).toThrow(
+      "configuration_invalid",
+    );
+  });
+
+  it("rejects non-TLS Redis, relative key paths, and repository key paths", () => {
+    expect(() => loadConfig(productionEnv({ REDIS_URL: "redis://127.0.0.1:6379" }))).toThrow(
+      "configuration_invalid",
+    );
+    expect(() => loadConfig(productionEnv({ SKYMP_SERVER_KEYS_FILE: "keys.json" }))).toThrow(
+      "configuration_invalid",
+    );
+    expect(() =>
+      loadConfig(
+        productionEnv({
+          SKYMP_CHANNEL_KEYS_FILE: "C:\\Users\\Sarah\\.codex\\worktrees\\38a2\\Kingdoms-of-Veloria\\keys.json",
+        }),
+      ),
+    ).toThrow("configuration_invalid");
+  });
+
+  it("never includes supplied values or key paths in configuration errors", () => {
+    const suppliedRedisUrl = "rediss://private-redis.example.test:6380";
+    const suppliedKeyPath = "C:\\private-secrets\\channel-key-material.json";
+
+    try {
+      loadConfig(
+        productionEnv({
+          REDIS_URL: suppliedRedisUrl,
+          SKYMP_CHANNEL_KEYS_FILE: suppliedKeyPath,
+          SKYMP_HMAC_CLOCK_SKEW_SECONDS: "31",
+        }),
+      );
+      throw new Error("expected configuration validation to throw");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toBe("configuration_invalid");
+      expect(message).not.toContain(suppliedRedisUrl);
+      expect(message).not.toContain(suppliedKeyPath);
+      expect(message).not.toContain(secretValue);
+    }
+  });
+});
