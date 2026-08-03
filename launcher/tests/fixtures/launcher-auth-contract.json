@@ -1,0 +1,31 @@
+{
+  "origin": "https://account.kingdomsofveloria.com",
+  "login": {
+    "method": "POST",
+    "path": "/auth/launcher/login",
+    "request": { "identity": "fixture-player", "password": "fixture-only" },
+    "response": {
+      "accessToken": "fixture-access-token",
+      "accessExpiresIn": 900,
+      "refreshToken": "fixture-refresh-token",
+      "refreshExpiresIn": 2592000,
+      "account": {
+        "username": "FixturePlayer",
+        "role": "player",
+        "whitelisted": true,
+        "approvedCharacter": true
+      }
+    }
+  },
+  "refresh": {
+    "method": "POST",
+    "path": "/auth/launcher/refresh",
+    "request": { "refreshToken": "fixture-refresh-token" }
+  },
+  "ticket": {
+    "method": "POST",
+    "path": "/auth/game-ticket",
+    "authorization": "Bearer fixture-access-token",
+    "response": { "ticket": "fixture-one-time-ticket", "expiresIn": 60 }
+  }
+}
