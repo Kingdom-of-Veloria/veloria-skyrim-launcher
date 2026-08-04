@@ -8,10 +8,10 @@ import {
   authorizeChannelUpgrade,
   EventChannelSession,
   isSecureBridgeTransport,
-  type ActiveChannelLease,
+  SerializedChannelOperations,
 } from "../bridge/events/channel-session.js";
 import type { ReplayService } from "../bridge/events/replay.js";
-import type { BridgeChannelCredentialService, BridgeEnvironment, ChannelScope } from "../bridge/security/channel-credentials.js";
+import type { BridgeChannelCredentialService, BridgeEnvironment } from "../bridge/security/channel-credentials.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const sequencePattern = "^[1-9][0-9]{0,19}$";
@@ -27,19 +27,6 @@ const replayResponse = Type.Object({
   expectedSequence: Type.String({ pattern: sequencePattern }),
   events: Type.Array(Type.Unknown(), { maxItems: 100 }),
 }, { additionalProperties: false });
-
-interface UpgradeIdentity {
-  serverId: string;
-  environment: BridgeEnvironment;
-  scopes: readonly ChannelScope[];
-  lease: ActiveChannelLease;
-}
-
-declare module "fastify" {
-  interface FastifyRequest {
-    readonly bridgeChannelIdentity?: UpgradeIdentity;
-  }
-}
 
 function errorSchema(code: string) {
   return Type.Object({ code: Type.Literal(code) }, { additionalProperties: false });
@@ -57,7 +44,7 @@ function singleRawHeader(request: FastifyRequest, name: string): string | undefi
 }
 
 function secure(request: FastifyRequest, mode: BridgeEnvironment): boolean {
-  const encrypted = (request.raw.socket as { encrypted?: boolean }).encrypted === true;
+  const encrypted = (request.raw.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
   const forwardedProto = singleRawHeader(request, "x-forwarded-proto");
   return isSecureBridgeTransport(mode, {
     encrypted,
@@ -128,47 +115,27 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           if (!secure(request, options.mode)) return reply.code(426).send({ code: "secure_transport_required" });
           const serverId = singleRawHeader(request, "x-kov-server-id");
           const authorization = singleRawHeader(request, "authorization");
-          if (!serverId) return reply.code(401).send({ code: "channel_denied" });
-          try {
-            const identity = await authorizeChannelUpgrade({
-              authorization,
-              requestTarget: request.raw.url ?? request.url,
-              serverId,
-              environment: options.mode,
-              credentials: options.credentials,
-              registry,
-            });
-            Object.defineProperty(request, "bridgeChannelIdentity", {
-              value: identity,
-              enumerable: false,
-              writable: false,
-              configurable: false,
-            });
-          } catch (error) {
-            const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-            return reply.code(code === "channel_limit_reached" ? 429 : 401).send({
-              code: code === "channel_limit_reached" ? "channel_limit_reached" : "channel_denied",
-            });
-          }
+          if (!serverId || !authorization) return reply.code(401).send({ code: "channel_denied" });
         },
       },
       (socket, request) => {
-        const identity = request.bridgeChannelIdentity;
-        if (!identity) {
-          socket.close(1008, "channel_denied");
-          return;
-        }
-        const session = new EventChannelSession({
-          serverId: identity.serverId,
-          acknowledgements: options.acknowledgements,
-          replay: options.replay,
-          send: (frame) => socket.send(frame),
-          clock: options.clock,
-        });
-        const close = () => {
-          identity.lease.close();
-          void session.close();
+        let identity: Awaited<ReturnType<typeof authorizeChannelUpgrade>> | undefined;
+        let session: EventChannelSession | undefined;
+        let terminal = false;
+        let cleaned = false;
+        const cleanup = async () => {
+          terminal = true;
+          if (cleaned) return;
+          cleaned = true;
+          identity?.lease.close();
+          await session?.close();
         };
+        const operations = new SerializedChannelOperations(async () => {
+          terminal = true;
+          socket.close(1011, "temporarily_unavailable");
+          await cleanup();
+        });
+        const close = () => { void cleanup().catch(() => {}); };
         socket.once("close", close);
         socket.once("error", close);
         socket.on("message", (data: string | Buffer | ArrayBuffer | Buffer[]) => {
@@ -179,9 +146,48 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
               : Array.isArray(data)
                 ? Buffer.concat(data)
                 : data;
-          void session.receive(message);
+          void operations.enqueue(async () => {
+            if (!terminal && session) await session.receive(message);
+          });
         });
-        void session.resume();
+        void operations.enqueue(async () => {
+          const serverId = singleRawHeader(request, "x-kov-server-id");
+          const authorization = singleRawHeader(request, "authorization");
+          if (!serverId || !authorization) {
+            terminal = true;
+            socket.close(1008, "channel_denied");
+            return;
+          }
+          try {
+            identity = await authorizeChannelUpgrade({
+              authorization,
+              requestTarget: request.raw.url ?? request.url,
+              serverId,
+              environment: options.mode,
+              credentials: options.credentials,
+              registry,
+            });
+            if (terminal) {
+              identity.lease.close();
+              identity = undefined;
+              return;
+            }
+          } catch (error) {
+            terminal = true;
+            const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+            socket.close(code === "channel_limit_reached" ? 1013 : 1008,
+              code === "channel_limit_reached" ? "channel_limit_reached" : "channel_denied");
+            return;
+          }
+          session = new EventChannelSession({
+            serverId: identity.serverId,
+            acknowledgements: options.acknowledgements,
+            replay: options.replay,
+            send: (frame) => socket.send(frame),
+            clock: options.clock,
+          });
+          await session.resume();
+        });
       },
     );
   });

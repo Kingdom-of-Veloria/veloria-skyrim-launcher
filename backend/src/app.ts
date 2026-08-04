@@ -164,6 +164,13 @@ export interface BuildAppOptions {
   };
 }
 
+export const bridgeLoggerOptions = Object.freeze({
+  redact: {
+    paths: ["req.url", "req.headers.authorization", "req.headers.Authorization"],
+    censor: "[REDACTED]",
+  },
+});
+
 class InMemoryRedisStore implements RedisStore {
   readonly #values = new Map<string, { value: string; expiresAt: number }>();
 
@@ -474,12 +481,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
 
   const app = Fastify({
-    logger: options.mode === "test" ? false : {
-      redact: {
-        paths: ["req.url", "req.headers.authorization", "req.headers.Authorization"],
-        censor: "[REDACTED]",
-      },
-    },
+    logger: options.mode === "test" ? false : bridgeLoggerOptions,
     trustProxy: options.trustedProxyCidrs ? [...options.trustedProxyCidrs] : false,
     ajv: { customOptions: { removeAdditional: false } },
   });

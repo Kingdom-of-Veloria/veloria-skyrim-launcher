@@ -69,6 +69,8 @@ describe("SkyMP bridge schema", () => {
       expect.objectContaining({ table_name: "outbox_events", column_name: "event_key_version", column_type: "varchar(64)" }),
       expect.objectContaining({ table_name: "outbox_events", column_name: "event_mac", column_type: "binary(32)" }),
       expect.objectContaining({ table_name: "outbox_events", column_name: "delivery_lease_token", column_type: "binary(16)" }),
+      expect.objectContaining({ table_name: "bridge_channel_credentials", column_name: "environment", column_type: "varchar(16)" }),
+      expect.objectContaining({ table_name: "bridge_channel_credentials", column_name: "scopes", data_type: "longtext" }),
     ]));
     expect(columns.some((column) => column.table_name === "skymp_servers" && column.column_name === "capabilities" && column.data_type === "longtext")).toBe(true);
     expect(columns.some((column) => /secret|hmac.*key|channel.*key/i.test(String(column.column_name)))).toBe(false);

@@ -181,6 +181,35 @@ describe("SkyMP channel credentials", () => {
       .rejects.toMatchObject({ code: "channel_denied" });
   });
 
+  it("rejects a stored credential whose durable scopes were narrowed or reordered", async () => {
+    for (const scopes of [
+      ["events:read"],
+      ["events:ack", "events:read"],
+    ] as const) {
+      const setup = service();
+      await setup.service.issue({ server: { id: serverId, environment: "test", capabilities: ["events"] } as never });
+      setup.repository.records[0]!.scopes = scopes as never;
+      await expect(setup.service.consume({ credential, serverId, environment: "test" }))
+        .rejects.toMatchObject({ code: "channel_denied" });
+    }
+  });
+
+  it("does not let mutable server metadata move an issued credential into another environment", async () => {
+    const repository = new MemoryCredentials();
+    let environment: "test" | "production" = "test";
+    const credentials = new BridgeChannelCredentialService({
+      repository,
+      clock: { now: () => new Date(now) },
+      random: { bytes: (length) => Buffer.alloc(length, 0x41), uuidV7: () => "01989c70-0000-7000-8000-000000000010" },
+      servers: { async findServerById() { return { id: serverId, environment, status: "active", publicName: "Task Seven", currentKeyVersion: "v1", nextKeyVersion: null, capabilities: ["events"] }; } },
+    });
+    await credentials.issue({ server: { id: serverId, environment: "test", capabilities: ["events"] } as never });
+    environment = "production";
+    await expect(credentials.consume({ credential, serverId, environment: "production" }))
+      .rejects.toMatchObject({ code: "channel_denied" });
+    expect(repository.records[0]).toMatchObject({ environment: "test", scopes: ["events:read", "events:ack"] });
+  });
+
   it("rejects a disabled server at issuance and at upgrade", async () => {
     await expect(service(undefined, "disabled").service.issue({
       server: { id: serverId, environment: "test", capabilities: ["events"] } as never,

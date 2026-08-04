@@ -1,0 +1,230 @@
+import { Writable } from "node:stream";
+import { createRequire } from "node:module";
+import { dirname } from "node:path";
+import type { AddressInfo } from "node:net";
+import Fastify, { type FastifyInstance } from "fastify";
+import { afterEach, describe, expect, it } from "vitest";
+import { bridgeLoggerOptions } from "../../src/app.js";
+import { AcknowledgementService, type AcknowledgementRepository } from "../../src/bridge/events/acknowledge.js";
+import {
+  ActiveChannelRegistry,
+  SerializedChannelOperations,
+} from "../../src/bridge/events/channel-session.js";
+import { ReplayService, type ReplayRepository } from "../../src/bridge/events/replay.js";
+import { ChannelCredentialError } from "../../src/bridge/security/channel-credentials.js";
+import { registerBridgeEventRoutes } from "../../src/routes/bridge-websocket.js";
+
+const serverId = "01989c70-0000-7000-8000-000000000001";
+const socketPath = "/internal/skymp/v1/events/socket";
+const credentialOne = "a".repeat(43);
+const credentialTwo = "b".repeat(43);
+
+class EmptyAcks implements AcknowledgementRepository {
+  async getCursor(): Promise<bigint> { return 0n; }
+  async advanceCursor(): Promise<void> {}
+}
+
+class EmptyReplay implements ReplayRepository {
+  async canConsume(): Promise<boolean> { return true; }
+  async getCursor(): Promise<bigint> { return 0n; }
+  async readPage(input: { expectedSequence: bigint }): Promise<{ events: []; nextSequence: bigint }> {
+    return { events: [], nextSequence: input.expectedSequence };
+  }
+  async listConsumerStreams(): Promise<[]> { return []; }
+}
+
+class OneTimeCredentials {
+  readonly available = new Set([credentialOne, credentialTwo]);
+  readonly consumed: string[] = [];
+
+  async consume(input: { credential: string; serverId: string; environment: "test" | "production" }) {
+    if (input.serverId !== serverId || !this.available.delete(input.credential)) throw new ChannelCredentialError();
+    this.consumed.push(input.credential);
+    return { serverId, environment: input.environment, scopes: ["events:read", "events:ack"] as const };
+  }
+}
+
+class DeferredFirstCredential extends OneTimeCredentials {
+  #release!: () => void;
+  #gate = new Promise<void>((resolve) => { this.#release = resolve; });
+  #calls = 0;
+
+  release(): void { this.#release(); }
+
+  override async consume(input: { credential: string; serverId: string; environment: "test" | "production" }) {
+    this.#calls += 1;
+    if (this.#calls === 1) await this.#gate;
+    return super.consume(input);
+  }
+}
+
+const apps: FastifyInstance[] = [];
+
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.close()));
+});
+
+async function routeApp(credentials = new OneTimeCredentials(), registry = new ActiveChannelRegistry(1)) {
+  const app = Fastify({ logger: false });
+  apps.push(app);
+  await registerBridgeEventRoutes(app, {
+    mode: "test",
+    clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+    credentials,
+    acknowledgements: new AcknowledgementService(new EmptyAcks()),
+    replay: new ReplayService(new EmptyReplay()),
+    registry,
+  });
+  await app.ready();
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  return { app, credentials };
+}
+
+function upgradeContext(credential: string) {
+  const headers = {
+    authorization: `BridgeChannel ${credential}`,
+    "x-kov-server-id": serverId,
+  };
+  return {
+    headers,
+    rawHeaders: ["authorization", headers.authorization, "x-kov-server-id", serverId],
+  };
+}
+
+type InjectedSocket = Awaited<ReturnType<FastifyInstance["injectWS"]>>;
+const require = createRequire(import.meta.url);
+const websocketModule = require.resolve("ws", { paths: [dirname(require.resolve("@fastify/websocket"))] });
+const WebSocketClient = require(websocketModule) as new (
+  address: string,
+  options: { headers?: Record<string, string> },
+) => InjectedSocket;
+
+function connect(app: FastifyInstance, credential?: string): Promise<InjectedSocket> {
+  const address = app.server.address() as AddressInfo;
+  const headers = credential === undefined ? { "x-kov-server-id": serverId } : upgradeContext(credential).headers;
+  const socket = new WebSocketClient(`ws://127.0.0.1:${address.port}${socketPath}`, { headers });
+  return new Promise((resolve, reject) => {
+    socket.once("open", () => resolve(socket));
+    socket.once("error", reject);
+  });
+}
+
+function nextMessage(socket: InjectedSocket): Promise<string> {
+  return new Promise((resolve) => socket.once("message", (value) => resolve(value.toString())));
+}
+
+function nextClose(socket: InjectedSocket): Promise<{ code: number; reason: string }> {
+  return new Promise((resolve) => socket.once("close", (code, reason) => resolve({ code, reason: reason.toString() })));
+}
+
+describe("SkyMP WebSocket route", () => {
+  it("does not consume a credential for ordinary HTTP or a failed upgrade, then accepts the real WebSocket path", async () => {
+    const { app, credentials } = await routeApp();
+    const ordinary = await app.inject({ method: "GET", url: socketPath, headers: upgradeContext(credentialOne).headers });
+    expect(ordinary.statusCode).not.toBe(101);
+    await expect(connect(app)).rejects.toThrow("Unexpected server response: 401");
+    expect(credentials.consumed).toEqual([]);
+
+    const socket = await connect(app, credentialOne);
+    const message = nextMessage(socket);
+    socket.send(JSON.stringify({ type: "heartbeat", version: 1, sentAt: "2026-08-04T12:00:00.000Z" }));
+    await expect(message).resolves.toBe(JSON.stringify({
+      type: "heartbeat", version: 1, sentAt: "2026-08-04T12:00:00.000Z",
+    }));
+    expect(credentials.consumed).toEqual([credentialOne]);
+    socket.close();
+  });
+
+  it("enforces the per-server connection limit without consuming the rejected credential or leaking a slot", async () => {
+    const { app, credentials } = await routeApp();
+    const first = await connect(app, credentialOne);
+    await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
+    const second = await connect(app, credentialTwo);
+    await expect(nextClose(second)).resolves.toEqual({ code: 1013, reason: "channel_limit_reached" });
+    expect(credentials.consumed).toEqual([credentialOne]);
+
+    const firstClosed = nextClose(first);
+    first.close();
+    await firstClosed;
+    const replacement = await connect(app, credentialTwo);
+    await expect.poll(() => credentials.consumed).toEqual([credentialOne, credentialTwo]);
+    replacement.close();
+  });
+
+  it("releases a slot when the peer disconnects while credential consumption is still pending", async () => {
+    const credentials = new DeferredFirstCredential();
+    const { app } = await routeApp(credentials);
+    const interrupted = await connect(app, credentialOne);
+    const interruptedClosed = nextClose(interrupted);
+    interrupted.close();
+    await interruptedClosed;
+    credentials.release();
+    await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
+
+    const replacement = await connect(app, credentialTwo);
+    await expect.poll(() => credentials.consumed).toEqual([credentialOne, credentialTwo]);
+    replacement.close();
+  });
+
+  it("accepts forwarded HTTPS only from a trusted proxy", async () => {
+    const app = Fastify({ logger: false, trustProxy: ["10.0.0.0/8"] });
+    apps.push(app);
+    await registerBridgeEventRoutes(app, {
+      mode: "production",
+      clock: { now: () => new Date() },
+      credentials: new OneTimeCredentials(),
+      acknowledgements: new AcknowledgementService(new EmptyAcks()),
+      replay: new ReplayService(new EmptyReplay()),
+    });
+    const url = "/internal/skymp/v1/events?streamId=01989c70-0000-7000-8000-000000000101&expectedSequence=1";
+    const trusted = await app.inject({ method: "GET", url, remoteAddress: "10.1.2.3", headers: { "x-forwarded-proto": "https" } });
+    const untrusted = await app.inject({ method: "GET", url, remoteAddress: "203.0.113.8", headers: { "x-forwarded-proto": "https" } });
+    expect(trusted.statusCode).toBe(401);
+    expect(untrusted.statusCode).toBe(426);
+  });
+});
+
+describe("serialized channel operations", () => {
+  it("runs resume and incoming frames one at a time in arrival order", async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const operations = new SerializedChannelOperations(() => { throw new Error("unexpected"); });
+    const resume = operations.enqueue(async () => { order.push("resume:start"); await gate; order.push("resume:end"); });
+    const frame = operations.enqueue(() => { order.push("frame"); });
+    await Promise.resolve();
+    expect(order).toEqual(["resume:start"]);
+    release();
+    await Promise.all([resume, frame]);
+    expect(order).toEqual(["resume:start", "resume:end", "frame"]);
+  });
+
+  it("handles a rejection once and prevents later operations", async () => {
+    const failures: unknown[] = [];
+    const calls: string[] = [];
+    const operations = new SerializedChannelOperations((error) => { failures.push(error); });
+    await Promise.all([
+      operations.enqueue(() => { throw new Error("boom"); }),
+      operations.enqueue(() => { calls.push("after"); }),
+    ]);
+    expect(failures).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("bridge logger redaction", () => {
+  it("redacts the request target and authorization through the actual Fastify logger", async () => {
+    let output = "";
+    const stream = new Writable({ write(chunk, _encoding, callback) { output += chunk.toString(); callback(); } });
+    const app = Fastify({ logger: { ...bridgeLoggerOptions, stream } });
+    apps.push(app);
+    app.get("/probe", async (request) => {
+      request.log.info({ req: { url: request.url, headers: request.headers } }, "probe");
+      return { ok: true };
+    });
+    await app.inject({ method: "GET", url: "/probe?credential=top-secret", headers: { authorization: "Bearer hidden" } });
+    expect(output).toContain("[REDACTED]");
+    expect(output).not.toContain("top-secret");
+    expect(output).not.toContain("Bearer hidden");
+  });
+});

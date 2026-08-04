@@ -4,6 +4,11 @@ import { appendEvent } from "../../../src/bridge/events/append-event.js";
 import { claimEvents } from "../../../src/bridge/events/claim-events.js";
 import { AcknowledgementService, MySqlAcknowledgementRepository } from "../../../src/bridge/events/acknowledge.js";
 import { MySqlReplayRepository, ReplayService } from "../../../src/bridge/events/replay.js";
+import { MySqlSkyMpServerMetadataProvider } from "../../../src/bridge/repositories/servers.js";
+import {
+  BridgeChannelCredentialService,
+  MySqlChannelCredentialRepository,
+} from "../../../src/bridge/security/channel-credentials.js";
 import { runMigrations } from "../../../src/db/migrate.js";
 import { withTransaction } from "../../../src/db/transaction.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
@@ -66,19 +71,89 @@ beforeAll(async () => {
 afterAll(async () => { await database?.stop(); });
 
 describe("durable reconnect replay", () => {
+  it("rejects a first acknowledgement that would leap from durable cursor zero to sequence ten", async () => {
+    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool));
+    await expect(acknowledgements.acknowledge({
+      serverId: serverOne,
+      streamId,
+      sequence: "10",
+      deliveredFrom: "10",
+      deliveredThrough: "10",
+      updatedAt: now,
+    })).rejects.toMatchObject({ code: "acknowledgement_invalid" });
+    const [rows] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT acknowledged_sequence FROM event_consumer_cursors WHERE server_id = ? AND stream_id = ?",
+      [uuidToBuffer(serverOne), uuidToBuffer(streamId)],
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("persists exact credential bindings and cannot move a credential when server metadata changes", async () => {
+    const credentials = new BridgeChannelCredentialService({
+      repository: new MySqlChannelCredentialRepository(database.pool),
+      servers: new MySqlSkyMpServerMetadataProvider(database.pool),
+      clock: { now: () => now },
+      random: { bytes: (length) => Buffer.alloc(length, 0x77), uuidV7: uuid },
+    });
+    const issued = await credentials.issue({
+      server: {
+        id: serverTwo,
+        environment: "test",
+        publicName: "Task Seven Two",
+        capabilities: ["events"],
+        keyVersion: "request-v1",
+        requestDigest: Buffer.alloc(32),
+        requestTimestamp: now,
+        nonceDigest: Buffer.alloc(32),
+        nonceExpiresAt: new Date(now.getTime() + 60_000),
+      },
+    });
+    const [stored] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT environment, scopes, HEX(credential_digest) AS digest, revoked_at FROM bridge_channel_credentials WHERE server_id = ?",
+      [uuidToBuffer(serverTwo)],
+    );
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ environment: "test", revoked_at: null });
+    const storedScopes = typeof stored[0]?.scopes === "string" ? JSON.parse(stored[0].scopes) : stored[0]?.scopes;
+    expect(storedScopes).toEqual({ version: 1, allowed: ["events:read", "events:ack"] });
+    expect(String(stored[0]?.digest)).toMatch(/^[A-F0-9]{64}$/u);
+    await expect(database.pool.execute(
+      `UPDATE bridge_channel_credentials SET scopes = '{"version":1,"allowed":["events:ack","events:read"]}' WHERE server_id = ?`,
+      [uuidToBuffer(serverTwo)],
+    )).rejects.toThrow();
+
+    await database.pool.execute("UPDATE skymp_servers SET environment = 'production' WHERE id = ?", [uuidToBuffer(serverTwo)]);
+    await expect(credentials.consume({
+      credential: issued.credential,
+      serverId: serverTwo,
+      environment: "production",
+    })).rejects.toMatchObject({ code: "channel_denied" });
+    const [notBurned] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT revoked_at FROM bridge_channel_credentials WHERE server_id = ?",
+      [uuidToBuffer(serverTwo)],
+    );
+    expect(notBurned[0]?.revoked_at).toBeNull();
+    await database.pool.execute("UPDATE skymp_servers SET environment = 'test' WHERE id = ?", [uuidToBuffer(serverTwo)]);
+    await expect(credentials.consume({
+      credential: issued.credential,
+      serverId: serverTwo,
+      environment: "test",
+    })).resolves.toMatchObject({ environment: "test", scopes: ["events:read", "events:ack"] });
+  });
+
   it("replays from each server's independent durable cursor after disconnect and acknowledgement loss", async () => {
     const replay = new ReplayService(new MySqlReplayRepository(database.pool));
     const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool));
     expect((await replay.loadPage({ serverId: serverOne, streamId, expectedSequence: "1", limit: 100 })).map((item) => item.sequence))
       .toEqual(["1", "2", "3"]);
-    await acknowledgements.acknowledge({ serverId: serverOne, streamId, sequence: "2", deliveredThrough: "3", updatedAt: now });
+    await acknowledgements.acknowledge({ serverId: serverOne, streamId, sequence: "2", deliveredFrom: "1", deliveredThrough: "3", updatedAt: now });
 
     const resumedOne = await replay.resume(serverOne);
     const resumedTwo = await replay.resume(serverTwo);
     expect(resumedOne.flatMap((page) => page.events.map((item) => item.sequence))).toEqual(["3"]);
     expect(resumedTwo.flatMap((page) => page.events.map((item) => item.sequence))).toEqual(["1", "2", "3"]);
 
-    await acknowledgements.acknowledge({ serverId: serverTwo, streamId, sequence: "3", deliveredThrough: "3", updatedAt: now });
+    await acknowledgements.acknowledge({ serverId: serverTwo, streamId, sequence: "3", deliveredFrom: "1", deliveredThrough: "3", updatedAt: now });
     expect(await replay.resume(serverTwo)).toEqual([{ streamId, expectedSequence: "4", events: [] }]);
     expect((await replay.resume(serverOne)).flatMap((page) => page.events.map((item) => item.sequence))).toEqual(["3"]);
 
@@ -92,6 +167,7 @@ describe("durable reconnect replay", () => {
       serverId: serverOne,
       streamId,
       sequence: "1",
+      deliveredFrom: "1",
       deliveredThrough: "3",
       updatedAt: now,
       claims: [firstClaim],

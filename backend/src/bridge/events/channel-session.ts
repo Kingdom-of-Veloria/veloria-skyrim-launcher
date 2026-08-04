@@ -66,6 +66,15 @@ export class ChannelSessionError extends Error {
   }
 }
 
+export class ChannelFrameError extends Error {
+  readonly code = "frame_invalid";
+
+  constructor() {
+    super("frame_invalid");
+    this.name = "ChannelFrameError";
+  }
+}
+
 export interface ActiveChannelLease {
   readonly serverId: string;
   close(): void;
@@ -125,13 +134,38 @@ export async function authorizeChannelUpgrade(input: {
   }
   const match = /^BridgeChannel ([A-Za-z0-9_-]{43})$/u.exec(input.authorization ?? "");
   if (!match) throw new ChannelSessionError("channel_denied");
-  const authenticated = await input.credentials.consume({
-    credential: match[1] as string,
-    serverId: input.serverId,
-    environment: input.environment,
-  });
-  const lease = input.registry.open(authenticated.serverId);
-  return { ...authenticated, lease };
+  const lease = input.registry.open(input.serverId);
+  try {
+    const authenticated = await input.credentials.consume({
+      credential: match[1] as string,
+      serverId: input.serverId,
+      environment: input.environment,
+    });
+    if (authenticated.serverId !== lease.serverId) throw new ChannelSessionError("channel_denied");
+    return { ...authenticated, lease };
+  } catch (error) {
+    lease.close();
+    throw error;
+  }
+}
+
+export class SerializedChannelOperations {
+  #tail: Promise<void> = Promise.resolve();
+  #failed = false;
+
+  constructor(private readonly onFailure: (error: unknown) => void | Promise<void>) {}
+
+  enqueue(operation: () => void | Promise<void>): Promise<void> {
+    const pending = this.#tail.then(async () => {
+      if (!this.#failed) await operation();
+    });
+    this.#tail = pending.catch(async (error) => {
+      if (this.#failed) return;
+      this.#failed = true;
+      await this.onFailure(error);
+    }).catch(() => {});
+    return this.#tail;
+  }
 }
 
 function safeErrorCode(error: unknown): ErrorFrameV1["code"] {
@@ -143,6 +177,7 @@ function safeErrorCode(error: unknown): ErrorFrameV1["code"] {
 
 export class EventChannelSession {
   readonly #deliveredThrough = new Map<string, bigint>();
+  readonly #deliveredFrom = new Map<string, bigint>();
   readonly #pendingClaims = new Map<string, ClaimedAuthoritativeEvent>();
   #closed = false;
 
@@ -193,6 +228,7 @@ export class EventChannelSession {
           serverId: this.dependencies.serverId,
           streamId: frame.streamId,
           sequence: frame.sequence,
+          deliveredFrom: this.#deliveredFrom.get(frame.streamId)?.toString() ?? through.toString(),
           deliveredThrough: through.toString(),
           updatedAt: this.dependencies.clock.now(),
           claims,
@@ -245,8 +281,16 @@ export class EventChannelSession {
   private async sendEvents(events: readonly AuthoritativeEventV1[]): Promise<void> {
     for (const event of events) {
       const sequence = BigInt(event.sequence);
-      const previous = this.#deliveredThrough.get(event.streamId);
-      if (previous !== undefined && sequence > previous + 1n) {
+      let previous = this.#deliveredThrough.get(event.streamId);
+      if (previous === undefined) {
+        previous = BigInt(await this.dependencies.acknowledgements.getCursor({
+          serverId: this.dependencies.serverId,
+          streamId: event.streamId,
+        }));
+        this.#deliveredThrough.set(event.streamId, previous);
+        this.#deliveredFrom.set(event.streamId, previous + 1n);
+      }
+      if (sequence > previous + 1n) {
         await this.sendError("replay_gap");
         return;
       }
@@ -260,6 +304,12 @@ export class EventChannelSession {
   }
 
   private async send(frame: EventFrameV1 | HeartbeatFrameV1 | ErrorFrameV1): Promise<void> {
+    const valid = frame.type === "event"
+      ? Value.Check(EventFrameV1Schema, frame)
+      : frame.type === "heartbeat"
+        ? Value.Check(HeartbeatFrameV1Schema, frame)
+        : Value.Check(ErrorFrameV1Schema, frame);
+    if (!valid) throw new ChannelFrameError();
     await this.dependencies.send(JSON.stringify(frame));
   }
 }

@@ -50,6 +50,10 @@ function digestCredential(credential: string): Buffer {
   return createHash("sha256").update(digestDomain, "utf8").update(credential, "ascii").digest();
 }
 
+function exactScopes(value: readonly string[]): value is readonly ["events:read", "events:ack"] {
+  return value.length === 2 && value[0] === "events:read" && value[1] === "events:ack";
+}
+
 function exactServer(
   server: Awaited<ReturnType<SkyMpServerMetadataProvider["findServerById"]>>,
   serverId: string,
@@ -110,8 +114,11 @@ export class BridgeChannelCredentialService {
       environment: input.environment,
       consumedAt: this.dependencies.clock.now(),
     }).catch(() => null);
-    if (!consumed || consumed.serverId !== input.serverId || consumed.environment !== input.environment) return deny();
-    return { serverId: consumed.serverId, environment: consumed.environment, scopes: channelScopes };
+    if (
+      !consumed || consumed.serverId !== input.serverId || consumed.environment !== input.environment ||
+      !exactScopes(consumed.scopes)
+    ) return deny();
+    return { serverId: consumed.serverId, environment: consumed.environment, scopes: consumed.scopes };
   }
 }
 
@@ -123,9 +130,10 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
     try {
       await connection.execute(
         `INSERT INTO bridge_channel_credentials
-          (id, server_id, credential_digest, key_version, created_at, expires_at, revoked_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL)`,
-        [uuidToBuffer(record.id), uuidToBuffer(record.serverId), Buffer.from(record.credentialDigest),
+          (id, server_id, environment, scopes, credential_digest, key_version, created_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [uuidToBuffer(record.id), uuidToBuffer(record.serverId), record.environment,
+          JSON.stringify({ version: 1, allowed: record.scopes }), Buffer.from(record.credentialDigest),
           record.keyVersion, record.createdAt, record.expiresAt],
       );
     } finally {
@@ -143,14 +151,23 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
     try {
       await connection.beginTransaction();
       const [rows] = await connection.execute<RowDataPacket[]>(
-        `SELECT c.id, c.server_id, c.credential_digest, c.key_version, c.created_at, c.expires_at, c.revoked_at
+        `SELECT c.id, c.server_id, c.environment, c.scopes, c.credential_digest, c.key_version,
+            c.created_at, c.expires_at, c.revoked_at
          FROM bridge_channel_credentials c
          JOIN skymp_servers s ON s.id = c.server_id
          WHERE c.credential_digest = ? AND c.server_id = ? AND c.revoked_at IS NULL
-           AND c.expires_at > ? AND s.environment = ? AND s.status = 'active'
+           AND c.expires_at > ? AND c.environment = ? AND s.environment = ? AND s.status = 'active'
+           AND c.key_version = 'sha256-v1'
+           AND JSON_TYPE(c.scopes) = 'OBJECT' AND JSON_LENGTH(c.scopes) = 2
+           AND JSON_EXTRACT(c.scopes, '$.version') = 1
+           AND JSON_TYPE(JSON_EXTRACT(c.scopes, '$.allowed')) = 'ARRAY'
+           AND JSON_LENGTH(JSON_EXTRACT(c.scopes, '$.allowed')) = 2
+           AND JSON_UNQUOTE(JSON_EXTRACT(c.scopes, '$.allowed[0]')) = 'events:read'
+           AND JSON_UNQUOTE(JSON_EXTRACT(c.scopes, '$.allowed[1]')) = 'events:ack'
            AND JSON_CONTAINS(s.capabilities, JSON_QUOTE('events'), '$.allowed')
          LIMIT 1 FOR UPDATE`,
-        [Buffer.from(input.credentialDigest), uuidToBuffer(input.serverId), input.consumedAt, input.environment],
+        [Buffer.from(input.credentialDigest), uuidToBuffer(input.serverId), input.consumedAt,
+          input.environment, input.environment],
       );
       const row = rows[0];
       if (!row) {
@@ -165,12 +182,19 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
         await connection.rollback();
         return null;
       }
+      const storedScopes = typeof row.scopes === "string" ? JSON.parse(row.scopes) as unknown : row.scopes;
+      const allowed = typeof storedScopes === "object" && storedScopes !== null &&
+        !Array.isArray(storedScopes) && Array.isArray((storedScopes as { allowed?: unknown }).allowed)
+        ? (storedScopes as { allowed: string[] }).allowed : [];
+      if (!exactScopes(allowed) || row.environment !== input.environment || row.key_version !== "sha256-v1") {
+        throw new ChannelCredentialError();
+      }
       await connection.commit();
       return {
         id: bufferToUuid(row.id as Uint8Array),
         serverId: bufferToUuid(row.server_id as Uint8Array),
-        environment: input.environment,
-        scopes: channelScopes,
+        environment: row.environment as BridgeEnvironment,
+        scopes: allowed,
         credentialDigest: Buffer.from(row.credential_digest as Uint8Array),
         keyVersion: "sha256-v1",
         createdAt: row.created_at as Date,

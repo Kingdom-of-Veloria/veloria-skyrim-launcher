@@ -71,6 +71,7 @@ describe("unified account migrations", () => {
       { version: 13, name: "013_game_connections_server_lookup.sql" },
       { version: 14, name: "014_authoritative_event_security.sql" },
       { version: 15, name: "015_authoritative_event_lease_fencing.sql" },
+      { version: 16, name: "016_bridge_channel_binding.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -411,6 +412,7 @@ describe("unified account migrations", () => {
         { version: 13, name: "013_game_connections_server_lookup.sql", checksum_length: 32 },
         { version: 14, name: "014_authoritative_event_security.sql", checksum_length: 32 },
         { version: 15, name: "015_authoritative_event_lease_fencing.sql", checksum_length: 32 },
+        { version: 16, name: "016_bridge_channel_binding.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

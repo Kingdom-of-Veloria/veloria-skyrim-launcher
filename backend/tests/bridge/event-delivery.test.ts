@@ -19,7 +19,7 @@ function event(sequence: number): AuthoritativeEventV1 {
     sequence: String(sequence),
     schemaVersion: 1,
     eventType: "bridge.observation.accepted.v1",
-    createdAt: `2026-08-04T12:00:0${sequence}.000Z`,
+    createdAt: `2026-08-04T12:00:${String(sequence).padStart(2, "0")}.000Z`,
     payload: {
       version: 1,
       actionType: "bridge.observation.v1",
@@ -126,10 +126,10 @@ describe("authoritative event delivery", () => {
     const repository = new MemoryAcks();
     repository.cursor = 2n;
     const service = new AcknowledgementService(repository);
-    await expect(service.acknowledge({ serverId, streamId, sequence: "1", deliveredThrough: "3", updatedAt: new Date() }))
+    await expect(service.acknowledge({ serverId, streamId, sequence: "1", deliveredFrom: "1", deliveredThrough: "3", updatedAt: new Date() }))
       .resolves.toBe("2");
     expect(repository.writes).toEqual([]);
-    await expect(service.acknowledge({ serverId, streamId, sequence: "4", deliveredThrough: "3", updatedAt: new Date() }))
+    await expect(service.acknowledge({ serverId, streamId, sequence: "4", deliveredFrom: "1", deliveredThrough: "3", updatedAt: new Date() }))
       .rejects.toBeInstanceOf(AcknowledgementError);
   });
 
@@ -153,6 +153,42 @@ describe("authoritative event delivery", () => {
       expectedSequence: "2",
       limit: 100,
     })).rejects.toMatchObject({ code: "replay_gap" });
+  });
+
+  it("rejects a first delivered event ahead of the durable cursor and cannot acknowledge across the gap", async () => {
+    const acknowledgements = new MemoryAcks();
+    const frames: Array<{ type: string; code?: string }> = [];
+    const session = new EventChannelSession({
+      serverId,
+      acknowledgements: new AcknowledgementService(acknowledgements),
+      replay: new ReplayService(new MemoryReplay()),
+      send: (value) => frames.push(JSON.parse(value)),
+      clock: { now: () => new Date() },
+    });
+
+    await session.deliver([event(10)]);
+    await session.receive(JSON.stringify({ type: "ack", version: 1, streamId, sequence: "10" }));
+
+    expect(frames).toEqual([
+      { type: "error", version: 1, code: "replay_gap" },
+      { type: "error", version: 1, code: "acknowledgement_invalid" },
+    ]);
+    expect(acknowledgements.cursor).toBe(0n);
+    expect(acknowledgements.writes).toEqual([]);
+  });
+
+  it("does not serialize an outgoing event that fails its TypeBox envelope", async () => {
+    const sent: string[] = [];
+    const session = new EventChannelSession({
+      serverId,
+      acknowledgements: new AcknowledgementService(new MemoryAcks()),
+      replay: new ReplayService(new MemoryReplay()),
+      send: (value) => sent.push(value),
+      clock: { now: () => new Date() },
+    });
+    const invalid = { ...event(1), payloadSha256: "not-a-digest" } as AuthoritativeEventV1;
+    await expect(session.deliver([invalid])).rejects.toThrow("frame_invalid");
+    expect(sent).toEqual([]);
   });
 
   it("uses TypeBox-exact ack, replay_request, heartbeat, and error envelopes", async () => {

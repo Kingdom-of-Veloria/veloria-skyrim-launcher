@@ -50,11 +50,13 @@ export class AcknowledgementService {
     streamId: string;
     sequence: string;
     deliveredThrough: string;
+    deliveredFrom: string;
     updatedAt: Date;
     claims?: readonly ClaimedAuthoritativeEvent[];
   }): Promise<string> {
     const acknowledged = sequence(input.sequence);
     const deliveredThrough = sequence(input.deliveredThrough);
+    const deliveredFrom = sequence(input.deliveredFrom);
     const current = await this.repository.getCursor(input);
     if (acknowledged <= current) {
       if (input.claims && input.claims.length > 0) {
@@ -62,9 +64,13 @@ export class AcknowledgementService {
       }
       return current.toString();
     }
-    if (acknowledged > deliveredThrough) throw new AcknowledgementError();
+    if (deliveredFrom > current + 1n || acknowledged > deliveredThrough) throw new AcknowledgementError();
     await this.repository.advanceCursor({ ...input, acknowledgedSequence: acknowledged });
     return acknowledged.toString();
+  }
+
+  async getCursor(input: { serverId: string; streamId: string }): Promise<string> {
+    return (await this.repository.getCursor(input)).toString();
   }
 
   async release(claims: readonly ClaimedAuthoritativeEvent[]): Promise<void> {
