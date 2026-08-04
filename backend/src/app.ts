@@ -25,6 +25,12 @@ import { registerRegistrationRoute } from "./routes/registration.js";
 import { registerVerificationRoutes } from "./routes/verification.js";
 import { RedisRegistrationRateLimiter } from "./services/registration-rate-limit.js";
 import { EmailOutboxDispatcher, EmailOutboxWorker } from "./mail/outbox.js";
+import type { AccountRepository } from "./repositories/accounts.js";
+import type { SessionRepository } from "./repositories/sessions.js";
+import { createAuthenticate } from "./services/authenticate.js";
+import { WebSessionService } from "./services/web-sessions.js";
+import { registerWebSecurity } from "./plugins/web-security.js";
+import { registerWebAuthRoutes } from "./routes/web-auth.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -66,6 +72,13 @@ export interface BuildAppOptions {
     rateLimitKey: Uint8Array;
     termsVersion: string;
     outboxDispatchIntervalMs?: number;
+  };
+  webAuth?: {
+    accounts: AccountRepository;
+    sessions: SessionRepository;
+    csrfKey: Uint8Array;
+    websiteOrigins: readonly string[];
+    sessionLifetimeSeconds: number;
   };
 }
 
@@ -196,6 +209,30 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       random: dependencies.random,
     })
     : undefined;
+  if (options.mode === "production" && options.accountApi && !options.webAuth) {
+    throw new Error("web_auth_dependencies_required");
+  }
+  let webSessionService: WebSessionService | undefined;
+  let authenticate;
+  if (options.webAuth) {
+    try {
+      authenticate = await createAuthenticate({
+        accounts: options.webAuth.accounts,
+        passwordService,
+        random: dependencies.random,
+      });
+      webSessionService = new WebSessionService({
+        sessions: options.webAuth.sessions,
+        clock: dependencies.clock,
+        random: dependencies.random,
+        csrfKey: options.webAuth.csrfKey,
+        sessionLifetimeSeconds: options.webAuth.sessionLifetimeSeconds,
+      });
+    } catch {
+      await productionRedis?.close().catch(() => {});
+      throw new Error("web_auth_dependencies_required");
+    }
+  }
 
   const app = Fastify({
     logger: options.mode !== "test",
@@ -209,6 +246,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   try {
     await app.register(rawBodyDigestPlugin);
+    let allowedOrigins: ReadonlySet<string> | undefined;
+    if (options.webAuth) {
+      allowedOrigins = await registerWebSecurity(app, {
+        mode: options.mode,
+        websiteOrigins: options.webAuth.websiteOrigins,
+      });
+    }
     if (options.skyMpAuthentication) {
       await app.register(skyMpAuthPlugin, {
         ...options.skyMpAuthentication,
@@ -250,6 +294,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         worker.start();
         app.addHook("onClose", async () => { await worker.stop(); });
       }
+    }
+    if (authenticate && webSessionService && allowedOrigins && options.webAuth) {
+      await registerWebAuthRoutes(app, {
+        authenticate,
+        sessions: webSessionService,
+        allowedOrigins,
+        sessionLifetimeSeconds: options.webAuth.sessionLifetimeSeconds,
+      });
     }
     await options.registerRoutes?.(app);
     await app.ready();

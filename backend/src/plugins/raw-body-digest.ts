@@ -94,9 +94,11 @@ export const rawBodyDigestPlugin: FastifyPluginAsync = async (fastify) => {
       applyCapturedBodySemantics(request);
     } catch (error) {
       if (error instanceof SkyMpBodyError) {
-        return reply.code(error.statusCode).send({ code: error.code });
+        return reply.code(error.statusCode).send({
+          error: error.code === "invalid_body" ? "request_invalid" : "unsupported_media_type",
+        });
       }
-      return reply.code(400).send({ code: "invalid_body" });
+      return reply.code(400).send({ error: "request_invalid" });
     }
   });
 };

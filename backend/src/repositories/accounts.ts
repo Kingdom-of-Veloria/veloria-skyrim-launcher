@@ -58,11 +58,10 @@ function accountState(value: unknown): AccountState {
   return value;
 }
 
-function accountFromRow(row: RowDataPacket): AccountWithPassword {
+export function publicAccountFromRow(row: RowDataPacket): PublicAccount {
   if (
     typeof row.email_display !== "string" ||
     typeof row.character_name_display !== "string" ||
-    typeof row.password_hash !== "string" ||
     (row.email_verified_at !== null && !(row.email_verified_at instanceof Date)) ||
     (row.game_ready !== 0 && row.game_ready !== 1) ||
     (typeof row.version !== "string" && typeof row.version !== "bigint" && typeof row.version !== "number")
@@ -75,10 +74,14 @@ function accountFromRow(row: RowDataPacket): AccountWithPassword {
     state: accountState(row.state),
     gameReady: row.game_ready === 1,
     version: BigInt(row.version),
-    passwordHash: row.password_hash,
     createdAt: dateValue(row.created_at),
     updatedAt: dateValue(row.updated_at),
   };
+}
+
+function accountFromRow(row: RowDataPacket): AccountWithPassword {
+  if (typeof row.password_hash !== "string") return invalidRepositoryValue();
+  return { ...publicAccountFromRow(row), passwordHash: row.password_hash };
 }
 
 function validPasswordHash(value: string): string {

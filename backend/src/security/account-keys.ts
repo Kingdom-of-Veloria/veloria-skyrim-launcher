@@ -4,6 +4,7 @@ export interface AccountSecurityKeys {
   readonly verificationDigestKey: Buffer;
   readonly outboxEncryptionKey: Buffer;
   readonly rateLimitKey: Buffer;
+  readonly webSessionCsrfKey: Buffer;
 }
 
 const derivationPrefix = "veloria:account-key:v1\0";
@@ -27,6 +28,7 @@ export function deriveAccountSecurityKeys(tokenPepper: string): AccountSecurityK
       verificationDigestKey: derive(pepper, "verification-digest"),
       outboxEncryptionKey: derive(pepper, "email-outbox-encryption"),
       rateLimitKey: derive(pepper, "registration-rate-limit"),
+      webSessionCsrfKey: derive(pepper, "web-session-csrf"),
     };
   } finally {
     pepper.fill(0);

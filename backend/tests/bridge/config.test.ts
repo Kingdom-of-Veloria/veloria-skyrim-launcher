@@ -28,6 +28,7 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     SKYMP_CHANNEL_KEYS_FILE: "C:\\bridge-secrets\\channel-keys.json",
     SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
     SKYMP_NONCE_TTL_SECONDS: "120",
+    WEB_SESSION_TTL_SECONDS: "28800",
     ...overrides,
   };
 }

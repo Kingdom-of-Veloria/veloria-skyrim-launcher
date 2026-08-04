@@ -315,6 +315,28 @@ describe("session and ticket repositories", () => {
     expect(rows[0]?.session_digest).toEqual(digest(token));
     expect(rows[0]?.csrf_digest).toEqual(digest("synthetic-second-csrf"));
     expect(JSON.stringify(rows[0])).not.toContain(token);
+
+    await expect(sessions.findWebSession(token, new Date("2026-08-03T02:10:00.000Z")))
+      .resolves.toMatchObject({
+        accountId,
+        account: {
+          id: accountId,
+          emailDisplay: "Player@One.Example",
+          characterNameDisplay: "Veloria Hero",
+          state: "active",
+          gameReady: true,
+        },
+        csrfDigest: digest("synthetic-second-csrf"),
+        expiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      });
+    await expect(sessions.findWebSession(token, new Date("2026-08-04T02:00:00.000Z")))
+      .resolves.toBeNull();
+    await expect(sessions.revokeWebSession(token, new Date("2026-08-03T02:15:00.000Z")))
+      .resolves.toBeUndefined();
+    await expect(sessions.revokeWebSession(token, new Date("2026-08-03T02:16:00.000Z")))
+      .resolves.toBeUndefined();
+    await expect(sessions.findWebSession(token, new Date("2026-08-03T02:20:00.000Z")))
+      .resolves.toBeNull();
   });
 
   it("rotates refresh tokens once and treats the concurrent second use as replay", async () => {

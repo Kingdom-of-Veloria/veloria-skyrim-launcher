@@ -33,11 +33,12 @@ function productionConfig() {
     ARGON2_MEMORY_COST_KIB: "19456",
     ARGON2_TIME_COST: "2",
     ARGON2_PARALLELISM: "1",
+    WEB_SESSION_TTL_SECONDS: "28800",
   });
 }
 
 describe("production server bootstrap", () => {
-  it("binds all account dependencies and exposes every Task 4 route without production contact", async () => {
+  it("binds all account dependencies and exposes every Task 4 and Task 5 route without production contact", async () => {
     const config = productionConfig();
     const pool = { end: async () => {} } as Pool;
     const syntheticMailer = { sendVerification: async () => {} };
@@ -60,6 +61,13 @@ describe("production server bootstrap", () => {
           tokenDigestKey: expect.any(Uint8Array),
           outboxEncryptionKey: expect.any(Uint8Array),
         }));
+        expect(options.webAuth).toEqual(expect.objectContaining({
+          accounts: expect.any(Object),
+          sessions: expect.any(Object),
+          csrfKey: expect.any(Uint8Array),
+          websiteOrigins: ["https://kingdomsofveloria.com"],
+          sessionLifetimeSeconds: 28_800,
+        }));
         expect(options.trustedProxyCidrs).toEqual(["10.0.0.0/8"]);
         return buildApp({
           mode: "test",
@@ -70,6 +78,7 @@ describe("production server bootstrap", () => {
             rateLimiter: { consume: async () => "allowed" },
             outboxDispatchIntervalMs: undefined,
           },
+          webAuth: options.webAuth,
         });
       },
     });
@@ -83,6 +92,17 @@ describe("production server bootstrap", () => {
       expect(response.statusCode).toBe(400);
       expect(response.json()).toEqual({ error: "request_invalid" });
     }
+    const login = await app.inject({
+      method: "POST",
+      url: "/auth/web/login",
+      headers: { origin: "https://kingdomsofveloria.com" },
+      payload: {},
+    });
+    expect(login.statusCode).toBe(400);
+    expect(login.json()).toEqual({ error: "request_invalid" });
+    const session = await app.inject({ method: "GET", url: "/auth/web/session" });
+    expect(session.statusCode).toBe(401);
+    expect(session.json()).toEqual({ error: "authentication_required" });
     await app.close();
   });
 

@@ -17,12 +17,14 @@ export interface AppConfig {
   smtpFrom: string;
   breachedPasswordApi: string;
   termsVersion: string;
+  webSessionLifetimeSeconds: number;
   trustedProxyCidrs: readonly string[];
   passwordHashing: Readonly<Argon2Parameters>;
   bridge: BridgeConfig;
 }
 
 const productionApiOrigin = "https://api.kingdomsofveloria.com";
+const productionWebsiteOrigin = "https://kingdomsofveloria.com";
 const allowedNodeEnvironments = new Set(["development", "production", "test"]);
 const hmacClockSkewSeconds = 30;
 const nonceTtlSeconds = 120;
@@ -70,6 +72,13 @@ function loadBoundedInteger(
     throw new Error("configuration_invalid");
   }
   return parsed;
+}
+
+function loadWebSessionLifetime(env: NodeJS.ProcessEnv, required: boolean): number {
+  if (required && !env.WEB_SESSION_TTL_SECONDS?.trim()) {
+    throw new Error("configuration_invalid");
+  }
+  return loadBoundedInteger(env.WEB_SESSION_TTL_SECONDS, 28_800, 300, 86_400);
 }
 
 function loadPasswordHashing(env: NodeJS.ProcessEnv): Readonly<Argon2Parameters> {
@@ -265,12 +274,16 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       ? requiredValue(env, "BREACHED_PASSWORD_API")
       : (env.BREACHED_PASSWORD_API ?? ""),
     termsVersion: loadTermsVersion(env, isProduction),
+    webSessionLifetimeSeconds: loadWebSessionLifetime(env, isProduction),
     trustedProxyCidrs: loadTrustedProxyCidrs(env, isProduction),
     passwordHashing: loadPasswordHashing(env),
     bridge: loadBridgeConfig(env, isProduction),
   };
 
   if (isProduction && config.publicOrigin !== productionApiOrigin) {
+    throw new Error("configuration_invalid");
+  }
+  if (isProduction && config.websiteOrigin !== productionWebsiteOrigin) {
     throw new Error("configuration_invalid");
   }
 

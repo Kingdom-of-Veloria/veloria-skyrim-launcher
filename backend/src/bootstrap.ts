@@ -12,6 +12,8 @@ import { createFetchBreachedPasswordClient } from "./security/fetch-breached-pas
 import { deriveAccountSecurityKeys } from "./security/account-keys.js";
 import { MySqlRegistrationRepository } from "./repositories/registration.js";
 import { MySqlEmailOutboxRepository } from "./repositories/email-outbox.js";
+import { MySqlAccountRepository } from "./repositories/accounts.js";
+import { MySqlSessionRepository } from "./repositories/sessions.js";
 
 export class ServerBootstrapError extends Error {
   constructor() {
@@ -83,6 +85,13 @@ async function composeConfiguredApp(
         outboxEncryptionKey: keys.outboxEncryptionKey,
         rateLimitKey: keys.rateLimitKey,
         termsVersion: config.termsVersion,
+      },
+      webAuth: {
+        accounts: new MySqlAccountRepository(pool),
+        sessions: new MySqlSessionRepository(pool),
+        csrfKey: keys.webSessionCsrfKey,
+        websiteOrigins: [config.websiteOrigin],
+        sessionLifetimeSeconds: config.webSessionLifetimeSeconds,
       },
       authoritativeSkyMpAuthentication: {
         databasePool: pool,

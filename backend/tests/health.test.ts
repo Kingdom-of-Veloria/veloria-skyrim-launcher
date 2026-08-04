@@ -41,6 +41,10 @@ describe("backend boundary", () => {
     ["blank trusted proxies", { TRUSTED_PROXY_CIDRS: " " }],
     ["blanket proxy trust", { TRUSTED_PROXY_CIDRS: "0.0.0.0/0" }],
     ["malformed proxy CIDR", { TRUSTED_PROXY_CIDRS: "10.0.0.0/99" }],
+    ["unapproved website origin", { WEBSITE_ORIGIN: "https://kingdomsofveloria.com.evil.test" }],
+    ["missing web-session lifetime", { WEB_SESSION_TTL_SECONDS: undefined }],
+    ["short web-session lifetime", { WEB_SESSION_TTL_SECONDS: "299" }],
+    ["long web-session lifetime", { WEB_SESSION_TTL_SECONDS: "86401" }],
   ])("rejects production configuration with %s", (_label, override) => {
     const valid = {
       NODE_ENV: "production",
@@ -61,6 +65,7 @@ describe("backend boundary", () => {
       SKYMP_CHANNEL_KEYS_FILE: "C:\\external\\channel-keys.json",
       SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
       SKYMP_NONCE_TTL_SECONDS: "120",
+      WEB_SESSION_TTL_SECONDS: "28800",
       ...override,
     };
     expect(() => loadConfig(valid)).toThrow("configuration_invalid");

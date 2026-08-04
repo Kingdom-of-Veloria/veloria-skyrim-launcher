@@ -17,11 +17,13 @@ describe("account security keys", () => {
     expect(keys.verificationDigestKey).toHaveLength(32);
     expect(keys.outboxEncryptionKey).toHaveLength(32);
     expect(keys.rateLimitKey).toHaveLength(32);
+    expect(keys.webSessionCsrfKey).toHaveLength(32);
     expect(new Set([
       keys.verificationDigestKey.toString("hex"),
       keys.outboxEncryptionKey.toString("hex"),
       keys.rateLimitKey.toString("hex"),
-    ])).toHaveProperty("size", 3);
+      keys.webSessionCsrfKey.toString("hex"),
+    ])).toHaveProperty("size", 4);
   });
 
   it("uses domain-separated keyed HMAC rather than raw SHA-256 for verification tokens", () => {

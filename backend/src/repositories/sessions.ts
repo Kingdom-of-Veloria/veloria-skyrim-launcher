@@ -1,4 +1,5 @@
-import type { Pool, RowDataPacket } from "mysql2/promise";
+import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { publicAccountFromRow, type PublicAccount } from "./accounts.js";
 import { withTransaction } from "../db/transaction.js";
 import {
   dateValue,
@@ -39,8 +40,17 @@ export interface RotatedSession {
   accessExpiresAt: Date;
 }
 
+export interface ActiveWebSession {
+  accountId: string;
+  account: PublicAccount;
+  csrfDigest: Uint8Array;
+  expiresAt: Date;
+}
+
 export interface SessionRepository {
   createWebSession(input: NewWebSession): Promise<string>;
+  findWebSession(sessionToken: string, now: Date): Promise<ActiveWebSession | null>;
+  revokeWebSession(sessionToken: string, now: Date): Promise<void>;
   rotateRefresh(input: RefreshRotation): Promise<RotatedSession | "replay" | "invalid">;
   revokeAllForAccount(accountId: Buffer, now: Date): Promise<void>;
 }
@@ -60,6 +70,44 @@ export class MySqlSessionRepository implements SessionRepository {
         ],
       );
       return input.sessionToken;
+    });
+  }
+
+  async findWebSession(sessionToken: string, now: Date): Promise<ActiveWebSession | null> {
+    return repositoryOperation(async () => {
+      const [rows] = await this.pool.execute<RowDataPacket[]>(
+        `SELECT ws.account_id, ws.csrf_digest, ws.expires_at,
+          a.id, a.email_display, a.character_name_display, a.email_verified_at,
+          a.state, a.game_ready, a.version, a.created_at, a.updated_at
+         FROM web_sessions ws
+         JOIN accounts a ON a.id = ws.account_id
+         WHERE ws.session_digest = ? AND ws.revoked_at IS NULL AND ws.expires_at > ?
+           AND a.state = 'active'
+         LIMIT 1`,
+        [tokenDigest(sessionToken), now],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      if (!(row.csrf_digest instanceof Uint8Array) || row.csrf_digest.byteLength !== 32) {
+        return invalidRepositoryValue();
+      }
+      const account = publicAccountFromRow(row);
+      return {
+        accountId: account.id,
+        account,
+        csrfDigest: Buffer.from(row.csrf_digest),
+        expiresAt: dateValue(row.expires_at),
+      };
+    });
+  }
+
+  async revokeWebSession(sessionToken: string, now: Date): Promise<void> {
+    await repositoryOperation(async () => {
+      await this.pool.execute<ResultSetHeader>(
+        `UPDATE web_sessions SET revoked_at = COALESCE(revoked_at, ?)
+         WHERE session_digest = ?`,
+        [now, tokenDigest(sessionToken)],
+      );
     });
   }
 
