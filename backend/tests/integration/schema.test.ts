@@ -67,6 +67,7 @@ describe("unified account migrations", () => {
       { version: 9, name: "009_password_recovery_requests.sql" },
       { version: 10, name: "010_password_recovery_queue_bounds.sql" },
       { version: 11, name: "011_game_ticket_auth_version.sql" },
+      { version: 12, name: "012_game_ticket_whitelist_state.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -99,6 +100,24 @@ describe("unified account migrations", () => {
       is_nullable: "NO",
       column_default: "1",
     }]);
+    const [whitelistColumns] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name = 'whitelist_state'
+    `);
+    expect(whitelistColumns).toEqual([{
+      column_type: "varchar(16)",
+      is_nullable: "NO",
+      column_default: "'pending'",
+    }]);
+    const [accessDigestIndex] = await database.pool.query<RowDataPacket[]>(`
+      SELECT non_unique, column_name
+      FROM information_schema.statistics
+      WHERE table_schema = DATABASE() AND table_name = 'refresh_sessions'
+        AND index_name = 'ix_refresh_sessions_access_digest'
+      ORDER BY seq_in_index
+    `);
+    expect(accessDigestIndex).toEqual([{ non_unique: "1", column_name: "access_digest" }]);
     const [recoveryExpiryColumns] = await database.pool.query<RowDataPacket[]>(`
       SELECT column_type, is_nullable
       FROM information_schema.columns
@@ -184,6 +203,7 @@ describe("unified account migrations", () => {
       }
       await runMigrations(upgradeDatabase.pool, { migrationsDirectory: versionTenDirectory });
       const accountId = Buffer.from("01987056000070008000000000000830", "hex");
+      const pendingAccountId = Buffer.from("01987056000070008000000000000836", "hex");
       const ticketId = Buffer.from("01987056000070008000000000000831", "hex");
       const sessionId = Buffer.from("01987056000070008000000000000832", "hex");
       const familyId = Buffer.from("01987056000070008000000000000833", "hex");
@@ -223,6 +243,15 @@ describe("unified account migrations", () => {
           Buffer.from("01987056000070008000000000000835", "hex"), accessDigest,
           new Date("2026-08-04T12:15:00.000Z"), new Date("2026-09-03T12:00:00.000Z"), at, at],
       );
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO accounts (
+          id, email_display, email_normalized, character_name_display, character_name_normalized,
+          password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+          auth_version, created_at, updated_at
+        ) VALUES (?, 'Pending@example.test', ?, 'Pending Hero', ?, '$argon2id$synthetic', ?,
+          'seven-edicts-v1', ?, 'active', 0, 1, ?, ?)`,
+        [pendingAccountId, Buffer.from("pending@example.test"), Buffer.from("pending hero"), at, at, at, at],
+      );
 
       await runMigrations(upgradeDatabase.pool);
 
@@ -239,6 +268,29 @@ describe("unified account migrations", () => {
         { id: sessionId, access_digest: accessDigest },
         { id: Buffer.from("01987056000070008000000000000834", "hex"), access_digest: accessDigest },
       ]);
+      const [accounts] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT id, whitelist_state FROM accounts WHERE id IN (?, ?) ORDER BY id",
+        [accountId, pendingAccountId],
+      );
+      expect(accounts).toEqual([
+        { id: accountId, whitelist_state: "approved" },
+        { id: pendingAccountId, whitelist_state: "pending" },
+      ]);
+      await upgradeDatabase.pool.execute(
+        "UPDATE accounts SET whitelist_state = 'denied' WHERE id = ?",
+        [pendingAccountId],
+      );
+      await expect(upgradeDatabase.pool.execute(
+        "UPDATE accounts SET whitelist_state = 'blocked' WHERE id = ?",
+        [pendingAccountId],
+      )).rejects.toThrow();
+      const [accessIndexes] = await upgradeDatabase.pool.query<RowDataPacket[]>(`
+        SELECT non_unique, column_name
+        FROM information_schema.statistics
+        WHERE table_schema = DATABASE() AND table_name = 'refresh_sessions'
+          AND index_name = 'ix_refresh_sessions_access_digest'
+      `);
+      expect(accessIndexes).toEqual([{ non_unique: "1", column_name: "access_digest" }]);
     } finally {
       await upgradeDatabase.stop();
       await rm(versionTenDirectory, { recursive: true, force: true });
@@ -351,6 +403,7 @@ describe("unified account migrations", () => {
         { version: 9, name: "009_password_recovery_requests.sql", checksum_length: 32 },
         { version: 10, name: "010_password_recovery_queue_bounds.sql", checksum_length: 32 },
         { version: 11, name: "011_game_ticket_auth_version.sql", checksum_length: 32 },
+        { version: 12, name: "012_game_ticket_whitelist_state.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

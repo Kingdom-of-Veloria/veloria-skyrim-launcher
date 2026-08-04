@@ -55,6 +55,7 @@ async function createAccess(options: {
   state?: "active" | "locked" | "disabled";
   verified?: boolean;
   gameReady?: boolean;
+  whitelistState?: "approved" | "pending" | "denied";
   accountAuthVersion?: number;
   sessionAuthVersion?: number;
   accessExpiresAt?: Date;
@@ -70,13 +71,14 @@ async function createAccess(options: {
   await database.pool.execute(
     `INSERT INTO accounts (
       id, email_display, email_normalized, character_name_display, character_name_normalized,
-      password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+      password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready, whitelist_state,
       auth_version, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, ?, ?, ?, ?, ?, ?)`,
     [
       binaryUuid(accountId), email, Buffer.from(email), character, Buffer.from(character.toLowerCase()),
       options.verified === false ? null : now, now, options.state ?? "active",
-      options.gameReady === false ? 0 : 1, accountAuthVersion, now, now,
+      options.gameReady === false ? 0 : 1, options.whitelistState ?? "approved",
+      accountAuthVersion, now, now,
     ],
   );
   await database.pool.execute(
@@ -176,7 +178,9 @@ describe("MariaDB game-ticket issuance and consumption", () => {
     ["expired access", { accessExpiresAt: now }, "authentication_failed"],
     ["unverified account", { verified: false }, "account_not_ready"],
     ["disabled account", { state: "disabled" as const }, "account_not_ready"],
-    ["unwhitelisted and unapproved account", { gameReady: false }, "account_not_ready"],
+    ["unready account despite approval", { gameReady: false, whitelistState: "approved" as const }, "account_not_ready"],
+    ["pending whitelist despite game readiness", { whitelistState: "pending" as const }, "account_not_ready"],
+    ["denied whitelist despite game readiness", { whitelistState: "denied" as const }, "account_not_ready"],
     ["stale access auth version", { accountAuthVersion: 2, sessionAuthVersion: 1 }, "authentication_failed"],
   ])("rejects %s without inserting a ticket", async (_label, state, expectedCode) => {
     const access = await createAccess(state);
@@ -218,7 +222,7 @@ describe("MariaDB game-ticket issuance and consumption", () => {
     )).resolves.toBeNull();
   });
 
-  it("invalidates an issued ticket when current account state or auth version changes", async () => {
+  it("invalidates an issued ticket when current state, readiness, whitelist, or auth version changes", async () => {
     const disabledAccess = await createAccess();
     const disabledService = service();
     const disabled = await disabledService.issue(disabledAccess.accessToken, "203.0.113.14");
@@ -227,6 +231,24 @@ describe("MariaDB game-ticket issuance and consumption", () => {
       [binaryUuid(disabledAccess.accountId)],
     );
     await expect(disabledService.consumeGameTicket(disabled.ticket, audience, now)).resolves.toBeNull();
+
+    const pendingAccess = await createAccess();
+    const pendingService = service();
+    const pending = await pendingService.issue(pendingAccess.accessToken, "203.0.113.14");
+    await database.pool.execute(
+      "UPDATE accounts SET whitelist_state = 'pending' WHERE id = ?",
+      [binaryUuid(pendingAccess.accountId)],
+    );
+    await expect(pendingService.consumeGameTicket(pending.ticket, audience, now)).resolves.toBeNull();
+
+    const unreadyAccess = await createAccess();
+    const unreadyService = service();
+    const unready = await unreadyService.issue(unreadyAccess.accessToken, "203.0.113.14");
+    await database.pool.execute(
+      "UPDATE accounts SET game_ready = 0 WHERE id = ?",
+      [binaryUuid(unreadyAccess.accountId)],
+    );
+    await expect(unreadyService.consumeGameTicket(unready.ticket, audience, now)).resolves.toBeNull();
 
     const staleAccess = await createAccess();
     const staleService = service();

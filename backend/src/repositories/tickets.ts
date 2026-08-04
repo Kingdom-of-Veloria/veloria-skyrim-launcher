@@ -132,7 +132,7 @@ export class MySqlTicketRepository implements TicketRepository {
       const [rows] = await transaction.execute<RowDataPacket[]>(
         `SELECT rs.account_id, rs.auth_version AS session_auth_version, rs.access_expires_at,
           rs.used_at, rs.revoked_at, a.auth_version AS account_auth_version,
-          a.state, a.email_verified_at, a.game_ready
+          a.state, a.email_verified_at, a.game_ready, a.whitelist_state
          FROM refresh_sessions rs
          JOIN accounts a ON a.id = rs.account_id
          WHERE rs.access_digest = ? FOR UPDATE`,
@@ -146,7 +146,10 @@ export class MySqlTicketRepository implements TicketRepository {
         dateValue(row.access_expires_at).getTime() <= createdAt.getTime() ||
         authVersion(row.session_auth_version) !== accountVersion
       ) return "invalid_access";
-      if (row.state !== "active" || !(row.email_verified_at instanceof Date) || row.game_ready !== 1) {
+      if (
+        row.state !== "active" || !(row.email_verified_at instanceof Date) ||
+        row.game_ready !== 1 || row.whitelist_state !== "approved"
+      ) {
         return "not_ready";
       }
       const accountId = uuidValue(row.account_id);
@@ -173,7 +176,8 @@ export class MySqlTicketRepository implements TicketRepository {
       const [rows] = await transaction.execute<RowDataPacket[]>(
         `SELECT gt.id, gt.account_id, gt.auth_version AS ticket_auth_version, gt.purpose,
           gt.audience, gt.environment, gt.expires_at, gt.consumed_at,
-          a.auth_version AS account_auth_version, a.state, a.email_verified_at, a.game_ready
+          a.auth_version AS account_auth_version, a.state, a.email_verified_at,
+          a.game_ready, a.whitelist_state
          FROM game_tickets gt
          JOIN accounts a ON a.id = gt.account_id
          WHERE gt.ticket_digest = ? LIMIT 1 FOR UPDATE`,
@@ -186,7 +190,8 @@ export class MySqlTicketRepository implements TicketRepository {
       if (
         expiresAt.getTime() <= now.getTime() ||
         !Buffer.from(row.audience).equals(expectedAudience) ||
-        row.state !== "active" || !(row.email_verified_at instanceof Date) || row.game_ready !== 1 ||
+        row.state !== "active" || !(row.email_verified_at instanceof Date) ||
+        row.game_ready !== 1 || row.whitelist_state !== "approved" ||
         ticketVersion !== authVersion(row.account_auth_version)
       ) return null;
       if (row.purpose !== "admission") return invalidRepositoryValue();

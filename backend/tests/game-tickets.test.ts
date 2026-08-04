@@ -248,4 +248,101 @@ describe("POST /auth/game-ticket", () => {
     expect(response.headers["cache-control"]).toBe("no-store");
     await app.close();
   });
+
+  it.each([
+    ["empty object", JSON.stringify({}), { "content-type": "application/json" }],
+    ["secret object", JSON.stringify({ password: "do-not-reflect-this-secret" }), { "content-type": "application/json" }],
+    ["malformed JSON", "{\"password\":", { "content-type": "application/json" }],
+    ["chunked body", JSON.stringify({}), { "content-type": "application/json", "transfer-encoding": "chunked" }],
+  ])("rejects the %s body with one fixed response before ticket issuance", async (_label, payload, headers) => {
+    const { app, repository } = await appFor();
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}`, ...headers },
+      payload,
+    });
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json()).toEqual({ error: "request_invalid" });
+    expect(Object.keys(response.json())).toEqual(["error"]);
+    expect(response.body).not.toContain("do-not-reflect-this-secret");
+    expect(repository.issues).toEqual([]);
+    await app.close();
+  });
+
+  it("rejects an oversized body with one fixed response before ticket issuance", async () => {
+    const { app, repository } = await appFor();
+    const secret = "do-not-reflect-this-secret".repeat(8);
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      payload: JSON.stringify({ secret }),
+    });
+    expect(response.statusCode, response.body).toBe(413);
+    expect(response.json()).toEqual({ error: "request_too_large" });
+    expect(response.body).not.toContain(secret);
+    expect(repository.issues).toEqual([]);
+    await app.close();
+  });
+
+  it.each([
+    ["explicit zero content length", { "content-length": "0" }],
+    ["empty chunked framing", { "transfer-encoding": "chunked", "content-type": "application/json" }],
+  ])("rejects %s before authentication or ticket issuance", async (_label, framingHeaders) => {
+    const { app, repository } = await appFor();
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}`, ...framingHeaders },
+    });
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json()).toEqual({ error: "request_invalid" });
+    expect(repository.issues).toEqual([]);
+    await app.close();
+  });
+
+  it("rejects a body with an unsupported media type before ticket issuance", async () => {
+    const { app, repository } = await appFor();
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/plain" },
+      payload: "do-not-reflect-this-secret",
+    });
+    expect(response.statusCode, response.body).toBe(415);
+    expect(response.json()).toEqual({ error: "unsupported_media_type" });
+    expect(response.body).not.toContain("do-not-reflect-this-secret");
+    expect(repository.issues).toEqual([]);
+    await app.close();
+  });
+
+  it("rejects an oversized Authorization header through the bounded request schema", async () => {
+    const { app, repository } = await appFor();
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${"A".repeat(256)}` },
+    });
+    expect(response.statusCode, response.body).toBe(400);
+    expect(response.json()).toEqual({ error: "request_invalid" });
+    expect(repository.issues).toEqual([]);
+    await app.close();
+  });
+
+  it("returns one exact 503 shape without reflecting repository failures", async () => {
+    const repository = new MemoryTicketRepository();
+    repository.issue = async () => { throw new Error("do-not-reflect-this-secret"); };
+    const { app } = await appFor(repository);
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(response.statusCode, response.body).toBe(503);
+    expect(response.json()).toEqual({ error: "ticket_unavailable" });
+    expect(Object.keys(response.json())).toEqual(["error"]);
+    expect(response.body).not.toContain("do-not-reflect-this-secret");
+    await app.close();
+  });
 });

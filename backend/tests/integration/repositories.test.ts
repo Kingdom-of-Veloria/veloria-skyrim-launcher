@@ -77,6 +77,10 @@ beforeAll(async () => {
     termsAcceptedAt: createdAt,
     createdAt,
   }, transaction));
+  await database.pool.execute(
+    "UPDATE accounts SET whitelist_state = 'approved' WHERE id = ?",
+    [binaryUuid(accountId)],
+  );
 }, 180_000);
 
 afterAll(async () => {
