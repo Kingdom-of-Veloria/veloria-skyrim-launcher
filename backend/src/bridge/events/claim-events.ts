@@ -1,10 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type { ResultSetHeader, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { bufferToUuid } from "../../db/uuid.js";
 import { redactedConnection, uuidBuffer } from "../repositories/boundary.js";
 import { isAuthoritativeEventV1, type AuthoritativeEventV1 } from "./event-contract.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-const maximumReleaseDelayMs = 300_000;
 
 export class EventLeaseError extends Error {
   readonly code = "event_lease_invalid";
@@ -17,7 +17,6 @@ export class EventLeaseError extends Error {
 
 export interface ClaimEventsInput {
   leaseOwner: string;
-  now: Date;
   leaseDurationSeconds: number;
   limit: number;
   maximumAttempts: number;
@@ -26,6 +25,7 @@ export interface ClaimEventsInput {
 export interface ClaimedAuthoritativeEvent {
   event: AuthoritativeEventV1;
   leaseOwner: string;
+  leaseToken: string;
   leaseExpiresAt: Date;
   deliveryAttempts: number;
 }
@@ -33,27 +33,25 @@ export interface ClaimedAuthoritativeEvent {
 export interface ReleaseEventLeaseInput {
   eventId: string;
   leaseOwner: string;
-  transitionAt: Date;
-  availableAt: Date;
+  leaseToken: string;
+  deliveryAttempts: number;
+  retryDelaySeconds: number;
 }
 
 export interface CompleteEventLeaseInput {
   eventId: string;
   leaseOwner: string;
-  completedAt: Date;
+  leaseToken: string;
+  deliveryAttempts: number;
 }
 
 function fail(): never {
   throw new EventLeaseError();
 }
 
-function validDate(value: unknown): value is Date {
-  return value instanceof Date && !Number.isNaN(value.getTime());
-}
-
 function validateClaim(input: ClaimEventsInput): void {
   if (
-    !uuidPattern.test(input.leaseOwner) || !validDate(input.now) ||
+    !uuidPattern.test(input.leaseOwner) ||
     !Number.isSafeInteger(input.leaseDurationSeconds) || input.leaseDurationSeconds < 1 || input.leaseDurationSeconds > 300 ||
     !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 ||
     !Number.isSafeInteger(input.maximumAttempts) || input.maximumAttempts < 1 || input.maximumAttempts > 100
@@ -75,7 +73,7 @@ function uuid(value: unknown): string {
   }
 }
 
-function mapClaim(row: RowDataPacket, leaseOwner: string, leaseExpiresAt: Date): ClaimedAuthoritativeEvent {
+function mapCandidate(row: RowDataPacket): { event: AuthoritativeEventV1; deliveryAttempts: number } {
   if (
     !(row.created_at instanceof Date) || !(row.payload_digest instanceof Uint8Array) ||
     !(row.event_mac instanceof Uint8Array) || row.payload_digest.byteLength !== 32 || row.event_mac.byteLength !== 32 ||
@@ -95,7 +93,7 @@ function mapClaim(row: RowDataPacket, leaseOwner: string, leaseExpiresAt: Date):
   };
   const attempts = Number(row.delivery_attempts) + 1;
   if (!isAuthoritativeEventV1(event) || !Number.isSafeInteger(attempts) || attempts < 1) return fail();
-  return { event, leaseOwner, leaseExpiresAt, deliveryAttempts: attempts };
+  return { event, deliveryAttempts: attempts };
 }
 
 export async function claimEvents(
@@ -103,20 +101,18 @@ export async function claimEvents(
   input: ClaimEventsInput,
 ): Promise<ClaimedAuthoritativeEvent[]> {
   validateClaim(input);
-  const leaseExpiresAt = new Date(input.now.getTime() + input.leaseDurationSeconds * 1_000);
-  if (!validDate(leaseExpiresAt)) return fail();
   const connection = redactedConnection(suppliedConnection);
   const [rows] = await connection.execute<RowDataPacket[]>(
     `SELECT id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
         event_key_version, event_mac, delivery_attempts, created_at
      FROM outbox_events AS candidate FORCE INDEX (ix_outbox_events_claim)
-     WHERE candidate.available_at <= ?
+     WHERE candidate.available_at <= UTC_TIMESTAMP(6)
        AND candidate.delivery_attempts < ?
        AND candidate.event_key_version IS NOT NULL
        AND candidate.event_mac IS NOT NULL
        AND (
          candidate.delivery_state = 'pending'
-         OR (candidate.delivery_state = 'leased' AND candidate.delivery_lease_expires_at <= ?)
+         OR (candidate.delivery_state = 'leased' AND candidate.delivery_lease_expires_at <= UTC_TIMESTAMP(6))
        )
        AND NOT EXISTS (
          SELECT 1
@@ -127,45 +123,106 @@ export async function claimEvents(
        )
      ORDER BY candidate.available_at, candidate.stream_id, candidate.sequence_number, candidate.id
      LIMIT ? FOR UPDATE SKIP LOCKED`,
-    [input.now, input.maximumAttempts, input.now, input.limit],
+    [input.maximumAttempts, input.limit],
   );
-  const claims = rows.map((row) => mapClaim(row, input.leaseOwner, leaseExpiresAt));
-  if (claims.length === 0) return [];
+  const candidates = rows.map(mapCandidate);
+  if (candidates.length === 0) return [];
+  const claims: ClaimedAuthoritativeEvent[] = [];
+  for (const candidate of candidates) {
+    const leaseToken = randomUUID();
+    const [result] = await connection.execute<ResultSetHeader>(
+      `UPDATE outbox_events
+       SET delivery_state = 'leased', delivery_lease_owner = ?, delivery_lease_token = ?,
+         delivery_lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND),
+         delivery_attempts = delivery_attempts + 1
+       WHERE id = ? AND delivery_attempts = ? AND delivery_attempts < ?
+         AND (delivery_state = 'pending' OR
+           (delivery_state = 'leased' AND delivery_lease_expires_at <= UTC_TIMESTAMP(6)))`,
+      [uuidBuffer(input.leaseOwner), uuidBuffer(leaseToken), input.leaseDurationSeconds,
+        uuidBuffer(candidate.event.eventId), candidate.deliveryAttempts - 1, input.maximumAttempts],
+    );
+    if (result.affectedRows !== 1) return fail();
+    const [leaseRows] = await connection.execute<RowDataPacket[]>(
+      `SELECT delivery_lease_expires_at, delivery_attempts,
+         delivery_lease_expires_at > UTC_TIMESTAMP(6) AS lease_live
+       FROM outbox_events
+       WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
+         AND delivery_lease_token = ? FOR UPDATE`,
+      [uuidBuffer(candidate.event.eventId), uuidBuffer(input.leaseOwner), uuidBuffer(leaseToken)],
+    );
+    const lease = leaseRows[0];
+    if (
+      leaseRows.length !== 1 || !lease || !(lease.delivery_lease_expires_at instanceof Date) ||
+      Number(lease.delivery_attempts) !== candidate.deliveryAttempts || Number(lease.lease_live) !== 1
+    ) return fail();
+    claims.push({
+      event: candidate.event,
+      leaseOwner: input.leaseOwner,
+      leaseToken,
+      leaseExpiresAt: lease.delivery_lease_expires_at,
+      deliveryAttempts: candidate.deliveryAttempts,
+    });
+  }
+  const fencePredicates = claims.map(() => "(id = ? AND delivery_lease_token = ? AND delivery_attempts = ?)").join(" OR ");
+  const fenceValues = claims.flatMap((claim) => [
+    uuidBuffer(claim.event.eventId), uuidBuffer(claim.leaseToken), claim.deliveryAttempts,
+  ]);
+  const [refresh] = await connection.execute<ResultSetHeader>(
+    `UPDATE outbox_events
+     SET delivery_lease_expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND)
+     WHERE delivery_state = 'leased' AND delivery_lease_owner = ?
+       AND (${fencePredicates})`,
+    [input.leaseDurationSeconds, uuidBuffer(input.leaseOwner), ...fenceValues],
+  );
+  if (refresh.affectedRows !== claims.length) return fail();
   const ids = claims.map((claim) => uuidBuffer(claim.event.eventId));
   const placeholders = ids.map(() => "?").join(", ");
-  const [result] = await connection.execute<ResultSetHeader>(
-    `UPDATE outbox_events
-     SET delivery_state = 'leased', delivery_lease_owner = ?, delivery_lease_expires_at = ?,
-       delivery_attempts = delivery_attempts + 1
-     WHERE id IN (${placeholders})
-       AND delivery_attempts < ?
-       AND (delivery_state = 'pending' OR (delivery_state = 'leased' AND delivery_lease_expires_at <= ?))`,
-    [uuidBuffer(input.leaseOwner), leaseExpiresAt, ...ids, input.maximumAttempts, input.now],
+  const [finalRows] = await connection.execute<RowDataPacket[]>(
+    `SELECT id, delivery_lease_token, delivery_lease_expires_at, delivery_attempts,
+       delivery_lease_expires_at > UTC_TIMESTAMP(6) AS lease_live
+     FROM outbox_events
+     WHERE delivery_state = 'leased' AND delivery_lease_owner = ?
+       AND id IN (${placeholders}) FOR UPDATE`,
+    [uuidBuffer(input.leaseOwner), ...ids],
   );
-  if (result.affectedRows !== claims.length) return fail();
-  return claims;
+  if (finalRows.length !== claims.length) return fail();
+  const finalById = new Map(finalRows.map((row) => [uuid(row.id), row]));
+  return claims.map((claim) => {
+    const row = finalById.get(claim.event.eventId);
+    if (
+      !row || !(row.delivery_lease_token instanceof Uint8Array) ||
+      uuid(row.delivery_lease_token) !== claim.leaseToken ||
+      !(row.delivery_lease_expires_at instanceof Date) ||
+      Number(row.delivery_attempts) !== claim.deliveryAttempts || Number(row.lease_live) !== 1
+    ) return fail();
+    return { ...claim, leaseExpiresAt: row.delivery_lease_expires_at };
+  });
 }
 
-function validateTransition(id: string, owner: string, at: Date): void {
-  if (!uuidPattern.test(id) || !uuidPattern.test(owner) || !validDate(at)) return fail();
+function validateTransition(id: string, owner: string, token: string, attempts: number): void {
+  if (
+    !uuidPattern.test(id) || !uuidPattern.test(owner) || !uuidPattern.test(token) ||
+    !Number.isSafeInteger(attempts) || attempts < 1 || attempts > 100
+  ) return fail();
 }
 
 export async function releaseEventLease(
   suppliedConnection: PoolConnection,
   input: ReleaseEventLeaseInput,
 ): Promise<boolean> {
-  validateTransition(input.eventId, input.leaseOwner, input.transitionAt);
-  if (!validDate(input.availableAt)) return fail();
-  const delayMs = input.availableAt.getTime() - input.transitionAt.getTime();
-  if (delayMs < 0 || delayMs > maximumReleaseDelayMs) return fail();
+  validateTransition(input.eventId, input.leaseOwner, input.leaseToken, input.deliveryAttempts);
+  if (!Number.isSafeInteger(input.retryDelaySeconds) || input.retryDelaySeconds < 0 || input.retryDelaySeconds > 300) return fail();
   const connection = redactedConnection(suppliedConnection);
   const [result] = await connection.execute<ResultSetHeader>(
     `UPDATE outbox_events
-     SET delivery_state = 'pending', available_at = ?, delivery_lease_owner = NULL,
-       delivery_lease_expires_at = NULL
+     SET delivery_state = 'pending',
+       available_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND),
+       delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
      WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
-       AND delivery_lease_expires_at > ?`,
-    [input.availableAt, uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner), input.transitionAt],
+       AND delivery_lease_token = ? AND delivery_attempts = ?
+       AND delivery_lease_expires_at > UTC_TIMESTAMP(6)`,
+    [input.retryDelaySeconds, uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner),
+      uuidBuffer(input.leaseToken), input.deliveryAttempts],
   );
   return result.affectedRows === 1;
 }
@@ -174,15 +231,16 @@ export async function completeEventLease(
   suppliedConnection: PoolConnection,
   input: CompleteEventLeaseInput,
 ): Promise<boolean> {
-  validateTransition(input.eventId, input.leaseOwner, input.completedAt);
+  validateTransition(input.eventId, input.leaseOwner, input.leaseToken, input.deliveryAttempts);
   const connection = redactedConnection(suppliedConnection);
   const [result] = await connection.execute<ResultSetHeader>(
     `UPDATE outbox_events
-     SET delivery_state = 'delivered', available_at = ?, delivery_lease_owner = NULL,
-       delivery_lease_expires_at = NULL
+     SET delivery_state = 'delivered', available_at = UTC_TIMESTAMP(6),
+       delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
      WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
-       AND delivery_lease_expires_at > ?`,
-    [input.completedAt, uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner), input.completedAt],
+       AND delivery_lease_token = ? AND delivery_attempts = ?
+       AND delivery_lease_expires_at > UTC_TIMESTAMP(6)`,
+    [uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner), uuidBuffer(input.leaseToken), input.deliveryAttempts],
   );
   return result.affectedRows === 1;
 }

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
+import { writeGameplayAudit } from "../../../src/bridge/audit/write-gameplay-audit.js";
 import {
   appendEvent,
   AuthoritativeEventPersistenceError,
@@ -162,7 +163,8 @@ afterAll(async () => { await database?.stop(); });
 beforeEach(async () => {
   await database.pool.execute(
     `UPDATE outbox_events
-     SET delivery_state = 'delivered', delivery_lease_owner = NULL, delivery_lease_expires_at = NULL
+     SET delivery_state = 'delivered', delivery_lease_owner = NULL,
+       delivery_lease_token = NULL, delivery_lease_expires_at = NULL
      WHERE delivery_state <> 'delivered'`,
   );
 });
@@ -223,6 +225,50 @@ describe("transactional authoritative outbox", () => {
     expect(String(rows[0]?.next_sequence)).toBe("18446744073709551615");
   });
 
+  it("rolls back caller idempotency, audit, event, and sequence on stream-character mismatch", async () => {
+    const stream = await createStream();
+    const other = await createStream();
+    const correlationId = uuid();
+    await expect(withTransaction(database.pool, async (connection) => {
+      await connection.execute(
+        `INSERT INTO action_requests (
+          id, server_id, character_id, idempotency_key, request_digest, action_type,
+          action_version, state, correlation_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, UNHEX(REPEAT('a', 64)), 'bridge.observation.v1', 1,
+          'processing', ?, ?, ?)`,
+        [uuidToBuffer(uuid()), uuidToBuffer(serverId), uuidToBuffer(stream.accountId),
+          uuidToBuffer(uuid()), uuidToBuffer(correlationId), now, now],
+      );
+      await writeGameplayAudit(connection, {
+        serverId,
+        characterId: stream.accountId,
+        actionType: "bridge.observation.v1",
+        aggregateType: "bridge-observation",
+        aggregateId: stream.accountId,
+        beforeVersion: 0n,
+        afterVersion: 1n,
+        outcomeCode: "accepted",
+        correlationId,
+      }, { id: uuid(), createdAt: now });
+      await append(connection, stream.streamId, other.accountId);
+    })).rejects.toBeInstanceOf(AuthoritativeEventPersistenceError);
+
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT
+        (SELECT COUNT(*) FROM action_requests WHERE correlation_id = ?) AS actions,
+        (SELECT COUNT(*) FROM gameplay_audit WHERE correlation_id = ?) AS audits,
+        (SELECT COUNT(*) FROM outbox_events WHERE correlation_id = ?) AS events,
+        (SELECT next_sequence FROM character_event_streams WHERE id = ?) AS next_sequence`,
+      [uuidToBuffer(correlationId), uuidToBuffer(correlationId), uuidToBuffer(correlationId), uuidToBuffer(stream.streamId)],
+    );
+    expect({
+      actions: Number(rows[0]?.actions),
+      audits: Number(rows[0]?.audits),
+      events: Number(rows[0]?.events),
+      nextSequence: String(rows[0]?.next_sequence),
+    }).toEqual({ actions: 0, audits: 0, events: 0, nextSequence: "1" });
+  });
+
   it("does not claim an uncommitted event", async () => {
     const stream = await createStream();
     const writer = await database.pool.getConnection();
@@ -230,7 +276,7 @@ describe("transactional authoritative outbox", () => {
     await append(writer, stream.streamId, stream.accountId);
     try {
       await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
-        leaseOwner: uuid(), now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+        leaseOwner: uuid(), leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
       }))).resolves.toEqual([]);
     } finally {
       await writer.rollback();
@@ -280,7 +326,7 @@ describe("transactional authoritative outbox", () => {
     );
     await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
     await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
-      leaseOwner: uuid(), now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      leaseOwner: uuid(), leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
     }))).resolves.toEqual([
       expect.objectContaining({ event: expect.objectContaining({ streamId: stream.streamId, sequence: "2" }) }),
     ]);
@@ -346,6 +392,71 @@ describe("transactional authoritative outbox", () => {
     }
   });
 
+  it("requeues and clears every pre-token active lease during migration", async () => {
+    const legacy = await startMariaDb();
+    const migrations = fileURLToPath(new URL("../../../src/db/migrations", import.meta.url));
+    const firstFourteen = await mkdtemp(join(tmpdir(), "veloria-task6-prefence-migrations-"));
+    try {
+      for (const name of await readdir(migrations)) {
+        if (/^(00[1-9]|01[0-4])_/u.test(name)) await copyFile(join(migrations, name), join(firstFourteen, name));
+      }
+      await runMigrations(legacy.pool, { migrationsDirectory: firstFourteen });
+      const accountId = uuid();
+      const streamId = uuid();
+      const eventId = uuid();
+      const owner = uuid();
+      await legacy.pool.execute(
+        `INSERT INTO accounts (
+          id, email_display, email_normalized, character_name_display, character_name_normalized,
+          password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+          whitelist_state, version, auth_version, created_at, updated_at
+        ) VALUES (?, 'prefence@example.test', ?, 'Pre Fence', ?, '$argon2id$synthetic', ?,
+          'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
+        [uuidToBuffer(accountId), Buffer.from("prefence@example.test"), Buffer.from("pre fence"), now, now, now, now],
+      );
+      await legacy.pool.execute(
+        `INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at)
+         VALUES (?, ?, 'character', 2, ?, ?)`,
+        [uuidToBuffer(streamId), uuidToBuffer(accountId), now, now],
+      );
+      await legacy.pool.execute(
+        `INSERT INTO outbox_events (
+          id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
+          event_key_version, event_mac, delivery_state, available_at, delivery_lease_owner,
+          delivery_lease_expires_at, delivery_attempts, correlation_id, created_at
+        ) VALUES (?, ?, 1, 'bridge.observation.accepted.v1', 1, ?, UNHEX(REPEAT('1', 64)),
+          'legacy-v1', UNHEX(REPEAT('2', 64)), 'leased', ?, ?, DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 1 HOUR),
+          1, ?, ?)`,
+        [uuidToBuffer(eventId), uuidToBuffer(streamId), JSON.stringify({
+          version: 1,
+          actionType: "bridge.observation.v1",
+          aggregateVersion: "1",
+          bindingId: uuid(),
+          characterId: accountId,
+          observationKind: "presence",
+        }), now, uuidToBuffer(owner), uuidToBuffer(uuid()), now],
+      );
+
+      await runMigrations(legacy.pool);
+      const [rows] = await legacy.pool.query<RowDataPacket[]>(
+        `SELECT delivery_state, delivery_lease_owner, delivery_lease_token,
+          delivery_lease_expires_at, delivery_attempts
+         FROM outbox_events WHERE id = ?`,
+        [uuidToBuffer(eventId)],
+      );
+      expect(rows).toEqual([{
+        delivery_state: "pending",
+        delivery_lease_owner: null,
+        delivery_lease_token: null,
+        delivery_lease_expires_at: null,
+        delivery_attempts: 1,
+      }]);
+    } finally {
+      await legacy.stop();
+      await rm(firstFourteen, { recursive: true, force: true });
+    }
+  });
+
   it("uses SKIP LOCKED leases, reclaims expiry, enforces owners, and terminalizes completion", async () => {
     const firstStream = await createStream();
     const secondStream = await createStream();
@@ -359,14 +470,15 @@ describe("transactional authoritative outbox", () => {
     let secondClaim;
     try {
       firstClaim = await claimEvents(firstConnection, {
-        leaseOwner: ownerOne, now, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+        leaseOwner: ownerOne, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
       });
       secondClaim = await withTransaction(database.pool, (connection) => claimEvents(connection, {
-        leaseOwner: ownerTwo, now, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 3,
+        leaseOwner: ownerTwo, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 3,
       }));
       expect(firstClaim).toHaveLength(1);
       expect(secondClaim).toHaveLength(1);
       expect(secondClaim[0]?.event.eventId).not.toBe(firstClaim[0]?.event.eventId);
+      expect(secondClaim[0]?.leaseToken).not.toBe(firstClaim[0]?.leaseToken);
       await firstConnection.commit();
     } finally {
       await firstConnection.rollback().catch(() => {});
@@ -375,32 +487,117 @@ describe("transactional authoritative outbox", () => {
 
     const wrongOwner = uuid();
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
-      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner, transitionAt: now, availableAt: now,
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner,
+      leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
+      retryDelaySeconds: 0,
     }))).resolves.toBe(false);
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
-      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner, completedAt: now,
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner,
+      leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
     }))).resolves.toBe(false);
 
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
-      eventId: secondClaim[0]!.event.eventId, leaseOwner: ownerTwo, completedAt: now,
+      eventId: secondClaim[0]!.event.eventId, leaseOwner: ownerTwo,
+      leaseToken: secondClaim[0]!.leaseToken, deliveryAttempts: secondClaim[0]!.deliveryAttempts,
     }))).resolves.toBe(true);
-    const reclaimedAt = new Date(now.getTime() + 31_000);
+    await database.pool.execute(
+      "UPDATE outbox_events SET delivery_lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?",
+      [uuidToBuffer(firstClaim[0]!.event.eventId)],
+    );
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
       eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne,
-      transitionAt: reclaimedAt, availableAt: new Date(reclaimedAt.getTime() + 300_000),
+      leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
+      retryDelaySeconds: 300,
     }))).resolves.toBe(false);
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
-      eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne, completedAt: reclaimedAt,
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne,
+      leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
     }))).resolves.toBe(false);
     const reclaimed = await withTransaction(database.pool, (connection) => claimEvents(connection, {
-      leaseOwner: wrongOwner, now: reclaimedAt, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      leaseOwner: wrongOwner, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
     }));
     expect(reclaimed).toHaveLength(1);
     expect(reclaimed[0]).toMatchObject({ deliveryAttempts: 2, leaseOwner: wrongOwner });
     expect(reclaimed[0]?.event.eventId).toBe(firstClaim[0]?.event.eventId);
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
       eventId: reclaimed[0]!.event.eventId, leaseOwner: wrongOwner,
-      transitionAt: reclaimedAt, availableAt: reclaimedAt,
+      leaseToken: reclaimed[0]!.leaseToken, deliveryAttempts: reclaimed[0]!.deliveryAttempts,
+      retryDelaySeconds: 0,
+    }))).resolves.toBe(true);
+  });
+
+  it("uses database time and rejects release or completion after lease expiry", async () => {
+    const releaseStream = await createStream();
+    const completeStream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, releaseStream.streamId, releaseStream.accountId));
+    await withTransaction(database.pool, (connection) => append(connection, completeStream.streamId, completeStream.accountId));
+    const owner = uuid();
+    const claims = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 3,
+    }));
+    expect(claims).toHaveLength(2);
+    await database.pool.execute(
+      "UPDATE outbox_events SET delivery_lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id IN (?, ?)",
+      [uuidToBuffer(claims[0]!.event.eventId), uuidToBuffer(claims[1]!.event.eventId)],
+    );
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: claims[0]!.event.eventId,
+      leaseOwner: owner,
+      leaseToken: claims[0]!.leaseToken,
+      deliveryAttempts: claims[0]!.deliveryAttempts,
+      retryDelaySeconds: 0,
+      transitionAt: new Date("2000-01-01T00:00:00.000Z"),
+      availableAt: new Date("2000-01-01T00:00:00.000Z"),
+    } as never))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: claims[1]!.event.eventId,
+      leaseOwner: owner,
+      leaseToken: claims[1]!.leaseToken,
+      deliveryAttempts: claims[1]!.deliveryAttempts,
+      completedAt: new Date("2000-01-01T00:00:00.000Z"),
+    } as never))).resolves.toBe(false);
+  });
+
+  it("fences same-owner stale reclaims and accepts only the fresh token and attempt", async () => {
+    const stream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    const owner = uuid();
+    const first = (await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+    })))[0]!;
+    await database.pool.execute(
+      "UPDATE outbox_events SET delivery_lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?",
+      [uuidToBuffer(first.event.eventId)],
+    );
+    const reclaimed = (await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+    })))[0]!;
+    expect(reclaimed.leaseToken).not.toBe(first.leaseToken);
+    expect(reclaimed.deliveryAttempts).toBe(first.deliveryAttempts + 1);
+
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: first.event.eventId,
+      leaseOwner: owner,
+      leaseToken: first.leaseToken,
+      deliveryAttempts: first.deliveryAttempts,
+    }))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: reclaimed.event.eventId,
+      leaseOwner: owner,
+      leaseToken: uuid(),
+      deliveryAttempts: reclaimed.deliveryAttempts,
+    }))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: reclaimed.event.eventId,
+      leaseOwner: uuid(),
+      leaseToken: reclaimed.leaseToken,
+      deliveryAttempts: reclaimed.deliveryAttempts,
+    }))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: reclaimed.event.eventId,
+      leaseOwner: owner,
+      leaseToken: reclaimed.leaseToken,
+      deliveryAttempts: reclaimed.deliveryAttempts,
     }))).resolves.toBe(true);
   });
 
@@ -415,12 +612,12 @@ describe("transactional authoritative outbox", () => {
     let headClaim;
     try {
       headClaim = await claimEvents(headConnection, {
-        leaseOwner: headOwner, now, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+        leaseOwner: headOwner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
       });
       expect(headClaim).toHaveLength(1);
       expect(headClaim[0]?.event.sequence).toBe("1");
       await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
-        leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+        leaseOwner: otherOwner, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
       }))).resolves.toEqual([]);
       await headConnection.commit();
     } finally {
@@ -429,13 +626,14 @@ describe("transactional authoritative outbox", () => {
     }
 
     await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
-      leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      leaseOwner: otherOwner, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
     }))).resolves.toEqual([]);
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
-      eventId: headClaim![0]!.event.eventId, leaseOwner: headOwner, completedAt: now,
+      eventId: headClaim![0]!.event.eventId, leaseOwner: headOwner,
+      leaseToken: headClaim![0]!.leaseToken, deliveryAttempts: headClaim![0]!.deliveryAttempts,
     }))).resolves.toBe(true);
     await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
-      leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      leaseOwner: otherOwner, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
     }))).resolves.toEqual([
       expect.objectContaining({ event: expect.objectContaining({ streamId: stream.streamId, sequence: "2" }) }),
     ]);
@@ -450,17 +648,14 @@ describe("transactional authoritative outbox", () => {
     { leaseDurationSeconds: 30, limit: 1, maximumAttempts: 101 },
   ])("rejects invalid bounded lease input %# before SQL", async (bounds) => {
     const connection = { execute: async () => { throw new Error("sql_must_not_run"); } };
-    await expect(claimEvents(connection as never, { leaseOwner: uuid(), now, ...bounds }))
+    await expect(claimEvents(connection as never, { leaseOwner: uuid(), ...bounds }))
       .rejects.toMatchObject({ code: "event_lease_invalid" });
   });
 
-  it.each([
-    new Date(now.getTime() - 1),
-    new Date(now.getTime() + 300_001),
-  ])("rejects release retry times outside the trusted five-minute window %# before SQL", async (availableAt) => {
+  it.each([-1, 301])("rejects release retry delays outside the trusted five-minute window %# before SQL", async (retryDelaySeconds) => {
     const connection = { execute: async () => { throw new Error("sql_must_not_run"); } };
     await expect(releaseEventLease(connection as never, {
-      eventId: uuid(), leaseOwner: uuid(), transitionAt: now, availableAt,
+      eventId: uuid(), leaseOwner: uuid(), leaseToken: uuid(), deliveryAttempts: 1, retryDelaySeconds,
     })).rejects.toMatchObject({ code: "event_lease_invalid" });
   });
 

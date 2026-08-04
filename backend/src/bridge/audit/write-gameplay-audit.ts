@@ -1,4 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
+import { hasExactOwnDataProperties } from "../events/event-contract.js";
 import { recordGameplayAudit } from "../repositories/audit.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -40,19 +41,11 @@ function fail(): never {
   throw new GameplayAuditError();
 }
 
-function exactKeys(value: unknown, expected: readonly string[]): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const keys = Reflect.ownKeys(value);
-  return keys.every((key): key is string => typeof key === "string") &&
-    keys.sort().join("\0") === expected.join("\0");
-}
-
 function unsignedVersion(value: unknown): value is bigint | null {
   return value === null || (typeof value === "bigint" && value >= 0n && value <= maximumUnsignedBigInt);
 }
 
 function validate(input: GameplayAuditInput, trusted: TrustedGameplayAuditFields): void {
-  if (!exactKeys(input, inputKeys) || !exactKeys(trusted, trustedKeys)) return fail();
   if (
     typeof input.serverId !== "string" || !uuidPattern.test(input.serverId) ||
     (input.characterId !== null && (typeof input.characterId !== "string" || !uuidPattern.test(input.characterId))) ||
@@ -78,22 +71,8 @@ export async function writeGameplayAudit(
   input: GameplayAuditInput,
   trusted: TrustedGameplayAuditFields,
 ) {
-  validate(input, trusted);
-  await recordGameplayAudit(connection, {
-    id: trusted.id,
-    serverId: input.serverId,
-    accountId: null,
-    characterId: input.characterId,
-    actionType: input.actionType,
-    aggregateType: input.aggregateType,
-    aggregateId: input.aggregateId,
-    beforeVersion: input.beforeVersion,
-    afterVersion: input.afterVersion,
-    outcome: input.outcomeCode,
-    correlationId: input.correlationId,
-    createdAt: trusted.createdAt,
-  });
-  return {
+  if (!hasExactOwnDataProperties(input, inputKeys) || !hasExactOwnDataProperties(trusted, trustedKeys)) return fail();
+  const snapshot: GameplayAuditInput = {
     serverId: input.serverId,
     characterId: input.characterId,
     actionType: input.actionType,
@@ -103,7 +82,26 @@ export async function writeGameplayAudit(
     afterVersion: input.afterVersion,
     outcomeCode: input.outcomeCode,
     correlationId: input.correlationId,
-    id: trusted.id,
-    createdAt: trusted.createdAt,
+  };
+  const trustedSnapshot: TrustedGameplayAuditFields = { id: trusted.id, createdAt: trusted.createdAt };
+  validate(snapshot, trustedSnapshot);
+  await recordGameplayAudit(connection, {
+    id: trustedSnapshot.id,
+    serverId: snapshot.serverId,
+    accountId: null,
+    characterId: snapshot.characterId,
+    actionType: snapshot.actionType,
+    aggregateType: snapshot.aggregateType,
+    aggregateId: snapshot.aggregateId,
+    beforeVersion: snapshot.beforeVersion,
+    afterVersion: snapshot.afterVersion,
+    outcome: snapshot.outcomeCode,
+    correlationId: snapshot.correlationId,
+    createdAt: trustedSnapshot.createdAt,
+  });
+  return {
+    ...snapshot,
+    id: trustedSnapshot.id,
+    createdAt: trustedSnapshot.createdAt,
   };
 }

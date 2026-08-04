@@ -68,6 +68,7 @@ describe("SkyMP bridge schema", () => {
     expect(columns).toEqual(expect.arrayContaining([
       expect.objectContaining({ table_name: "outbox_events", column_name: "event_key_version", column_type: "varchar(64)" }),
       expect.objectContaining({ table_name: "outbox_events", column_name: "event_mac", column_type: "binary(32)" }),
+      expect.objectContaining({ table_name: "outbox_events", column_name: "delivery_lease_token", column_type: "binary(16)" }),
     ]));
     expect(columns.some((column) => column.table_name === "skymp_servers" && column.column_name === "capabilities" && column.data_type === "longtext")).toBe(true);
     expect(columns.some((column) => /secret|hmac.*key|channel.*key/i.test(String(column.column_name)))).toBe(false);
@@ -102,6 +103,9 @@ describe("SkyMP bridge schema", () => {
       expect.objectContaining({ seq_in_index: 2, column_name: "stream_id" }),
       expect.objectContaining({ seq_in_index: 3, column_name: "sequence_number" }),
       expect.objectContaining({ seq_in_index: 4, column_name: "id" }),
+    ]);
+    expect(statistics.filter((row) => row.index_name === "uq_outbox_events_lease_token")).toEqual([
+      expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "delivery_lease_token" }),
     ]);
     expect(statistics.filter((row) => row.index_name === "ix_game_connections_server_id")).toEqual([
       expect.objectContaining({ non_unique: "1", seq_in_index: 1, column_name: "server_id" }),

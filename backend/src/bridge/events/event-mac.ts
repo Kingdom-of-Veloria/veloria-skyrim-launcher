@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   canonicalPayloadBytesV1,
+  hasExactOwnDataProperties,
   isAuthoritativeEventV1,
   type AuthoritativeEventTypeV1,
   type AuthoritativeEventV1,
@@ -19,6 +20,7 @@ const digestPattern = /^[0-9a-f]{64}$/u;
 const versionPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const base64UrlPattern = /^[A-Za-z0-9_-]+$/u;
 const maximumUnsignedBigInt = 18_446_744_073_709_551_615n;
+const unsignedEventKeys = ["eventId", "streamId", "sequence", "schemaVersion", "eventType", "createdAt", "payload"] as const;
 
 export interface ChannelKeyVersion {
   version: string;
@@ -183,11 +185,42 @@ export async function signAuthoritativeEventV1(
   provider: ChannelKeyProvider,
 ): Promise<AuthoritativeEventV1> {
   try {
+    if (!hasExactOwnDataProperties(input, unsignedEventKeys)) return fail();
     const payloadSha256 = payloadSha256V1(input.eventType, input.payload);
+    const normalized = {
+      eventId: input.eventId,
+      streamId: input.streamId,
+      sequence: input.sequence,
+      schemaVersion: input.schemaVersion,
+      eventType: input.eventType,
+      createdAt: input.createdAt,
+      payload: {
+        version: input.payload.version,
+        actionType: input.payload.actionType,
+        aggregateVersion: input.payload.aggregateVersion,
+        bindingId: input.payload.bindingId,
+        characterId: input.payload.characterId,
+        observationKind: input.payload.observationKind,
+      },
+    };
     const keys = checkedKeys(await provider.getChannelKeys());
-    const fields = { ...input, payloadSha256 };
+    const fields = {
+      eventId: normalized.eventId,
+      streamId: normalized.streamId,
+      sequence: normalized.sequence,
+      schemaVersion: normalized.schemaVersion,
+      eventType: normalized.eventType,
+      createdAt: normalized.createdAt,
+      payloadSha256,
+    };
     const event = {
-      ...input,
+      eventId: normalized.eventId,
+      streamId: normalized.streamId,
+      sequence: normalized.sequence,
+      schemaVersion: normalized.schemaVersion,
+      eventType: normalized.eventType,
+      createdAt: normalized.createdAt,
+      payload: normalized.payload,
       payloadSha256,
       keyVersion: keys.current.version,
       mac: macFor(fields, keys.current.secret),
@@ -205,14 +238,33 @@ export async function verifyAuthoritativeEventV1(
 ): Promise<boolean> {
   try {
     if (!isAuthoritativeEventV1(event)) return false;
-    if (payloadSha256V1(event.eventType, event.payload) !== event.payloadSha256) return false;
+    const normalized: AuthoritativeEventV1 = {
+      eventId: event.eventId,
+      streamId: event.streamId,
+      sequence: event.sequence,
+      schemaVersion: event.schemaVersion,
+      eventType: event.eventType,
+      createdAt: event.createdAt,
+      payload: {
+        version: event.payload.version,
+        actionType: event.payload.actionType,
+        aggregateVersion: event.payload.aggregateVersion,
+        bindingId: event.payload.bindingId,
+        characterId: event.payload.characterId,
+        observationKind: event.payload.observationKind,
+      },
+      payloadSha256: event.payloadSha256,
+      keyVersion: event.keyVersion,
+      mac: event.mac,
+    };
+    if (payloadSha256V1(normalized.eventType, normalized.payload) !== normalized.payloadSha256) return false;
     const keys = checkedKeys(await provider.getChannelKeys());
-    const key = keys.current.version === event.keyVersion ? keys.current : keys.next?.version === event.keyVersion ? keys.next : undefined;
+    const key = keys.current.version === normalized.keyVersion ? keys.current : keys.next?.version === normalized.keyVersion ? keys.next : undefined;
     if (!key) return false;
-    if (!base64UrlPattern.test(event.mac)) return false;
-    const supplied = Buffer.from(event.mac, "base64url");
-    if (supplied.byteLength !== 32 || supplied.toString("base64url") !== event.mac) return false;
-    const expected = Buffer.from(macFor(event, key.secret), "base64url");
+    if (!base64UrlPattern.test(normalized.mac)) return false;
+    const supplied = Buffer.from(normalized.mac, "base64url");
+    if (supplied.byteLength !== 32 || supplied.toString("base64url") !== normalized.mac) return false;
+    const expected = Buffer.from(macFor(normalized, key.secret), "base64url");
     return expected.byteLength === supplied.byteLength && timingSafeEqual(expected, supplied);
   } catch {
     return false;

@@ -109,6 +109,26 @@ describe("allow-listed gameplay audit", () => {
     expect(sqlCalled).toBe(false);
   });
 
+  it("rejects accessors and custom prototypes without reading or writing", async () => {
+    let sqlCalled = false;
+    let getterReads = 0;
+    const connection = { execute: async () => { sqlCalled = true; return [{ affectedRows: 1 }]; } };
+    const accessor = { ...validInput() };
+    Object.defineProperty(accessor, "actionType", {
+      enumerable: true,
+      get: () => { getterReads += 1; return getterReads === 1 ? "bridge.observation.v1" : "secret-bearing-value"; },
+    });
+    await expect(writeGameplayAudit(connection as never, accessor as GameplayAuditInput, { id: auditId, createdAt }))
+      .rejects.toBeInstanceOf(GameplayAuditError);
+    expect(getterReads).toBe(0);
+    expect(sqlCalled).toBe(false);
+
+    const inherited = Object.assign(Object.create({ secret: "private" }) as object, validInput());
+    await expect(writeGameplayAudit(connection as never, inherited as GameplayAuditInput, { id: auditId, createdAt }))
+      .rejects.toBeInstanceOf(GameplayAuditError);
+    expect(sqlCalled).toBe(false);
+  });
+
   it.each([
     ["unregistered action", { actionType: "inventory.move.v1" }],
     ["unregistered aggregate", { aggregateType: "inventory" }],

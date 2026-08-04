@@ -1,9 +1,11 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import type { BridgeClock, BridgeRandom } from "../types.js";
+import { bufferToUuid } from "../../db/uuid.js";
 import { appendOutboxEvent } from "../repositories/events.js";
 import { redactedConnection, uuidBuffer } from "../repositories/boundary.js";
 import {
   buildAuthoritativePayloadV1,
+  hasExactOwnDataProperties,
   type AuthoritativeEventTypeV1,
   type BridgeObservationAcceptedPayloadDraftV1,
 } from "./event-contract.js";
@@ -40,12 +42,31 @@ export class AuthoritativeEventPersistenceError extends Error {
   }
 }
 
-function exactInput(input: AppendAuthoritativeEventInput): boolean {
-  return typeof input === "object" && input !== null && !Array.isArray(input) &&
-    Object.keys(input).sort().join("\0") === inputKeys.join("\0") &&
-    typeof input.streamId === "string" && uuidPattern.test(input.streamId) &&
-    input.eventType === "bridge.observation.accepted.v1" &&
-    typeof input.correlationId === "string" && uuidPattern.test(input.correlationId);
+function snapshotInput(input: AppendAuthoritativeEventInput): AppendAuthoritativeEventInput {
+  if (!hasExactOwnDataProperties(input, inputKeys)) {
+    throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
+  }
+  const streamId = input.streamId;
+  const eventType = input.eventType;
+  const correlationId = input.correlationId;
+  if (
+    typeof streamId !== "string" || !uuidPattern.test(streamId) ||
+    eventType !== "bridge.observation.accepted.v1" ||
+    typeof correlationId !== "string" || !uuidPattern.test(correlationId)
+  ) throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
+  const validated = buildAuthoritativePayloadV1(eventType, input.payload, "1");
+  return Object.freeze({
+    streamId,
+    eventType,
+    correlationId,
+    payload: Object.freeze({
+      version: validated.version,
+      actionType: validated.actionType,
+      bindingId: validated.bindingId,
+      characterId: validated.characterId,
+      observationKind: validated.observationKind,
+    }),
+  });
 }
 
 function sequenceFromRow(value: unknown): bigint {
@@ -64,9 +85,10 @@ export async function appendEvent(
   input: AppendAuthoritativeEventInput,
   dependencies: AppendAuthoritativeEventDependencies,
 ) {
-  if (!exactInput(input) || !dependencies || typeof dependencies.channelKeys?.getChannelKeys !== "function") {
+  if (!dependencies || typeof dependencies.channelKeys?.getChannelKeys !== "function") {
     throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
   }
+  const snapshot = snapshotInput(input);
   const createdAt = dependencies.clock.now();
   const eventId = dependencies.random.uuidV7();
   if (
@@ -76,27 +98,35 @@ export async function appendEvent(
 
   const connection = redactedConnection(suppliedConnection);
   const [rows] = await connection.execute<RowDataPacket[]>(
-    "SELECT next_sequence FROM character_event_streams WHERE id = ? FOR UPDATE",
-    [uuidBuffer(input.streamId)],
+    "SELECT next_sequence, character_id FROM character_event_streams WHERE id = ? FOR UPDATE",
+    [uuidBuffer(snapshot.streamId)],
   );
   if (rows.length !== 1 || !rows[0]) throw new AuthoritativeEventPersistenceError("event_stream_unavailable");
+  try {
+    if (!(rows[0].character_id instanceof Uint8Array) || bufferToUuid(rows[0].character_id) !== snapshot.payload.characterId) {
+      throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
+    }
+  } catch (error) {
+    if (error instanceof AuthoritativeEventPersistenceError) throw error;
+    throw new AuthoritativeEventPersistenceError("event_stream_unavailable");
+  }
   const sequence = sequenceFromRow(rows[0].next_sequence);
   if (sequence === maximumUnsignedBigInt) throw new AuthoritativeEventPersistenceError("event_stream_exhausted");
   const sequenceText = sequence.toString();
-  const payload = buildAuthoritativePayloadV1(input.eventType, input.payload, sequenceText);
+  const payload = buildAuthoritativePayloadV1(snapshot.eventType, snapshot.payload, sequenceText);
   const event = await signAuthoritativeEventV1({
     eventId,
-    streamId: input.streamId,
+    streamId: snapshot.streamId,
     sequence: sequenceText,
     schemaVersion: 1,
-    eventType: input.eventType,
+    eventType: snapshot.eventType,
     createdAt: createdAt.toISOString(),
     payload,
   }, dependencies.channelKeys);
 
   await connection.execute(
     "UPDATE character_event_streams SET next_sequence = ?, updated_at = ? WHERE id = ?",
-    [(sequence + 1n).toString(), createdAt, uuidBuffer(input.streamId)],
+    [(sequence + 1n).toString(), createdAt, uuidBuffer(snapshot.streamId)],
   );
   await appendOutboxEvent(connection, {
     id: event.eventId,
@@ -110,7 +140,7 @@ export async function appendEvent(
     eventMac: Buffer.from(event.mac, "base64url"),
     deliveryState: "pending",
     availableAt: createdAt,
-    correlationId: input.correlationId,
+    correlationId: snapshot.correlationId,
     createdAt,
   });
   return event;

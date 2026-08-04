@@ -70,6 +70,7 @@ describe("unified account migrations", () => {
       { version: 12, name: "012_game_ticket_whitelist_state.sql" },
       { version: 13, name: "013_game_connections_server_lookup.sql" },
       { version: 14, name: "014_authoritative_event_security.sql" },
+      { version: 15, name: "015_authoritative_event_lease_fencing.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -326,7 +327,8 @@ describe("unified account migrations", () => {
       "game_connections.id", "game_connections.server_id", "game_connections.account_id", "game_connections.character_id", "game_connections.game_ticket_id",
       "action_requests.id", "action_requests.server_id", "action_requests.character_id", "action_requests.idempotency_key", "action_requests.correlation_id",
       "character_event_streams.id", "character_event_streams.character_id",
-      "outbox_events.id", "outbox_events.stream_id", "outbox_events.delivery_lease_owner", "outbox_events.correlation_id",
+      "outbox_events.id", "outbox_events.stream_id", "outbox_events.delivery_lease_owner",
+      "outbox_events.delivery_lease_token", "outbox_events.correlation_id",
       "event_consumer_cursors.server_id", "event_consumer_cursors.stream_id",
       "bridge_channel_credentials.id", "bridge_channel_credentials.server_id",
       "bridge_worker_leases.owner_id",
@@ -408,6 +410,7 @@ describe("unified account migrations", () => {
         { version: 12, name: "012_game_ticket_whitelist_state.sql", checksum_length: 32 },
         { version: 13, name: "013_game_connections_server_lookup.sql", checksum_length: 32 },
         { version: 14, name: "014_authoritative_event_security.sql", checksum_length: 32 },
+        { version: 15, name: "015_authoritative_event_lease_fencing.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

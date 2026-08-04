@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildAuthoritativePayloadV1,
   canonicalPayloadBytesV1,
   type BridgeObservationAcceptedPayloadV1,
 } from "../../src/bridge/events/event-contract.js";
@@ -120,6 +121,69 @@ describe("canonical authoritative event v1", () => {
       expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", candidate as never))
         .toThrow("authoritative_event_invalid");
     }
+  });
+
+  it("rejects symbol-keyed draft, payload, and event properties", async () => {
+    const secret = Symbol("secret");
+    const draft = {
+      version: 1 as const,
+      actionType: "bridge.observation.v1" as const,
+      bindingId: payload.bindingId,
+      characterId: payload.characterId,
+      observationKind: "presence" as const,
+      [secret]: "draft-secret",
+    };
+    expect(() => buildAuthoritativePayloadV1("bridge.observation.accepted.v1", draft, "1"))
+      .toThrow("authoritative_event_invalid");
+
+    const finalPayload = { ...payload, [secret]: "payload-secret" };
+    expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", finalPayload))
+      .toThrow("authoritative_event_invalid");
+
+    const event = await signAuthoritativeEventV1(unsigned(), provider({ current }));
+    await expect(verifyAuthoritativeEventV1({ ...event, [secret]: "event-secret" }, provider({ current })))
+      .resolves.toBe(false);
+    await expect(verifyAuthoritativeEventV1({
+      ...event,
+      payload: { ...event.payload, [secret]: "nested-secret" },
+    }, provider({ current }))).resolves.toBe(false);
+    await expect(signAuthoritativeEventV1({ ...unsigned(), [secret]: "unsigned-secret" }, provider({ current })))
+      .rejects.toThrow("authoritative_event_invalid");
+  });
+
+  it("rejects hidden, accessor, and custom-prototype payload or event surprises", async () => {
+    const hidden = { ...payload };
+    Object.defineProperty(hidden, "hidden", { value: "secret", enumerable: false });
+    expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", hidden))
+      .toThrow("authoritative_event_invalid");
+
+    const accessor = { ...payload };
+    let accessorReads = 0;
+    Object.defineProperty(accessor, "characterId", {
+      enumerable: true,
+      get: () => { accessorReads += 1; return payload.characterId; },
+    });
+    expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", accessor))
+      .toThrow("authoritative_event_invalid");
+    await expect(signAuthoritativeEventV1({ ...unsigned(), payload: accessor }, provider({ current })))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(accessorReads).toBe(0);
+
+    const inherited = Object.assign(Object.create({ hidden: "secret" }) as object, payload);
+    expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", inherited as never))
+      .toThrow("authoritative_event_invalid");
+
+    const event = await signAuthoritativeEventV1(unsigned(), provider({ current }));
+    const hiddenEvent = { ...event };
+    Object.defineProperty(hiddenEvent, "hidden", { value: "secret", enumerable: false });
+    await expect(verifyAuthoritativeEventV1(hiddenEvent, provider({ current }))).resolves.toBe(false);
+
+    const accessorEvent = { ...event };
+    Object.defineProperty(accessorEvent, "streamId", { enumerable: true, get: () => event.streamId });
+    await expect(verifyAuthoritativeEventV1(accessorEvent, provider({ current }))).resolves.toBe(false);
+
+    const inheritedEvent = Object.assign(Object.create({ hidden: "secret" }) as object, event);
+    await expect(verifyAuthoritativeEventV1(inheritedEvent, provider({ current }))).resolves.toBe(false);
   });
 
   it("parses exact external current-next keys and returns defensive secret copies", async () => {

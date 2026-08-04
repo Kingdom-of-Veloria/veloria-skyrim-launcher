@@ -6,6 +6,12 @@ const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}
 const isoPattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$";
 const uint64Pattern = "^[1-9][0-9]{0,19}$";
 const maximumUnsignedBigInt = 18_446_744_073_709_551_615n;
+const draftPayloadKeys = ["version", "actionType", "bindingId", "characterId", "observationKind"] as const;
+const finalPayloadKeys = ["version", "actionType", "aggregateVersion", "bindingId", "characterId", "observationKind"] as const;
+const eventKeys = [
+  "eventId", "streamId", "sequence", "schemaVersion", "eventType", "createdAt", "payload",
+  "payloadSha256", "keyVersion", "mac",
+] as const;
 
 export const BridgeObservationAcceptedPayloadDraftV1Schema = Type.Object({
   version: Type.Literal(1),
@@ -68,6 +74,24 @@ function validUnsignedDecimal(value: string): boolean {
   }
 }
 
+export function hasExactOwnDataProperties(value: unknown, expected: readonly string[]): value is Record<string, unknown> {
+  try {
+    if (typeof value !== "object" || value === null || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+      return false;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (keys.length !== expected.length || keys.some((key) => typeof key !== "string" || !expected.includes(key))) {
+      return false;
+    }
+    return expected.every((key) => {
+      const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+      return descriptor !== undefined && descriptor.enumerable && "value" in descriptor;
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function buildAuthoritativePayloadV1(
   eventType: AuthoritativeEventTypeV1,
   draft: BridgeObservationAcceptedPayloadDraftV1,
@@ -75,10 +99,18 @@ export function buildAuthoritativePayloadV1(
 ): BridgeObservationAcceptedPayloadV1 {
   if (
     eventType !== "bridge.observation.accepted.v1" ||
+    !hasExactOwnDataProperties(draft, draftPayloadKeys) ||
     !Value.Check(BridgeObservationAcceptedPayloadDraftV1Schema, draft) ||
     !validUnsignedDecimal(sequence)
   ) throw new AuthoritativeEventContractError();
-  return { ...draft, aggregateVersion: sequence };
+  return {
+    version: draft.version,
+    actionType: draft.actionType,
+    aggregateVersion: sequence,
+    bindingId: draft.bindingId,
+    characterId: draft.characterId,
+    observationKind: draft.observationKind,
+  };
 }
 
 export function canonicalPayloadBytesV1(
@@ -87,17 +119,29 @@ export function canonicalPayloadBytesV1(
 ): Buffer {
   if (
     eventType !== "bridge.observation.accepted.v1" ||
+    !hasExactOwnDataProperties(payload, finalPayloadKeys) ||
     !Value.Check(BridgeObservationAcceptedPayloadV1Schema, payload) ||
     !validUnsignedDecimal(payload.aggregateVersion)
   ) throw new AuthoritativeEventContractError();
   try {
-    return stableJsonBytes(payload);
+    return stableJsonBytes({
+      version: payload.version,
+      actionType: payload.actionType,
+      aggregateVersion: payload.aggregateVersion,
+      bindingId: payload.bindingId,
+      characterId: payload.characterId,
+      observationKind: payload.observationKind,
+    });
   } catch {
     throw new AuthoritativeEventContractError();
   }
 }
 
 export function isAuthoritativeEventV1(value: unknown): value is AuthoritativeEventV1 {
-  if (!Value.Check(AuthoritativeEventV1Schema, value)) return false;
+  if (
+    !hasExactOwnDataProperties(value, eventKeys) ||
+    !hasExactOwnDataProperties(value.payload, finalPayloadKeys) ||
+    !Value.Check(AuthoritativeEventV1Schema, value)
+  ) return false;
   return validUnsignedDecimal(value.sequence) && value.payload.aggregateVersion === value.sequence;
 }
