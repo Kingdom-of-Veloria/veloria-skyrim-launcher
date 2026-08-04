@@ -1,5 +1,5 @@
 import { Type, type Static } from "@sinclair/typebox";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type { SkyMpAdmissionService } from "../../bridge/admission/consume-ticket.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
@@ -35,13 +35,6 @@ function errorSchema(code: string) {
   return Type.Object({ code: Type.Literal(code) }, { additionalProperties: false });
 }
 
-async function requireJson(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-  const contentType = request.headers["content-type"];
-  if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentType)) {
-    await reply.code(415).send({ code: "unsupported_media_type" });
-  }
-}
-
 export async function registerSkyMpAdmissionRoutes(
   app: FastifyInstance,
   service: SkyMpAdmissionService,
@@ -68,8 +61,7 @@ export async function registerSkyMpAdmissionRoutes(
       "/internal/skymp/v1/admissions/consume",
       {
         bodyLimit: 8_192,
-        onRequest: requireJson,
-        config: { skyMpAuthenticated: true },
+        config: { skyMpAuthenticated: true, skyMpJsonBody: true },
         schema: {
           body: admissionBody,
           response: {
@@ -103,8 +95,7 @@ export async function registerSkyMpAdmissionRoutes(
       "/internal/skymp/v1/connections/:bindingId/close",
       {
         bodyLimit: 128,
-        onRequest: requireJson,
-        config: { skyMpAuthenticated: true },
+        config: { skyMpAuthenticated: true, skyMpJsonBody: true },
         schema: {
           params: bindingParams,
           body: closeBody,

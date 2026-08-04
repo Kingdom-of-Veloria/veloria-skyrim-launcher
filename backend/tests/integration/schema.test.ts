@@ -68,6 +68,7 @@ describe("unified account migrations", () => {
       { version: 10, name: "010_password_recovery_queue_bounds.sql" },
       { version: 11, name: "011_game_ticket_auth_version.sql" },
       { version: 12, name: "012_game_ticket_whitelist_state.sql" },
+      { version: 13, name: "013_game_connections_server_lookup.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -404,6 +405,7 @@ describe("unified account migrations", () => {
         { version: 10, name: "010_password_recovery_queue_bounds.sql", checksum_length: 32 },
         { version: 11, name: "011_game_ticket_auth_version.sql", checksum_length: 32 },
         { version: 12, name: "012_game_ticket_whitelist_state.sql", checksum_length: 32 },
+        { version: 13, name: "013_game_connections_server_lookup.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

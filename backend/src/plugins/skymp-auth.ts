@@ -21,6 +21,7 @@ export interface SkyMpAuthPluginOptions {
 declare module "fastify" {
   interface FastifyContextConfig {
     skyMpAuthenticated?: boolean;
+    skyMpJsonBody?: boolean;
   }
   interface FastifyRequest {
     readonly skyMpServer?: AuthenticatedSkyMpServer;
@@ -51,6 +52,15 @@ export const skyMpAuthPlugin: FastifyPluginAsync<SkyMpAuthPluginOptions> = async
         writable: false,
         configurable: false,
       });
+      if (request.routeOptions.config.skyMpJsonBody === true) {
+        const contentType = request.headers["content-type"];
+        if (
+          typeof contentType !== "string" ||
+          !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentType)
+        ) {
+          return reply.code(415).send({ code: "unsupported_media_type" });
+        }
+      }
       try {
         applyCapturedBodySemantics(request);
       } catch (error) {

@@ -300,6 +300,16 @@ describe("MariaDB SkyMP ticket admission", () => {
     );
     expect(nonces).toHaveLength(1);
     expect(nonces[0]?.nonce_digest).toHaveLength(32);
+    const [audits] = await database.pool.query<RowDataPacket[]>(
+      `SELECT category, result, account_id FROM auth_audit
+       WHERE category = 'ticket_consumed' AND account_id = ?`,
+      [uuidToBuffer(issued.accountId)],
+    );
+    expect(audits).toEqual([{
+      category: "ticket_consumed",
+      result: "succeeded",
+      account_id: uuidToBuffer(issued.accountId),
+    }]);
     await app.close();
   });
 
@@ -620,6 +630,67 @@ describe("MariaDB SkyMP ticket admission", () => {
     }
   });
 
+  it("rejects a foreign close without waiting on the locked primary row while the owner still waits", async () => {
+    const issued = await createTicket({ seed: 127 });
+    const app = await buildIntegrationApp();
+    const admitted = await consume(app, {
+      ticket: issued.ticket,
+      actorReference: "actor:ownership-index",
+      nonce: "task4-ownership-index-admit-0001",
+      serverId: servers.first.id,
+    });
+    expect(admitted.statusCode).toBe(200);
+    const bindingId = admitted.json().bindingId as string;
+    const url = `/internal/skymp/v1/connections/${bindingId}/close`;
+    const requestBody = Buffer.from("{}", "utf8");
+    const blocker = await database.pool.getConnection();
+    let committed = false;
+    try {
+      await blocker.beginTransaction();
+      await blocker.execute(
+        "SELECT id FROM game_connections WHERE id = ? FOR UPDATE",
+        [uuidToBuffer(bindingId)],
+      );
+
+      const foreignPending = app.inject({
+        method: "POST",
+        url,
+        headers: authHeaders(requestBody, url, "task4-ownership-index-foreign-0001", servers.second.id),
+        payload: requestBody,
+      });
+      const foreignResult = await Promise.race([
+        foreignPending.then((response) => ({ kind: "response" as const, response })),
+        new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 750)),
+      ]);
+      expect(foreignResult.kind).toBe("response");
+      if (foreignResult.kind !== "response") throw new Error("foreign_close_waited_on_primary_row");
+      expect(foreignResult.response.statusCode).toBe(404);
+      expect(foreignResult.response.json()).toEqual({ code: "connection_not_found" });
+
+      const ownedPending = app.inject({
+        method: "POST",
+        url,
+        headers: authHeaders(requestBody, url, "task4-ownership-index-owned-0001", servers.first.id),
+        payload: requestBody,
+      });
+      const ownedEarly = await Promise.race([
+        ownedPending.then(() => "settled" as const),
+        new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 250)),
+      ]);
+      expect(ownedEarly).toBe("waiting");
+
+      await blocker.commit();
+      committed = true;
+      const owned = await ownedPending;
+      expect(owned.statusCode).toBe(200);
+      expect(owned.json()).toEqual({ closed: true });
+    } finally {
+      if (!committed) await blocker.rollback();
+      blocker.release();
+      await app.close();
+    }
+  });
+
   it("locks the server before the owned binding to preserve admission lock order", async () => {
     const issued = await createTicket({ seed: 130 });
     const admissionApp = await buildIntegrationApp();
@@ -662,5 +733,53 @@ describe("MariaDB SkyMP ticket admission", () => {
     expect(response.statusCode).toBe(200);
     expect(lockOrder).toEqual(["server", "binding"]);
     await closeApp.close();
+  });
+
+  it("rolls back the nonce, ticket, stream, and binding when the authoritative consume audit fails", async () => {
+    const issued = await createTicket({ seed: 201 });
+    const app = await buildIntegrationApp();
+    await database.pool.query(
+      `CREATE TRIGGER task4_fail_consume_audit BEFORE INSERT ON auth_audit
+       FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic admission audit failure'`,
+    );
+    try {
+      const response = await consume(app, {
+        ticket: issued.ticket,
+        actorReference: "actor:audit-rollback",
+        nonce: "task4-audit-rollback-nonce-0001",
+        serverId: servers.first.id,
+      });
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ code: "admission_unavailable" });
+    } finally {
+      await database.pool.query("DROP TRIGGER task4_fail_consume_audit");
+      await app.close();
+    }
+
+    const [tickets] = await database.pool.query<RowDataPacket[]>(
+      `SELECT consumed_at, consumed_by_server_id, consumed_actor_reference
+       FROM game_tickets WHERE id = ?`,
+      [uuidToBuffer(issued.gameTicketId)],
+    );
+    expect(tickets).toEqual([{
+      consumed_at: null,
+      consumed_by_server_id: null,
+      consumed_actor_reference: null,
+    }]);
+    const [nonces] = await database.pool.query<RowDataPacket[]>(
+      "SELECT id FROM security_nonces WHERE nonce_digest = ?",
+      [createHash("sha256").update("task4-audit-rollback-nonce-0001").digest()],
+    );
+    expect(nonces).toEqual([]);
+    const [streams] = await database.pool.query<RowDataPacket[]>(
+      "SELECT id FROM character_event_streams WHERE character_id = ?",
+      [uuidToBuffer(issued.accountId)],
+    );
+    expect(streams).toEqual([]);
+    const [bindings] = await database.pool.query<RowDataPacket[]>(
+      "SELECT id FROM game_connections WHERE game_ticket_id = ?",
+      [uuidToBuffer(issued.gameTicketId)],
+    );
+    expect(bindings).toEqual([]);
   });
 });

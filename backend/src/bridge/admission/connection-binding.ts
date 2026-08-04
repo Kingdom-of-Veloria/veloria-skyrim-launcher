@@ -53,9 +53,9 @@ async function closeInTransaction(
   }
 
   const [rows] = await connection.execute<RowDataPacket[]>(
-    `SELECT state FROM game_connections
-     WHERE id = ? AND server_id = ? LIMIT 1 FOR UPDATE`,
-    [uuidToBuffer(input.bindingId), uuidToBuffer(input.server.id)],
+    `SELECT state FROM game_connections FORCE INDEX (ix_game_connections_server_id)
+     WHERE server_id = ? AND id = ? LIMIT 1 FOR UPDATE`,
+    [uuidToBuffer(input.server.id), uuidToBuffer(input.bindingId)],
   );
   if (rows.length !== 1 || !rows[0]) throw new ConnectionBindingError("connection_not_found");
   const state = rows[0].state;

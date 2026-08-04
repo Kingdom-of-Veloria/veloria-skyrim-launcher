@@ -707,6 +707,7 @@ describe("session and ticket repositories", () => {
     await expect(tickets.consume({
       ticketDigest: digest(ticket),
       audience: "wrong-audience",
+      environment: "test",
       now: new Date("2026-08-03T02:00:30.000Z"),
       audit: {
         id: "01987056-0000-7000-8000-000000000426",
@@ -719,12 +720,14 @@ describe("session and ticket repositories", () => {
     const results = await Promise.all([
       tickets.consume({
         ticketDigest: digest(ticket), audience: "skymp:test:veloria-one",
+        environment: "test",
         now: new Date("2026-08-03T02:00:30.000Z"),
         audit: { id: "01987056-0000-7000-8000-000000000428",
           correlationId: "01987056-0000-7000-8000-000000000429", sourceHash: null },
       }),
       tickets.consume({
         ticketDigest: digest(ticket), audience: "skymp:test:veloria-one",
+        environment: "test",
         now: new Date("2026-08-03T02:00:30.000Z"),
         audit: { id: "01987056-0000-7000-8000-000000000430",
           correlationId: "01987056-0000-7000-8000-000000000431", sourceHash: null },

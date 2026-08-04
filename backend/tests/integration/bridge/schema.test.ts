@@ -76,7 +76,9 @@ describe("SkyMP bridge schema", () => {
     const [statistics] = await connection.query<mysql.RowDataPacket[]>(`
       SELECT table_name, index_name, non_unique, seq_in_index, column_name
       FROM information_schema.statistics
-      WHERE table_schema = DATABASE() AND table_name IN ('action_requests', 'outbox_events', 'bridge_snapshots')
+      WHERE table_schema = DATABASE() AND table_name IN (
+        'game_connections', 'action_requests', 'outbox_events', 'bridge_snapshots'
+      )
       ORDER BY table_name, index_name, seq_in_index
     `);
     const uniqueKeys = Object.values(
@@ -91,6 +93,10 @@ describe("SkyMP bridge schema", () => {
     expect(uniqueKeys).toContainEqual(["stream_id", "snapshot_version"]);
     expect(statistics.some((row) => row.index_name === "ix_outbox_events_delivery")).toBe(true);
     expect(statistics.some((row) => row.index_name === "ix_outbox_events_correlation")).toBe(true);
+    expect(statistics.filter((row) => row.index_name === "ix_game_connections_server_id")).toEqual([
+      expect.objectContaining({ non_unique: "1", seq_in_index: 1, column_name: "server_id" }),
+      expect.objectContaining({ non_unique: "1", seq_in_index: 2, column_name: "id" }),
+    ]);
 
     const [foreignKeys] = await connection.query<mysql.RowDataPacket[]>(`
       SELECT kcu.table_name, kcu.column_name, kcu.referenced_table_name, kcu.referenced_column_name, rc.delete_rule

@@ -253,6 +253,67 @@ describe("SkyMP admission routes", () => {
   });
 
   it.each([
+    ["unsigned", {}],
+    ["bad signature", { signed: true, badSignature: true }],
+  ])("authenticates %s unsupported media before applying JSON semantics", async (_label, options) => {
+    const app = await appFor(successfulService());
+    const requestBody = Buffer.from("synthetic-image-bytes", "utf8");
+    const signedHeaders = options.signed
+      ? authHeaders(requestBody, "/internal/skymp/v1/admissions/consume", `unsupported-${_label.replaceAll(" ", "-")}-nonce-0001`)
+      : {};
+    const response = await app.inject({
+      method: "POST",
+      url: "/internal/skymp/v1/admissions/consume",
+      headers: {
+        ...signedHeaders,
+        "content-type": "image/png",
+        ...(options.badSignature ? { "x-kov-signature": Buffer.alloc(32, 0x7f).toString("base64url") } : {}),
+      },
+      payload: requestBody,
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ code: "skymp_auth_failed" });
+    await app.close();
+  });
+
+  it("returns unsupported_media_type only after valid HMAC authentication", async () => {
+    const app = await appFor(successfulService());
+    const requestBody = Buffer.from("synthetic-image-bytes", "utf8");
+    const response = await app.inject({
+      method: "POST",
+      url: "/internal/skymp/v1/admissions/consume",
+      headers: {
+        ...authHeaders(requestBody, "/internal/skymp/v1/admissions/consume", "unsupported-signed-nonce-0001"),
+        "content-type": "image/png",
+      },
+      payload: requestBody,
+    });
+    expect(response.statusCode).toBe(415);
+    expect(response.json()).toEqual({ code: "unsupported_media_type" });
+    await app.close();
+  });
+
+  it.each(["application/problem+json", "application/json; charset=utf-16"])(
+    "rejects validly signed non-canonical JSON media %s",
+    async (contentType) => {
+      const app = await appFor(successfulService());
+      const requestBody = body({ ticket, actorReference: "actor:media-type" });
+      const response = await app.inject({
+        method: "POST",
+        url: "/internal/skymp/v1/admissions/consume",
+        headers: {
+          ...authHeaders(requestBody, "/internal/skymp/v1/admissions/consume", `media-${contentType.length}-nonce-0001`),
+          "content-type": contentType,
+        },
+        payload: requestBody,
+      });
+      expect(response.statusCode).toBe(415);
+      expect(response.json()).toEqual({ code: "unsupported_media_type" });
+      await app.close();
+    },
+  );
+
+  it.each([
     "wrong_audience",
     "wrong_environment",
     "wrong_server",

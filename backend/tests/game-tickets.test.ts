@@ -160,6 +160,7 @@ describe("game-ticket service", () => {
       audience,
     });
     expect(repository.consumptions).toHaveLength(1);
+    expect(repository.consumptions[0]?.environment).toBe("test");
     expect(repository.consumptions[0]?.ticketDigest).toEqual(
       createHmac("sha256", ticketDigestKey)
         .update("veloria:game-ticket:v1\0", "utf8")

@@ -116,6 +116,7 @@ export class GameTicketService {
       return await this.options.tickets.consume({
         ticketDigest: digest(ticket, this.#ticketDigestKey, ticketDomain),
         audience,
+        environment: this.options.environment,
         now,
         audit: {
           id: this.options.random.uuidV7(),
