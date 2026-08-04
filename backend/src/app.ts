@@ -53,6 +53,9 @@ import {
   type SkyMpAdmissionService,
 } from "./bridge/admission/consume-ticket.js";
 import { registerSkyMpAdmissionRoutes } from "./routes/internal/skymp-admission.js";
+import type { SkyMpActionService } from "./bridge/actions/execute-action.js";
+import { MySqlSkyMpActionService } from "./bridge/actions/execute-action.js";
+import { registerSkyMpActionRoutes } from "./routes/internal/skymp-actions.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -81,6 +84,7 @@ export interface BuildAppOptions {
     redisClientFactory?: IoredisClientFactory;
   };
   skyMpAdmission?: SkyMpAdmissionService;
+  skyMpActions?: SkyMpActionService;
   authoritativeSkyMpAdmission?: {
     databasePool: Pool;
     ticketDigestKey: Uint8Array;
@@ -238,6 +242,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.skyMpAdmission && options.mode !== "test") {
     throw new Error("bridge_dependencies_required");
   }
+  if (options.skyMpActions && options.mode !== "test") {
+    throw new Error("bridge_dependencies_required");
+  }
+  if (options.skyMpActions && !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication) {
+    throw new Error("bridge_dependencies_required");
+  }
   if (options.skyMpAdmission && options.authoritativeSkyMpAdmission) {
     throw new Error("bridge_dependencies_required");
   }
@@ -281,6 +291,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
+  let skyMpActions = options.skyMpActions;
   if (options.authoritativeSkyMpAdmission) {
     try {
       skyMpAdmission = new MySqlSkyMpAdmissionService({
@@ -295,6 +306,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       await productionRedis?.close().catch(() => {});
       throw new Error("bridge_dependencies_required");
     }
+  }
+  if (options.mode === "production") {
+    const pool = options.authoritativeSkyMpAuthentication?.databasePool;
+    if (!pool || !productionRedis) throw new Error("bridge_dependencies_required");
+    skyMpActions = new MySqlSkyMpActionService({
+      pool,
+      redis: productionRedis,
+      rateLimitStore: productionRedis,
+      clock: dependencies.clock,
+      random: dependencies.random,
+    });
   }
   const registrationRateLimiter = options.accountApi?.rateLimiter
     ?? (productionRedis ? new RedisRegistrationRateLimiter(productionRedis) : undefined);
@@ -491,6 +513,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     }
     if (skyMpAdmission) {
       await registerSkyMpAdmissionRoutes(app, skyMpAdmission);
+    }
+    if (skyMpActions) {
+      await registerSkyMpActionRoutes(app, skyMpActions);
     }
     if (recoveryService && allowedOrigins) {
       await registerRecoveryRoutes(app, recoveryService);

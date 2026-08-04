@@ -1,6 +1,7 @@
 import { Redis } from "ioredis";
 import type { RedisStore } from "./redis-store.js";
 import type { AtomicRateLimitRule, AtomicRateLimitStore } from "../services/registration-rate-limit.js";
+import type { ActionRateLimitStore } from "../bridge/security/action-rate-limit.js";
 
 export interface IoredisClient {
   set(key: string, value: string, expiryMode: "EX", ttlSeconds: number, condition: "NX"): Promise<unknown>;
@@ -19,7 +20,7 @@ const createIoredisClient: IoredisClientFactory = (redisUrl) => new Redis(redisU
   maxRetriesPerRequest: 1,
 });
 
-export class IoredisStore implements RedisStore, AtomicRateLimitStore {
+export class IoredisStore implements RedisStore, AtomicRateLimitStore, ActionRateLimitStore {
   readonly #client: IoredisClient;
   #closePromise: Promise<void> | undefined;
 
@@ -71,6 +72,43 @@ export class IoredisStore implements RedisStore, AtomicRateLimitStore {
       const result = await this.#client.eval!(script, keys.length, ...keys,
         ...rules.map((rule) => rule.limit), ...rules.map((rule) => rule.windowSeconds));
       return result === 1;
+    });
+  }
+
+  async consume(input: {
+    key: string;
+    nowMs: number;
+    windowMs: number;
+    limit: number;
+    entryId: string;
+  }): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+    if (!this.#client.eval) throw new Error("redis_unavailable");
+    const script = `
+      local key = KEYS[1]
+      local now = tonumber(ARGV[1])
+      local window = tonumber(ARGV[2])
+      local limit = tonumber(ARGV[3])
+      redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+      if redis.call('ZSCORE', key, ARGV[4]) then return {1, 0} end
+      local count = redis.call('ZCARD', key)
+      if count >= limit then
+        local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+        local retry = math.max(1, math.ceil((tonumber(oldest[2]) + window - now) / 1000))
+        return {0, retry}
+      end
+      redis.call('ZADD', key, now, ARGV[4])
+      redis.call('PEXPIRE', key, window)
+      return {1, 0}
+    `;
+    return this.withRedactedErrors(async () => {
+      const result = await this.#client.eval!(script, 1, input.key, input.nowMs, input.windowMs, input.limit, input.entryId);
+      if (!Array.isArray(result) || result.length !== 2) throw new Error("redis_unavailable");
+      const allowed = Number(result[0]);
+      const retryAfterSeconds = Number(result[1]);
+      if ((allowed !== 0 && allowed !== 1) || !Number.isSafeInteger(retryAfterSeconds) || retryAfterSeconds < 0) {
+        throw new Error("redis_unavailable");
+      }
+      return { allowed: allowed === 1, retryAfterSeconds };
     });
   }
 

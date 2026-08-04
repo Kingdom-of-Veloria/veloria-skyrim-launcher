@@ -7,7 +7,10 @@ export type BridgeRepositoryErrorCode =
   | "bridge_repository_unavailable";
 
 export class BridgeRepositoryError extends Error {
-  constructor(readonly code: BridgeRepositoryErrorCode) {
+  constructor(
+    readonly code: BridgeRepositoryErrorCode,
+    readonly constraint?: "action_idempotency",
+  ) {
     super(code);
     this.name = "BridgeRepositoryError";
   }
@@ -61,6 +64,13 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+function safeConstraint(error: unknown): "action_idempotency" | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const record = error as Record<string, unknown>;
+  const text = [record.sqlMessage, record.message, record.constraint].filter((value) => typeof value === "string").join(" ");
+  return text.includes("uq_action_requests_server_idempotency") ? "action_idempotency" : undefined;
+}
+
 export async function repositoryOperation<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
@@ -68,8 +78,10 @@ export async function repositoryOperation<T>(operation: () => Promise<T>): Promi
     if (error instanceof BridgeRepositoryError) {
       throw error;
     }
+    const duplicate = errorCode(error) === "ER_DUP_ENTRY";
     throw new BridgeRepositoryError(
-      errorCode(error) === "ER_DUP_ENTRY" ? "bridge_repository_conflict" : "bridge_repository_unavailable",
+      duplicate ? "bridge_repository_conflict" : "bridge_repository_unavailable",
+      duplicate ? safeConstraint(error) : undefined,
     );
   }
 }
