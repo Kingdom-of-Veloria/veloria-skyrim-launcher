@@ -114,6 +114,13 @@ async function composeConfiguredApp(
         recoveryRequestEncryptionKey: keys.recoveryRequestEncryptionKey,
         outboxEncryptionKey: keys.outboxEncryptionKey,
         rateLimitKey: keys.rateLimitKey,
+        globalAdmissionLimit: config.accountRecovery.globalAdmissionLimit,
+        globalAdmissionWindowSeconds: config.accountRecovery.globalAdmissionWindowSeconds,
+        requestLifetimeSeconds: config.accountRecovery.requestLifetimeSeconds,
+        queueCapacity: config.accountRecovery.queueCapacity,
+        requestBatchSize: config.accountRecovery.batchSize,
+        requestConcurrency: config.accountRecovery.concurrency,
+        requestDispatchIntervalMs: config.accountRecovery.dispatchIntervalMs,
       },
       authoritativeSkyMpAuthentication: {
         databasePool: pool,

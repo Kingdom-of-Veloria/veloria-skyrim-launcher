@@ -31,11 +31,46 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     WEB_SESSION_TTL_SECONDS: "28800",
     LAUNCHER_ACCESS_TTL_SECONDS: "900",
     LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
+    PASSWORD_RECOVERY_QUEUE_CAPACITY: "1000",
+    PASSWORD_RECOVERY_REQUEST_TTL_SECONDS: "900",
+    PASSWORD_RECOVERY_GLOBAL_LIMIT: "200",
+    PASSWORD_RECOVERY_GLOBAL_WINDOW_SECONDS: "60",
+    PASSWORD_RECOVERY_BATCH_SIZE: "8",
+    PASSWORD_RECOVERY_WORKER_CONCURRENCY: "2",
+    PASSWORD_RECOVERY_DISPATCH_INTERVAL_MS: "1000",
     ...overrides,
   };
 }
 
 describe("SkyMP bridge configuration", () => {
+  it("loads bounded password recovery queue policy and requires it in production", () => {
+    expect(loadConfig(productionEnv()).accountRecovery).toEqual({
+      queueCapacity: 1_000, requestLifetimeSeconds: 900,
+      globalAdmissionLimit: 200, globalAdmissionWindowSeconds: 60,
+      batchSize: 8, concurrency: 2, dispatchIntervalMs: 1_000,
+    });
+    expect(() => loadConfig(productionEnv({ PASSWORD_RECOVERY_QUEUE_CAPACITY: "" })))
+      .toThrow("configuration_invalid");
+  });
+
+  it.each([
+    ["PASSWORD_RECOVERY_QUEUE_CAPACITY", "99"],
+    ["PASSWORD_RECOVERY_REQUEST_TTL_SECONDS", "3601"],
+    ["PASSWORD_RECOVERY_GLOBAL_LIMIT", "9"],
+    ["PASSWORD_RECOVERY_GLOBAL_WINDOW_SECONDS", "301"],
+    ["PASSWORD_RECOVERY_BATCH_SIZE", "0"],
+    ["PASSWORD_RECOVERY_WORKER_CONCURRENCY", "5"],
+    ["PASSWORD_RECOVERY_DISPATCH_INTERVAL_MS", "999"],
+  ])("rejects out-of-bounds recovery config %s=%s", (key, value) => {
+    expect(() => loadConfig(productionEnv({ [key]: value }))).toThrow("configuration_invalid");
+  });
+
+  it("rejects recovery concurrency above its batch size", () => {
+    expect(() => loadConfig(productionEnv({
+      PASSWORD_RECOVERY_BATCH_SIZE: "1", PASSWORD_RECOVERY_WORKER_CONCURRENCY: "2",
+    }))).toThrow("configuration_invalid");
+  });
+
   it("loads bounded Argon2 defaults and explicit deployment policy", () => {
     expect(loadConfig({ NODE_ENV: "test" }).passwordHashing).toEqual({
       memoryCost: 65_536,

@@ -20,6 +20,15 @@ export interface AppConfig {
   webSessionLifetimeSeconds: number;
   launcherAccessLifetimeSeconds: number;
   launcherRefreshLifetimeSeconds: number;
+  accountRecovery: Readonly<{
+    queueCapacity: number;
+    requestLifetimeSeconds: number;
+    globalAdmissionLimit: number;
+    globalAdmissionWindowSeconds: number;
+    batchSize: number;
+    concurrency: number;
+    dispatchIntervalMs: number;
+  }>;
   trustedProxyCidrs: readonly string[];
   passwordHashing: Readonly<Argon2Parameters>;
   bridge: BridgeConfig;
@@ -92,6 +101,30 @@ function loadLauncherLifetime(
 ): number {
   if (required && !env[key]?.trim()) throw new Error("configuration_invalid");
   return loadBoundedInteger(env[key], fallback, 1, maximum);
+}
+
+function loadAccountRecovery(env: NodeJS.ProcessEnv, required: boolean): AppConfig["accountRecovery"] {
+  const fields = [
+    "PASSWORD_RECOVERY_QUEUE_CAPACITY", "PASSWORD_RECOVERY_REQUEST_TTL_SECONDS",
+    "PASSWORD_RECOVERY_GLOBAL_LIMIT", "PASSWORD_RECOVERY_GLOBAL_WINDOW_SECONDS",
+    "PASSWORD_RECOVERY_BATCH_SIZE", "PASSWORD_RECOVERY_WORKER_CONCURRENCY",
+    "PASSWORD_RECOVERY_DISPATCH_INTERVAL_MS",
+  ] as const;
+  if (required && fields.some((key) => !env[key]?.trim())) throw new Error("configuration_invalid");
+  const batchSize = loadBoundedInteger(env.PASSWORD_RECOVERY_BATCH_SIZE, 8, 1, 32);
+  const concurrency = loadBoundedInteger(env.PASSWORD_RECOVERY_WORKER_CONCURRENCY, 2, 1, 4);
+  if (concurrency > batchSize) throw new Error("configuration_invalid");
+  return Object.freeze({
+    queueCapacity: loadBoundedInteger(env.PASSWORD_RECOVERY_QUEUE_CAPACITY, 1_000, 100, 100_000),
+    requestLifetimeSeconds: loadBoundedInteger(env.PASSWORD_RECOVERY_REQUEST_TTL_SECONDS, 900, 60, 3_600),
+    globalAdmissionLimit: loadBoundedInteger(env.PASSWORD_RECOVERY_GLOBAL_LIMIT, 200, 10, 10_000),
+    globalAdmissionWindowSeconds: loadBoundedInteger(
+      env.PASSWORD_RECOVERY_GLOBAL_WINDOW_SECONDS, 60, 10, 300,
+    ),
+    batchSize,
+    concurrency,
+    dispatchIntervalMs: loadBoundedInteger(env.PASSWORD_RECOVERY_DISPATCH_INTERVAL_MS, 1_000, 1_000, 60_000),
+  });
 }
 
 function loadPasswordHashing(env: NodeJS.ProcessEnv): Readonly<Argon2Parameters> {
@@ -294,6 +327,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     launcherRefreshLifetimeSeconds: loadLauncherLifetime(
       env, "LAUNCHER_REFRESH_TTL_SECONDS", 2_592_000, 2_592_000, isProduction,
     ),
+    accountRecovery: loadAccountRecovery(env, isProduction),
     trustedProxyCidrs: loadTrustedProxyCidrs(env, isProduction),
     passwordHashing: loadPasswordHashing(env),
     bridge: loadBridgeConfig(env, isProduction),

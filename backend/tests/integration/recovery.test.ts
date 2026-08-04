@@ -221,8 +221,8 @@ describe("durable password recovery request queue", () => {
         id: uuid(853 + index),
         ...encryptRecoveryIdentity({ kind: "email", value: identities[index]! }, identityKey,
           Buffer.alloc(12, 0x20 + index)),
-        availableAt: at, createdAt: at,
-      });
+        availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at,
+      }, 1_000);
     }
     const [stored] = await database.pool.query<RowDataPacket[]>(
       `SELECT status, attempt_count, OCTET_LENGTH(identity_nonce) AS nonce_length,
@@ -268,7 +268,7 @@ describe("durable password recovery request queue", () => {
     const requestId = uuid(880);
     await recovery.enqueuePasswordRecoveryRequest({ id: requestId,
       ...encryptRecoveryIdentity({ kind: "email", value: "lease-unknown@example.com" }, identityKey, Buffer.alloc(12, 0x41)),
-      availableAt: at, createdAt: at });
+      availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at }, 1_000);
     const owners = [uuid(881), uuid(882)];
     const claims = await Promise.all(owners.map((owner) => recovery.claimPasswordRecoveryRequest(
       owner, at, new Date(at.getTime() + 60_000),
@@ -313,7 +313,7 @@ describe("durable password recovery request queue", () => {
       outbox: mailOutbox(uuid(892), "email_change", "Issuance-New@example.com", changeToken, ownerId) });
     await recovery.enqueuePasswordRecoveryRequest({ id: uuid(893),
       ...encryptRecoveryIdentity({ kind: "email", value: "issuance-old@example.com" }, identityKey, Buffer.alloc(12, 0x67)),
-      availableAt: at, createdAt: at });
+      availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at }, 1_000);
     const leaseOwner = uuid(894);
     const claimed = await recovery.claimPasswordRecoveryRequest(leaseOwner, at, new Date(at.getTime() + 60_000));
     const resetToken = "L".repeat(43);
@@ -377,6 +377,65 @@ describe("durable password recovery request queue", () => {
       "SELECT status FROM email_outbox WHERE id = ?", [bytes(uuid(901))],
     );
     expect(["canceled", "sending"]).toContain(rows[0]?.status);
+  });
+
+  it("enforces the authoritative database capacity under concurrent distributed admission", async () => {
+    const requests = [0, 1].map((index) => ({
+      id: uuid(920 + index),
+      ...encryptRecoveryIdentity({ kind: "email", value: `capacity-${index}@example.com` },
+        identityKey, Buffer.alloc(12, 0x72 + index)),
+      availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at,
+    }));
+    const results = await Promise.all(requests.map((request) =>
+      recovery.enqueuePasswordRecoveryRequest(request, 1)));
+    expect(results.sort()).toEqual(["full", "queued"]);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS count FROM password_recovery_requests
+       WHERE id IN (?, ?) AND status IN ('pending', 'leased')`,
+      requests.map((request) => bytes(request.id)),
+    );
+    expect(rows).toEqual([{ count: "1" }]);
+    await database.pool.execute(
+      "DELETE FROM password_recovery_requests WHERE id IN (?, ?)",
+      requests.map((request) => bytes(request.id)),
+    );
+  });
+
+  it("terminalizes expired pending and leased requests without creating reset tokens or mail", async () => {
+    const ownerId = await createAccount(930, "expiry-known@example.com", "active", true);
+    const pendingId = uuid(931);
+    await recovery.enqueuePasswordRecoveryRequest({ id: pendingId,
+      ...encryptRecoveryIdentity({ kind: "email", value: "expiry-known@example.com" },
+        identityKey, Buffer.alloc(12, 0x74)),
+      availableAt: at, expiresAt: new Date(at.getTime() - 1), createdAt: at }, 100);
+    await expect(recovery.claimPasswordRecoveryRequest(uuid(932), at, new Date(at.getTime() + 60_000)))
+      .resolves.toBeNull();
+
+    const leasedId = uuid(933);
+    await recovery.enqueuePasswordRecoveryRequest({ id: leasedId,
+      ...encryptRecoveryIdentity({ kind: "email", value: "expiry-known@example.com" },
+        identityKey, Buffer.alloc(12, 0x75)),
+      availableAt: at, expiresAt: new Date(at.getTime() + 500), createdAt: at }, 100);
+    const owner = uuid(934);
+    const claimed = await recovery.claimPasswordRecoveryRequest(owner, at, new Date(at.getTime() + 60_000));
+    expect(claimed?.id).toBe(leasedId);
+    let issueCalls = 0;
+    await expect(recovery.completePasswordRecoveryRequest(
+      leasedId, owner, { kind: "email", value: "expiry-known@example.com" },
+      new Date(at.getTime() + 1_000), () => { issueCalls += 1; throw new Error("must not issue"); },
+    )).resolves.toBe("expired");
+    expect(issueCalls).toBe(0);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT status, last_error_code,
+        (SELECT COUNT(*) FROM password_resets WHERE account_id = ?) AS reset_count,
+        (SELECT COUNT(*) FROM email_outbox WHERE account_id = ? AND mail_kind = 'password_reset') AS mail_count
+       FROM password_recovery_requests WHERE id IN (?, ?) ORDER BY id`,
+      [bytes(ownerId), bytes(ownerId), bytes(pendingId), bytes(leasedId)],
+    );
+    expect(rows).toEqual([
+      { status: "dead", last_error_code: "request_expired", reset_count: "0", mail_count: "0" },
+      { status: "dead", last_error_code: "request_expired", reset_count: "0", mail_count: "0" },
+    ]);
   });
 });
 

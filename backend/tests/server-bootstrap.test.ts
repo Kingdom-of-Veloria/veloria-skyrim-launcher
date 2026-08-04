@@ -36,6 +36,13 @@ function productionConfig() {
     WEB_SESSION_TTL_SECONDS: "28800",
     LAUNCHER_ACCESS_TTL_SECONDS: "900",
     LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
+    PASSWORD_RECOVERY_QUEUE_CAPACITY: "1000",
+    PASSWORD_RECOVERY_REQUEST_TTL_SECONDS: "900",
+    PASSWORD_RECOVERY_GLOBAL_LIMIT: "200",
+    PASSWORD_RECOVERY_GLOBAL_WINDOW_SECONDS: "60",
+    PASSWORD_RECOVERY_BATCH_SIZE: "8",
+    PASSWORD_RECOVERY_WORKER_CONCURRENCY: "2",
+    PASSWORD_RECOVERY_DISPATCH_INTERVAL_MS: "1000",
   });
 }
 
@@ -88,6 +95,13 @@ describe("production server bootstrap", () => {
           recoveryRequestEncryptionKey: expect.any(Uint8Array),
           outboxEncryptionKey: expect.any(Uint8Array),
           rateLimitKey: expect.any(Uint8Array),
+          globalAdmissionLimit: 200,
+          globalAdmissionWindowSeconds: 60,
+          requestLifetimeSeconds: 900,
+          queueCapacity: 1_000,
+          requestBatchSize: 8,
+          requestConcurrency: 2,
+          requestDispatchIntervalMs: 1_000,
         }));
         expect(options.trustedProxyCidrs).toEqual(["10.0.0.0/8"]);
         return buildApp({
@@ -101,7 +115,8 @@ describe("production server bootstrap", () => {
           },
           webAuth: options.webAuth,
           launcherAuth: options.launcherAuth,
-          recoveryApi: { ...options.recoveryApi!, rateLimiter: { consume: async () => "allowed" } },
+          recoveryApi: { ...options.recoveryApi!, rateLimiter: { consume: async () => "allowed" },
+            admission: { admit: async () => "allowed" as const }, requestDispatchIntervalMs: undefined },
         });
       },
     });

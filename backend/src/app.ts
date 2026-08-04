@@ -41,6 +41,10 @@ import {
   PasswordRecoveryRequestDispatcher,
   PasswordRecoveryRequestWorker,
 } from "./services/recovery-requests.js";
+import {
+  RedisRecoveryAdmissionController,
+  type RecoveryAdmissionController,
+} from "./services/recovery-admission.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -103,12 +107,19 @@ export interface BuildAppOptions {
     accounts: AccountRepository;
     breachedPasswordClient: BreachedPasswordClient;
     rateLimiter?: RegistrationRateLimiter;
+    admission?: RecoveryAdmissionController;
     resetDigestKey: Uint8Array;
     emailChangeDigestKey: Uint8Array;
     emailChangeEncryptionKey: Uint8Array;
     recoveryRequestEncryptionKey: Uint8Array;
     outboxEncryptionKey: Uint8Array;
     rateLimitKey: Uint8Array;
+    globalAdmissionLimit: number;
+    globalAdmissionWindowSeconds: number;
+    requestLifetimeSeconds: number;
+    queueCapacity: number;
+    requestBatchSize: number;
+    requestConcurrency: number;
     requestDispatchIntervalMs?: number;
   };
 }
@@ -296,13 +307,20 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let recoveryService: RecoveryService | undefined;
   if (options.recoveryApi && webSessionService) {
     const recoveryRateLimiter = options.recoveryApi.rateLimiter ?? registrationRateLimiter;
-    if (!recoveryRateLimiter) throw new Error("recovery_dependencies_required");
+    const recoveryAdmission = options.recoveryApi.admission ?? (productionRedis
+      ? new RedisRecoveryAdmissionController(productionRedis, {
+        limit: options.recoveryApi.globalAdmissionLimit,
+        windowSeconds: options.recoveryApi.globalAdmissionWindowSeconds,
+      })
+      : undefined);
+    if (!recoveryRateLimiter || !recoveryAdmission) throw new Error("recovery_dependencies_required");
     try {
       recoveryService = new RecoveryService({
         ...options.recoveryApi,
         webSessions: webSessionService,
         passwordService,
         rateLimiter: recoveryRateLimiter,
+        admission: recoveryAdmission,
         clock: dependencies.clock,
         random: dependencies.random,
       });
@@ -406,6 +424,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
           outboxEncryptionKey: recoveryApi.outboxEncryptionKey,
           clock: dependencies.clock,
           random: dependencies.random,
+          batchSize: recoveryApi.requestBatchSize,
+          concurrency: recoveryApi.requestConcurrency,
         });
         const worker = new PasswordRecoveryRequestWorker({ dispatcher, intervalMs });
         worker.start();

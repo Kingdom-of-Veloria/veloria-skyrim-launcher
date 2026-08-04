@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { BridgeClock, BridgeRandom } from "../bridge/types.js";
 import { encryptTransactionalMail } from "../mail/outbox.js";
-import type { RecoveryRepository } from "../repositories/recovery.js";
+import type { ClaimedPasswordRecoveryRequest, RecoveryRepository } from "../repositories/recovery.js";
 import { passwordResetTokenDigest } from "../security/account-keys.js";
 import { decryptRecoveryIdentity } from "../security/recovery-identity.js";
 
@@ -17,6 +17,8 @@ interface PasswordRecoveryRequestDispatcherDependencies {
   readonly outboxEncryptionKey: Uint8Array;
   readonly clock: BridgeClock;
   readonly random: BridgeRandom;
+  readonly batchSize: number;
+  readonly concurrency: number;
 }
 
 export class PasswordRecoveryRequestDispatcher {
@@ -27,18 +29,58 @@ export class PasswordRecoveryRequestDispatcher {
         throw new Error("recovery_request_worker_configuration_invalid");
       }
     }
+    if (!Number.isSafeInteger(dependencies.batchSize)
+      || dependencies.batchSize < 1 || dependencies.batchSize > 32
+      || !Number.isSafeInteger(dependencies.concurrency)
+      || dependencies.concurrency < 1 || dependencies.concurrency > 4
+      || dependencies.concurrency > dependencies.batchSize) {
+      throw new Error("recovery_request_worker_configuration_invalid");
+    }
   }
 
   async dispatchOnce(): Promise<0 | 1> {
+    return await this.drain(1, 1) as 0 | 1;
+  }
+
+  async dispatchBatch(): Promise<number> {
+    return this.drain(this.dependencies.batchSize, this.dependencies.concurrency);
+  }
+
+  private async drain(batchSize: number, concurrency: number): Promise<number> {
     const startedAt = this.dependencies.clock.now();
-    await this.dependencies.repository.deleteExpiredPasswordRecoveryRequests(
-      new Date(startedAt.getTime() - retentionMs), 100,
-    );
-    const leaseOwner = this.dependencies.random.uuidV7();
-    const claimed = await this.dependencies.repository.claimPasswordRecoveryRequest(
-      leaseOwner, startedAt, new Date(startedAt.getTime() + leaseLifetimeMs),
-    );
-    if (!claimed) return 0;
+    const claimed: ClaimedPasswordRecoveryRequest[] = [];
+    for (let index = 0; index < batchSize; index += 1) {
+      try {
+        const leaseOwner = this.dependencies.random.uuidV7();
+        const request = await this.dependencies.repository.claimPasswordRecoveryRequest(
+          leaseOwner, startedAt, new Date(startedAt.getTime() + leaseLifetimeMs),
+        );
+        if (!request) break;
+        claimed.push(request);
+      } catch (error) {
+        if (claimed.length === 0) throw error;
+        break;
+      }
+    }
+    let next = 0;
+    const runners = Array.from({ length: Math.min(concurrency, claimed.length) }, async () => {
+      while (next < claimed.length) {
+        const request = claimed[next++]!;
+        await this.process(request);
+      }
+    });
+    await Promise.all(runners);
+    try {
+      await this.dependencies.repository.deleteExpiredPasswordRecoveryRequests(
+        new Date(this.dependencies.clock.now().getTime() - retentionMs), 100,
+      );
+    } catch {
+      // Retention is best-effort and cannot starve live queue processing.
+    }
+    return claimed.length;
+  }
+
+  private async process(claimed: ClaimedPasswordRecoveryRequest): Promise<void> {
     try {
       const identity = decryptRecoveryIdentity(claimed, this.dependencies.identityEncryptionKey);
       const tokenBytes = Buffer.from(this.dependencies.random.bytes(32));
@@ -85,12 +127,11 @@ export class PasswordRecoveryRequestDispatcher {
         new Date(failedAt.getTime() + 60_000 * (2 ** exponent)),
       );
     }
-    return 1;
   }
 }
 
 interface PasswordRecoveryRequestRunner {
-  dispatchOnce(): Promise<0 | 1>;
+  dispatchBatch(): Promise<number>;
 }
 
 export class PasswordRecoveryRequestWorker {
@@ -130,7 +171,7 @@ export class PasswordRecoveryRequestWorker {
 
   private async runOnce(): Promise<void> {
     try {
-      await this.dependencies.dispatcher.dispatchOnce();
+      await this.dependencies.dispatcher.dispatchBatch();
     } catch {
       // The next bounded tick retries durable work; adapter details stay private.
     } finally {

@@ -14,6 +14,7 @@ import type { BreachedPasswordClient, BreachedPasswordRequest } from "../../src/
 import { buildApp } from "../../src/app.js";
 import { deriveAccountSecurityKeys } from "../../src/security/account-keys.js";
 import { PasswordRecoveryRequestDispatcher } from "../../src/services/recovery-requests.js";
+import type { RecoveryAdmissionController } from "../../src/services/recovery-admission.js";
 
 export const now = new Date("2026-08-03T12:00:00.000Z");
 export const origin = "https://kingdomsofveloria.com";
@@ -78,9 +79,13 @@ export class TestRecoveryRepository implements RecoveryRepository {
   authVersion = 1n;
   globallyRevoked = false;
   collide = false;
+  enqueueFailure?: Error;
 
-  async enqueuePasswordRecoveryRequest(request: NewPasswordRecoveryRequest) {
+  async enqueuePasswordRecoveryRequest(request: NewPasswordRecoveryRequest, capacity: number) {
+    if (this.enqueueFailure) throw this.enqueueFailure;
+    if (this.requestEnqueues.length >= capacity) return "full" as const;
     this.requestEnqueues.push(structuredClone(request));
+    return "queued" as const;
   }
   async claimPasswordRecoveryRequest(owner: string): Promise<ClaimedPasswordRecoveryRequest | null> {
     const request = this.requestEnqueues.find((value) => !this.#requestLeases.has(value.id));
@@ -88,9 +93,11 @@ export class TestRecoveryRepository implements RecoveryRepository {
     this.#requestLeases.set(request.id, owner);
     return { ...structuredClone(request), leaseOwner: owner, attemptCount: 1 };
   }
-  async completePasswordRecoveryRequest(id: string, owner: string, identity: NormalizedIdentity, _at: Date,
+  async completePasswordRecoveryRequest(id: string, owner: string, identity: NormalizedIdentity, at: Date,
     create: (accountId: string, emailDisplay: string) => PasswordResetIssue) {
     if (this.#requestLeases.get(id) !== owner) return "stale" as const;
+    const request = this.requestEnqueues.find((value) => value.id === id);
+    if (!request || request.expiresAt <= at) return "expired" as const;
     await this.replacePasswordReset(identity, create);
     this.requestEnqueues = this.requestEnqueues.filter((value) => value.id !== id);
     this.#requestLeases.delete(id);
@@ -146,6 +153,17 @@ export class TestLimiter implements RegistrationRateLimiter {
   async consume(input: RegistrationRateLimitInput) { this.inputs.push(structuredClone(input)); return "allowed" as const; }
 }
 
+export class TestRecoveryAdmission implements RecoveryAdmissionController {
+  result: "allowed" | "limited" = "allowed";
+  failure?: Error;
+  calls = 0;
+  async admit() {
+    this.calls += 1;
+    if (this.failure) throw this.failure;
+    return this.result;
+  }
+}
+
 export const passwords: PasswordService = {
   validate(value) { if ([...value].length < 12) throw new Error("password_invalid"); },
   hash: async (value) => `$argon2id$synthetic-${Buffer.byteLength(value)}`,
@@ -160,16 +178,31 @@ export function safeBreachClient(): BreachedPasswordClient {
   }) };
 }
 
-export async function recoveryApp(options: { repository?: TestRecoveryRepository; breach?: BreachedPasswordClient } = {}) {
+export async function recoveryApp(options: {
+  repository?: TestRecoveryRepository;
+  breach?: BreachedPasswordClient;
+  randomFailure?: "bytes" | "nonce" | "uuid";
+  admission?: TestRecoveryAdmission;
+} = {}) {
   const repository = options.repository ?? new TestRecoveryRepository();
   const account = testAccount();
   const accounts = new TestAccounts(account);
   const sessions = new TestSessions(account);
   const limiter = new TestLimiter();
+  const admission = options.admission ?? new TestRecoveryAdmission();
   let byte = 20; let uuid = 700;
+  let randomFailureArmed = false;
   const random = {
-    bytes(length: number) { byte += 1; return Buffer.alloc(length, byte); },
-    uuidV7() { uuid += 1; return `01987056-0000-7000-8000-${String(uuid).padStart(12, "0")}`; },
+    bytes(length: number) {
+      if (randomFailureArmed && options.randomFailure === "bytes") throw new Error("private random provider detail");
+      byte += 1;
+      return Buffer.alloc(randomFailureArmed && options.randomFailure === "nonce" && length === 12 ? 11 : length, byte);
+    },
+    uuidV7() {
+      if (randomFailureArmed && options.randomFailure === "uuid") throw new Error("private UUID provider detail");
+      uuid += 1;
+      return `01987056-0000-7000-8000-${String(uuid).padStart(12, "0")}`;
+    },
   };
   const app = await buildApp({
     mode: "test", passwordService: passwords,
@@ -177,6 +210,9 @@ export async function recoveryApp(options: { repository?: TestRecoveryRepository
     webAuth: { accounts, sessions, csrfKey: keys.webSessionCsrfKey, websiteOrigins: [origin], sessionLifetimeSeconds: 3600 },
     recoveryApi: {
       repository, accounts, breachedPasswordClient: options.breach ?? safeBreachClient(), rateLimiter: limiter,
+      admission, requestLifetimeSeconds: 900, queueCapacity: 100,
+      globalAdmissionLimit: 200, globalAdmissionWindowSeconds: 60,
+      requestBatchSize: 4, requestConcurrency: 2,
       resetDigestKey: keys.passwordResetDigestKey, emailChangeDigestKey: keys.emailChangeDigestKey,
       emailChangeEncryptionKey: keys.emailChangeEncryptionKey,
       recoveryRequestEncryptionKey: keys.recoveryRequestEncryptionKey,
@@ -186,8 +222,10 @@ export async function recoveryApp(options: { repository?: TestRecoveryRepository
   });
   const requestDispatcher = new PasswordRecoveryRequestDispatcher({ repository,
     identityEncryptionKey: keys.recoveryRequestEncryptionKey, resetDigestKey: keys.passwordResetDigestKey,
-    outboxEncryptionKey: keys.outboxEncryptionKey, clock: { now: () => now }, random });
-  return { app, repository, accounts, sessions, limiter, requestDispatcher };
+    outboxEncryptionKey: keys.outboxEncryptionKey, clock: { now: () => now }, random,
+    batchSize: 4, concurrency: 2 });
+  return { app, repository, accounts, sessions, limiter, admission, requestDispatcher,
+    armRandomFailure() { randomFailureArmed = true; } };
 }
 
 export async function login(app: Awaited<ReturnType<typeof buildApp>>) {

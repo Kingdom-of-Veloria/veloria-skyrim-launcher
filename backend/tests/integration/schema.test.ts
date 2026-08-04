@@ -49,6 +49,7 @@ describe("unified account migrations", () => {
       "email_outbox",
       "email_changes",
       "password_recovery_requests",
+      "password_recovery_queue_guard",
     ]));
 
     const [migrations] = await database.pool.query<RowDataPacket[]>(
@@ -64,6 +65,7 @@ describe("unified account migrations", () => {
       { version: 7, name: "007_refresh_session_auth_version.sql" },
       { version: 8, name: "008_account_recovery.sql" },
       { version: 9, name: "009_password_recovery_requests.sql" },
+      { version: 10, name: "010_password_recovery_queue_bounds.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -86,6 +88,22 @@ describe("unified account migrations", () => {
       is_nullable: "NO",
       column_default: "1",
     }]);
+    const [recoveryExpiryColumns] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_type, is_nullable
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name = 'password_recovery_requests'
+        AND column_name = 'expires_at'
+    `);
+    expect(recoveryExpiryColumns).toEqual([{ column_type: "datetime(6)", is_nullable: "NO" }]);
+    const [recoveryDispatchIndex] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_name
+      FROM information_schema.statistics
+      WHERE table_schema = DATABASE() AND table_name = 'password_recovery_requests'
+        AND index_name = 'ix_password_recovery_dispatch'
+      ORDER BY seq_in_index
+    `);
+    expect(recoveryDispatchIndex.map((row) => row.column_name))
+      .toEqual(["status", "expires_at", "available_at", "lease_expires_at"]);
 
     const [foreignKeys] = await database.pool.query<RowDataPacket[]>(`
       SELECT table_name, column_name, referenced_table_name
@@ -246,6 +264,7 @@ describe("unified account migrations", () => {
         { version: 7, name: "007_refresh_session_auth_version.sql", checksum_length: 32 },
         { version: 8, name: "008_account_recovery.sql", checksum_length: 32 },
         { version: 9, name: "009_password_recovery_requests.sql", checksum_length: 32 },
+        { version: 10, name: "010_password_recovery_queue_bounds.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

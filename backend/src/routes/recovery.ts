@@ -48,6 +48,12 @@ export async function registerRecoveryRoutes(app: FastifyInstance, service: Reco
         if (error instanceof RecoveryError && error.code === "protection_unavailable") {
           return reply.code(503).send({ error: "protection_unavailable" });
         }
+        if (error instanceof RecoveryError && error.code === "recovery_unavailable") {
+          return reply.code(503).send({ error: "recovery_unavailable" });
+        }
+        if (error instanceof RecoveryError && error.code === "rate_limited") {
+          return reply.code(429).send({ error: "rate_limited" });
+        }
         return reply.code(202).send({ status: "accepted" });
       }
     });

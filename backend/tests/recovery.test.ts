@@ -9,6 +9,41 @@ function tokenFrom(issue: { outbox: Parameters<typeof decryptTransactionalMail>[
 }
 
 describe("password recovery", () => {
+  it("returns the same generic global limit response for known and unknown identities", async () => {
+    const { app, admission, repository } = await recoveryApp();
+    admission.result = "limited";
+    const responses = await Promise.all(["player@example.com", "unknown@example.com"].map((identity) =>
+      app.inject({ method: "POST", url: "/auth/password/request", payload: { identity } })));
+    expect(responses.map((response) => response.statusCode)).toEqual([429, 429]);
+    expect(responses.map((response) => response.json()))
+      .toEqual([{ error: "rate_limited" }, { error: "rate_limited" }]);
+    expect(repository.requestEnqueues).toHaveLength(0);
+    await app.close();
+  });
+
+  it("returns the same sanitized retryable failure for known and unknown identities when enqueue fails", async () => {
+    const repository = new (await import("./helpers/recovery.js")).TestRecoveryRepository();
+    repository.enqueueFailure = new Error("mysql://private-user:private-password@private-host/recovery");
+    const { app } = await recoveryApp({ repository });
+    const responses = await Promise.all(["player@example.com", "unknown@example.com"].map((identity) =>
+      app.inject({ method: "POST", url: "/auth/password/request", payload: { identity } })));
+    expect(responses.map((response) => response.statusCode)).toEqual([503, 503]);
+    expect(responses.map((response) => response.json()))
+      .toEqual([{ error: "recovery_unavailable" }, { error: "recovery_unavailable" }]);
+    expect(responses.map((response) => response.body).join("|")).not.toContain("private-password");
+    await app.close();
+  });
+
+  it.each(["bytes", "nonce", "uuid"] as const)("sanitizes %s failures before returning retryable 503", async (failure) => {
+    const { app, armRandomFailure } = await recoveryApp({ randomFailure: failure });
+    armRandomFailure();
+    const response = await app.inject({ method: "POST", url: "/auth/password/request",
+      payload: { identity: "player@example.com" } });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toEqual({ error: "recovery_unavailable" });
+    expect(response.body).not.toContain("private");
+    await app.close();
+  });
   it("uses the same encrypted enqueue path for known and unknown normalized identities", async () => {
     const { app, repository, limiter } = await recoveryApp();
     const responses = await Promise.all([

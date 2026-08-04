@@ -16,6 +16,7 @@ import { decryptPendingEmail, encryptPendingEmail } from "../security/pending-em
 import { encryptRecoveryIdentity } from "../security/recovery-identity.js";
 import type { PasswordService } from "../security/passwords.js";
 import type { RegistrationRateLimiter, RegistrationRateLimitRoute } from "./registration.js";
+import type { RecoveryAdmissionController } from "./recovery-admission.js";
 import { WebSessionError, type WebSessionService } from "./web-sessions.js";
 
 const credentialPattern = /^[A-Za-z0-9_-]{43}$/u;
@@ -50,6 +51,9 @@ export interface RecoveryDependencies {
   readonly passwordService: PasswordService;
   readonly breachedPasswordClient: BreachedPasswordClient;
   readonly rateLimiter: RegistrationRateLimiter;
+  readonly admission: RecoveryAdmissionController;
+  readonly requestLifetimeSeconds: number;
+  readonly queueCapacity: number;
   readonly resetDigestKey: Uint8Array;
   readonly emailChangeDigestKey: Uint8Array;
   readonly emailChangeEncryptionKey: Uint8Array;
@@ -79,25 +83,36 @@ export class RecoveryService {
       dependencies.outboxEncryptionKey, dependencies.rateLimitKey]) {
       if (!(key instanceof Uint8Array) || key.byteLength !== 32) throw new Error("recovery_dependencies_required");
     }
+    if (!Number.isSafeInteger(dependencies.requestLifetimeSeconds)
+      || dependencies.requestLifetimeSeconds < 60 || dependencies.requestLifetimeSeconds > 3_600
+      || !Number.isSafeInteger(dependencies.queueCapacity)
+      || dependencies.queueCapacity < 100 || dependencies.queueCapacity > 100_000) {
+      throw new Error("recovery_dependencies_required");
+    }
     this.#rateLimitKey = Buffer.from(dependencies.rateLimitKey);
   }
 
   async requestPassword(identityInput: string, source: string): Promise<void> {
     let normalized: NormalizedIdentity | undefined;
     try { normalized = identity(identityInput); } catch { /* generic */ }
-    if (!await this.rateAllowed("password_request", source, normalized ? [normalized.value] : [])) return;
+    await this.enforceRate("password_request", source, normalized ? [normalized.value] : []);
     if (!normalized) return;
     const createdAt = this.dependencies.clock.now();
     try {
-      await this.dependencies.repository.enqueuePasswordRecoveryRequest({
+      const admission = await this.dependencies.admission.admit();
+      if (admission !== "allowed") throw new RecoveryError("rate_limited");
+      const result = await this.dependencies.repository.enqueuePasswordRecoveryRequest({
         id: this.dependencies.random.uuidV7(),
         ...encryptRecoveryIdentity(normalized, this.dependencies.recoveryRequestEncryptionKey,
           this.dependencies.random.bytes(12)),
         availableAt: createdAt,
+        expiresAt: new Date(createdAt.getTime() + this.dependencies.requestLifetimeSeconds * 1_000),
         createdAt,
-      });
-    } catch {
-      // Enqueue and repository failures intentionally share generic acceptance.
+      }, this.dependencies.queueCapacity);
+      if (result !== "queued") throw new RecoveryError("recovery_unavailable");
+    } catch (error) {
+      if (error instanceof RecoveryError) throw error;
+      throw new RecoveryError("recovery_unavailable");
     }
   }
 
