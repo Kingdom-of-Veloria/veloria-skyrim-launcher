@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import type { RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ActionRegistry, type RegisteredAction } from "../../../src/bridge/actions/action-registry.js";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
+import { createNoopObservationRegistration, type BridgeObservationResultV1 } from "../../../src/bridge/actions/noop-observation.js";
 import type { ActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
 import type { AuthenticatedSkyMpServer } from "../../../src/bridge/security/hmac.js";
 import type { ActionRateLimitStore } from "../../../src/bridge/security/action-rate-limit.js";
@@ -116,11 +118,27 @@ function authenticatedWithDigest(body: ActionEnvelopeV1, nonce: string, digestSu
   return Object.freeze(changed);
 }
 
-function service(redis = new HintRedis()) {
+function service(redis = new HintRedis(), registry?: ActionRegistry) {
   return new MySqlSkyMpActionService({
     pool: database.pool, redis, rateLimitStore: distinctIntentRateStore,
     clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
+    registry,
   });
+}
+
+function registryReturning(transform: (valid: BridgeObservationResultV1) => unknown): ActionRegistry {
+  const registration = createNoopObservationRegistration({
+    clock: { now: () => new Date(now) },
+    random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
+  });
+  const handler = {
+    type: registration.type,
+    version: registration.version,
+    async execute(...args: Parameters<typeof registration.handler.execute>) {
+      return transform(await registration.handler.execute(...args));
+    },
+  };
+  return new ActionRegistry([{ ...registration, handler } as RegisteredAction]);
 }
 
 async function counts(accountId: string) {
@@ -133,6 +151,15 @@ async function counts(accountId: string) {
     Array.from({ length: 4 }, () => uuidToBuffer(accountId)),
   );
   return { actions: Number(rows[0]?.actions), audits: Number(rows[0]?.audits), events: Number(rows[0]?.events), nextSequence: String(rows[0]?.next_sequence) };
+}
+
+async function expectNoDurableEffects(accountId: string, nonce: string) {
+  expect(await counts(accountId)).toEqual({ actions: 0, audits: 0, events: 0, nextSequence: "1" });
+  const [nonces] = await database.pool.query<RowDataPacket[]>(
+    "SELECT COUNT(*) AS count FROM security_nonces WHERE nonce_digest = ?",
+    [createHash("sha256").update(nonce).digest()],
+  );
+  expect(Number(nonces[0]?.count)).toBe(0);
 }
 
 beforeAll(async () => {
@@ -222,6 +249,39 @@ describe("MariaDB SkyMP action idempotency", () => {
     expect(nonces).toEqual([]);
   });
 
+  it.each([
+    ["missing", { aggregateVersion: "1" }],
+    ["extra", { observed: true, aggregateVersion: "1", unexpected: true }],
+    ["unsafe numeric", { observed: true, aggregateVersion: Number.MAX_SAFE_INTEGER + 1 }],
+    ["zero", { observed: true, aggregateVersion: "0" }],
+    ["above uint64", { observed: true, aggregateVersion: "18446744073709551616" }],
+  ])("rolls back every durable effect for a %s fresh handler result", async (_label, invalidResult) => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const nonce = `task5-invalid-result-${request.idempotencyKey}`;
+    await expect(service(new HintRedis(), registryReturning(() => invalidResult)).execute({
+      envelope: request,
+      server: authenticated(request, nonce),
+    })).rejects.toMatchObject({ code: "temporarily_unavailable" });
+    await expectNoDurableEffects(binding.accountId, nonce);
+  });
+
+  it("canonicalizes a valid handler result before storing and returning the exact bytes", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const executor = service(new HintRedis(), registryReturning((valid) => ({
+      aggregateVersion: valid.aggregateVersion,
+      observed: valid.observed,
+    })));
+    const outcome = await executor.execute({
+      envelope: request,
+      server: authenticated(request, "task5-noncanonical-result-nonce-01"),
+    });
+    expect(outcome.body.toString("utf8")).toBe(
+      `{"actionType":"bridge.observation.v1","actionVersion":1,"code":"accepted","correlationId":"${request.correlationId}","result":{"aggregateVersion":"1","observed":true},"version":1}`,
+    );
+  });
+
   it("rejects a corrupt stored result instead of replaying it", async () => {
     const binding = await createBinding();
     const request = envelope(binding.bindingId, binding.actorReference);
@@ -305,6 +365,55 @@ describe("MariaDB SkyMP action idempotency", () => {
     } finally {
       await blocker.rollback().catch(() => {});
       blocker.release();
+    }
+  });
+
+  it("observes a committed server disable after waiting for the account lock", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const nonce = "task5-disable-race-nonce-000001";
+    const blocker = await database.pool.getConnection();
+    await blocker.beginTransaction();
+    await blocker.execute("SELECT id FROM accounts WHERE id = ? FOR UPDATE", [uuidToBuffer(binding.accountId)]);
+    let signal!: () => void;
+    const accountLockAttempted = new Promise<void>((resolve) => { signal = resolve; });
+    const wrappedPool = {
+      execute: (...args: unknown[]) => database.pool.execute(...args as [string, unknown[]]),
+      async getConnection() {
+        const connection = await database.pool.getConnection();
+        return new Proxy(connection, {
+          get(target, property) {
+            if (property === "execute") return (sql: string, values: unknown[]) => {
+              if (sql.includes("FROM accounts") && sql.includes("FOR UPDATE")) signal();
+              return target.execute(sql, values);
+            };
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    } as unknown as typeof database.pool;
+    const executor = new MySqlSkyMpActionService({
+      pool: wrappedPool, redis: new HintRedis(), rateLimitStore: distinctIntentRateStore,
+      clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length), uuidV7: uuid },
+    });
+    const pending = executor.execute({ envelope: request, server: authenticated(request, nonce) });
+    try {
+      await accountLockAttempted;
+      await database.pool.execute(
+        "UPDATE skymp_servers SET status = 'disabled', updated_at = ? WHERE id = ?",
+        [now, uuidToBuffer(serverId)],
+      );
+      await blocker.commit();
+      await expect(pending).rejects.toMatchObject({ code: "permission_denied" });
+      await expectNoDurableEffects(binding.accountId, nonce);
+    } finally {
+      await blocker.rollback().catch(() => {});
+      blocker.release();
+      await database.pool.execute(
+        "UPDATE skymp_servers SET status = 'active', updated_at = ? WHERE id = ?",
+        [now, uuidToBuffer(serverId)],
+      );
     }
   });
 

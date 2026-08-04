@@ -11,7 +11,7 @@ import type { AuthenticatedSkyMpServer } from "../security/hmac.js";
 import { ActionRateLimiter, type ActionRateLimitStore } from "../security/action-rate-limit.js";
 import type { BridgeClock, BridgeRandom } from "../types.js";
 import type { ActionEnvelopeV1 } from "../protocol/action-envelope.js";
-import { isBridgeObservationActionResultV1, stableJsonBytes, type ActionResultV1 } from "../protocol/action-result.js";
+import { stableJsonBytes, type ActionResultV1 } from "../protocol/action-result.js";
 import { ActionRegistry, ActionRegistryError, type RegisteredAction } from "./action-registry.js";
 import { createNoopObservationRegistration, type BridgeObservationResultV1 } from "./noop-observation.js";
 
@@ -75,8 +75,9 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     clock: BridgeClock;
     random: BridgeRandom;
     maximumEmergencyScopes?: number;
+    registry?: ActionRegistry;
   }) {
-    this.#registry = new ActionRegistry([createNoopObservationRegistration(options)]);
+    this.#registry = options.registry ?? new ActionRegistry([createNoopObservationRegistration(options)]);
     this.#limiter = new ActionRateLimiter(options.rateLimitStore, {
       maximumEmergencyScopes: options.maximumEmergencyScopes ?? 1_024,
       emergencyTtlSeconds: 120,
@@ -187,14 +188,15 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
         serverId: input.server.id, characterId: identity.characterId,
         bindingId: input.envelope.bindingId, idempotencyKey: input.envelope.idempotencyKey,
         correlationId: input.envelope.correlationId, requestDigest: digest,
-      }, input.envelope.intent) as BridgeObservationResultV1;
-      const response: ActionResultV1<BridgeObservationResultV1> = {
+      }, input.envelope.intent);
+      this.#registry.validateResult(registration, result);
+      const response: ActionResultV1<unknown> = {
         version: 1, code: "accepted", actionType: registration.type,
         actionVersion: registration.version, correlationId: input.envelope.correlationId, result,
       };
-      const body = stableJsonBytes(response);
-      const responsePayload = JSON.parse(body.toString("utf8")) as { version: number; [key: string]: unknown };
-      const afterVersion = BigInt(result.aggregateVersion);
+      const canonical = this.canonicalResponse(registration, response, input.envelope.correlationId);
+      const validatedResult = canonical.response.result as BridgeObservationResultV1;
+      const afterVersion = BigInt(validatedResult.aggregateVersion);
       await recordGameplayAudit(connection, {
         id: this.options.random.uuidV7(), serverId: input.server.id,
         accountId: identity.accountId, characterId: identity.characterId,
@@ -202,8 +204,8 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
         beforeVersion: afterVersion - 1n, afterVersion, outcome: "accepted",
         correlationId: input.envelope.correlationId, createdAt: transactionNow,
       });
-      await completeActionRequest(connection, actionRequestId, "accepted", responsePayload, transactionNow);
-      return { body, replayed: false as const };
+      await completeActionRequest(connection, actionRequestId, "accepted", canonical.response, transactionNow);
+      return { body: canonical.body, replayed: false as const };
     });
   }
 
@@ -265,11 +267,28 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
       row.state !== "completed" || row.response_code !== "accepted" ||
       row.action_type !== registration.type || Number(row.action_version) !== registration.version ||
       correlationId !== input.envelope.correlationId || characterId !== identity.characterId ||
-      !isBridgeObservationActionResultV1(parsed) ||
-      parsed.actionType !== registration.type || parsed.actionVersion !== registration.version ||
-      parsed.correlationId !== input.envelope.correlationId
+      parsed === null || typeof parsed !== "object"
     ) throw new SkyMpActionError("temporarily_unavailable");
-    return { conflict: false, body: stableJsonBytes(parsed), replayed: true };
+    const canonical = this.canonicalResponse(registration, parsed, input.envelope.correlationId);
+    return { conflict: false, body: canonical.body, replayed: true };
+  }
+
+  private canonicalResponse(
+    registration: RegisteredAction,
+    response: unknown,
+    correlationId: string,
+  ): { body: Buffer; response: ActionResultV1<unknown> } {
+    this.#registry.validateResponse(registration, response, correlationId);
+    const body = stableJsonBytes(response);
+    let reparsed: unknown;
+    try {
+      reparsed = JSON.parse(body.toString("utf8")) as unknown;
+    } catch {
+      throw new ActionRegistryError("action_result_invalid");
+    }
+    this.#registry.validateResponse(registration, reparsed, correlationId);
+    if (!stableJsonBytes(reparsed).equals(body)) throw new ActionRegistryError("action_result_invalid");
+    return { body, response: reparsed };
   }
 
   private async lockAuthority(
@@ -277,16 +296,6 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
     identity: BindingIdentity,
   ): Promise<Date> {
-    const [serverRows] = await connection.execute<RowDataPacket[]>(
-      "SELECT environment, status, capabilities FROM skymp_servers WHERE id = ? LIMIT 1",
-      [uuidToBuffer(input.server.id)],
-    );
-    const server = serverRows[0];
-    if (
-      serverRows.length !== 1 || !server || server.environment !== input.server.environment ||
-      server.status !== "active" || !capabilities(server.capabilities).includes("actions")
-    ) throw new SkyMpActionError("permission_denied");
-
     const [accountRows] = await connection.execute<RowDataPacket[]>(
       `SELECT id, state, game_ready, whitelist_state, email_verified_at
        FROM accounts WHERE id = ? LIMIT 1 FOR UPDATE`,
@@ -296,6 +305,16 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     if (
       accountRows.length !== 1 || !account || account.state !== "active" || Number(account.game_ready) !== 1 ||
       account.whitelist_state !== "approved" || !(account.email_verified_at instanceof Date)
+    ) throw new SkyMpActionError("permission_denied");
+
+    const [serverRows] = await connection.execute<RowDataPacket[]>(
+      "SELECT environment, status, capabilities FROM skymp_servers WHERE id = ? LIMIT 1 FOR UPDATE",
+      [uuidToBuffer(input.server.id)],
+    );
+    const server = serverRows[0];
+    if (
+      serverRows.length !== 1 || !server || server.environment !== input.server.environment ||
+      server.status !== "active" || !capabilities(server.capabilities).includes("actions")
     ) throw new SkyMpActionError("permission_denied");
 
     const [bindingRows] = await connection.execute<RowDataPacket[]>(

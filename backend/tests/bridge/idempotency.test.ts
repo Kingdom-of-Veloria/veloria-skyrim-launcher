@@ -1,3 +1,4 @@
+import { Type } from "@sinclair/typebox";
 import { describe, expect, it } from "vitest";
 import { ActionRegistry } from "../../src/bridge/actions/action-registry.js";
 import { createNoopObservationRegistration } from "../../src/bridge/actions/noop-observation.js";
@@ -17,6 +18,29 @@ describe("SkyMP action registry", () => {
     });
     expect(() => registry.resolve("currency.credit.v1", 1)).toThrow("invalid_action");
     expect(() => new ActionRegistry([registration, registration])).toThrow("action_registry_invalid");
+  });
+
+  it("owns a closed result schema and semantic uint64 validator", () => {
+    const registration = createNoopObservationRegistration({} as never);
+    const registry = new ActionRegistry([registration]);
+    expect(() => registry.validateResult(registration, { observed: true, aggregateVersion: "1" })).not.toThrow();
+    for (const invalid of [
+      { aggregateVersion: "1" },
+      { observed: true, aggregateVersion: "1", unexpected: true },
+      { observed: true, aggregateVersion: Number.MAX_SAFE_INTEGER + 1 },
+      { observed: true, aggregateVersion: "0" },
+      { observed: true, aggregateVersion: "18446744073709551616" },
+    ]) {
+      expect(() => registry.validateResult(registration, invalid)).toThrow("action_result_invalid");
+    }
+  });
+
+  it("rejects a registry entry whose result schema is open", () => {
+    const registration = createNoopObservationRegistration({} as never);
+    expect(() => new ActionRegistry([{
+      ...registration,
+      resultSchema: Type.Object({ observed: Type.Literal(true) }),
+    }])).toThrow("action_registry_invalid");
   });
 
   it("classifies only the named server-idempotency unique constraint as a recoverable race", async () => {

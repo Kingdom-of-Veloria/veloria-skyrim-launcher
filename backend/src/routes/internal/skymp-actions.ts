@@ -2,6 +2,10 @@ import { Type, type Static } from "@sinclair/typebox";
 import type { FastifyInstance } from "fastify";
 import type { SkyMpActionService } from "../../bridge/actions/execute-action.js";
 import { ActionEnvelopeV1Schema } from "../../bridge/protocol/action-envelope.js";
+import {
+  BridgeObservationActionResultV1Schema,
+  isCanonicalBridgeObservationActionResultV1Bytes,
+} from "../../bridge/protocol/action-result.js";
 
 function errorSchema(code: string) {
   return Type.Object({ code: Type.Literal(code) }, { additionalProperties: false });
@@ -34,6 +38,7 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
         schema: {
           body: ActionEnvelopeV1Schema,
           response: {
+            200: BridgeObservationActionResultV1Schema,
             400: Type.Union([errorSchema("request_invalid"), errorSchema("invalid_body"), errorSchema("invalid_action")]),
             401: errorSchema("skymp_auth_failed"),
             403: errorSchema("permission_denied"),
@@ -50,6 +55,9 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
         if (!server) return reply.code(401).send({ code: "skymp_auth_failed" });
         try {
           const outcome = await service.execute({ envelope: request.body, server });
+          if (!isCanonicalBridgeObservationActionResultV1Bytes(outcome.body)) {
+            throw new Error("action_result_invalid");
+          }
           return reply.code(200).type("application/json; charset=utf-8").send(outcome.body);
         } catch (error) {
           const code = property(error, "code");

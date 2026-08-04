@@ -6,7 +6,7 @@ Implemented only SkyMP Bridge Task 5 on base `8b4da5dbffa72bce3238c3e793344c5b84
 
 - strict TypeBox `bridge.observation.v1` envelopes with UUIDv7 idempotency keys, bounded target references, trusted observation context, and closed nested objects;
 - `POST /internal/skymp/v1/actions`, authenticated against exact raw bytes before JSON media, schema, or action semantics;
-- a typed action registry/handler boundary whose registration owns action version, risk class, rate window, and intent-size bound;
+- a typed action registry/handler boundary whose registration owns action version, risk class, rate window, intent-size bound, closed result schema, and semantic result validator;
 - active MySQL connection-binding/account identity derivation and transactional authority rechecks;
 - Redis complete-result hints plus authoritative MySQL idempotency, request-digest collision handling, and canonical replay bytes;
 - one synthetic non-economic observation handler that advances the character event-stream version and writes one pending outbox event;
@@ -26,12 +26,14 @@ All feature and final verification runs used official Node `v22.23.2`.
 - Production-limit interaction RED: with the registry's real 20/minute policy, 50 identical concurrent attempts failed with `rate_limited` when Redis members were random per transport request. Redis and emergency windows now identify an intent by a hash of the idempotency key and exact authenticated request digest, so byte-identical retries neither consume another slot nor let same-key/different-digest collisions bypass the limiter.
 - Emergency-limiter RED: repeating the same idempotency key during injected Redis outage incorrectly consumed another emergency slot; the fallback now retains a bounded key-to-first-seen map.
 - Replay-validation RED: a syntactically valid stored result containing an aggregate version above MySQL's unsigned `BIGINT` maximum replayed successfully. The validator now requires `1 <= aggregateVersion <= 18446744073709551615` after strict schema validation.
+- Review-round authority RED: while an action waited for its account lock, a server disable could commit after the action's earlier nonlocking server read; the action then succeeded from stale authority. A deterministic MariaDB race now proves the account-first transaction takes a current server lock after the wait, returns `permission_denied`, and persists no nonce, action, audit, event, or aggregate change.
+- Review-round result RED: missing, extra, unsafe numeric, zero, and above-`uint64` fresh handler results were not governed by a registry-owned result contract. The same closed schema and semantic validator now guard fresh execution and replay, before and after canonical serialization, entirely inside the transaction.
 
 ## Durable execution contract
 
-The executor reads an active binding only to obtain the authenticated rate-limit scope, then rechecks server status/environment/capability, binding ownership/state/expiry, account eligibility, actor reference, and nonce freshness inside the mutation transaction. Server metadata is rechecked without a broad server-row lock; account then binding rows are locked in admission-compatible order before reading or creating the server-scoped idempotency row.
+The executor reads an active binding only to obtain the authenticated rate-limit scope, then rechecks server status/environment/capability, binding ownership/state/expiry, account eligibility, actor reference, and nonce freshness inside the mutation transaction. It locks the account first, then takes a current `FOR UPDATE` lock on the server and validates status/environment/actions capability, then locks the binding. This matches admission's shared account-before-server order and never takes a binding before the server, avoiding an inversion with close's server-then-binding order.
 
-For a new digest, the same transaction creates the action request, reserves one character stream sequence, appends one pending observation event, writes one allow-listed accepted audit, and stores the canonical versioned result. A same-key/same-digest retry reads and canonicalizes the stored MySQL result without invoking the handler. A same-key/different-digest attempt commits only its durable nonce and one sanitized rejected audit, then returns `conflict`; it does not mutate the aggregate or create an event. Any execution or persistence error rolls the transaction back and returns a safe `temporarily_unavailable` outcome.
+For a new digest, the same transaction creates the action request, reserves one character stream sequence, appends one pending observation event, validates the handler result and complete response, canonicalizes it, reparses and revalidates those exact bytes, writes one allow-listed accepted audit, and stores the canonical versioned result. Replays use the identical registry validator and canonical pipeline without invoking the handler. A same-key/different-digest attempt commits only its durable nonce and one sanitized rejected audit, then returns `conflict`; it does not mutate the aggregate or create an event. Any execution, validation, canonicalization, or persistence error rolls the transaction back and returns a safe `temporarily_unavailable` outcome.
 
 Redis complete-result entries are hints only. Every hit, miss, stale hit, outage, restart, and response-loss retry is resolved from authoritative MySQL before a response is returned. A stale non-null hint rolls back its replay transaction, including the durable nonce attempt, before fresh execution.
 
@@ -43,13 +45,13 @@ An injected Redis failure sends only the low-risk observation action through an 
 
 ## Verification evidence
 
-- Focused Task 5 unit tests: 3 files, 15 tests passed.
-- Real MariaDB `11.4.12` Task 5 integration: 1 file, 9 tests passed, including response-loss replay across Redis hit/miss/stale-hit/outage/restart, audited digest collision, strict stored-result validation, trigger-forced rollback, admission-compatible locking, and 50 concurrent identical requests with one first execution plus 49 byte-equivalent replays.
-- Full Account API plus Bridge suite against disposable MariaDB: 41 files, 550 tests passed on the reviewed tree.
+- Focused Task 5 unit tests: 3 files, 17 tests passed.
+- Real MariaDB `11.4.12` Task 5 integration: 1 file, 16 tests passed, including response-loss replay across Redis hit/miss/stale-hit/outage/restart, audited digest collision, strict fresh/stored-result validation with full rollback, deterministic account/server authority races, admission-compatible locking, and 50 concurrent identical requests with one first execution plus 49 byte-equivalent replays.
+- Full Account API plus Bridge suite against disposable MariaDB: 41 files, 559 tests passed on the review-round tree.
 - TypeScript build passed under Node 22.
 - The host `pnpm.cmd` wrapper is pinned to its own Node 24 runtime, so verification invoked the already-installed project Vitest and TypeScript entrypoints directly with the verified Node 22 executable. No dependency tree was refreshed or replaced.
 - The pre-existing untracked root `node_modules/.vite/.../results.json` remained untouched and is excluded from the Task 5 commit.
 
 ## Review gate
 
-An independent read-only review was requested against the exact Task 5 brief and current working tree. Its final verdict was ready, with no Critical or Important findings. The two actionable code/test Minor findings were resolved with focused RED/GREEN coverage for unsigned-BIGINT replay bounds and stale-hint nonce rollback. The remaining non-blocking coverage note is that the Redis Lua contract is exercised through the required injected adapter rather than a disposable Redis binary.
+The initial independent review's Critical and Important findings were resolved before the feature commit. Review fix round 1 then identified two Important gaps: stale server authority after an account-lock wait, and missing registry-owned validation of fresh handler results. Both were reproduced RED and fixed GREEN with real MariaDB rollback/race coverage. The remaining non-blocking coverage note is that the Redis Lua contract is exercised through the required injected adapter rather than a disposable Redis binary.

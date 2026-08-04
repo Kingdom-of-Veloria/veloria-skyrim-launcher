@@ -69,6 +69,11 @@ describe("SkyMP action v1 contract", () => {
       version: 1, code: "accepted", actionType: "bridge.observation.v1", actionVersion: 1,
       correlationId: validEnvelope.correlationId, result: { observed: true, aggregateVersion: "1" },
     })).toBe(true);
+    expect(Value.Check(BridgeObservationActionResultV1Schema, {
+      version: 1, code: "accepted", actionType: "bridge.observation.v1", actionVersion: 1,
+      correlationId: validEnvelope.correlationId,
+      result: { observed: true, aggregateVersion: "1", unexpected: true },
+    })).toBe(false);
     expect(Value.Check(BridgeObservationActionResultV1Schema, { version: 1 })).toBe(false);
   });
 
@@ -81,7 +86,10 @@ describe("SkyMP action v1 contract", () => {
       currentKeyVersion: "v1", nextKeyVersion: null, capabilities: ["actions"],
     };
     let calls = 0;
-    const resultBytes = stableJsonBytes({ version: 1, code: "accepted", result: { observed: true } });
+    let resultBytes = stableJsonBytes({
+      version: 1, code: "accepted", actionType: "bridge.observation.v1", actionVersion: 1,
+      correlationId: validEnvelope.correlationId, result: { observed: true, aggregateVersion: "1" },
+    });
     const service: SkyMpActionService = {
       async execute() { calls += 1; return { body: resultBytes, replayed: false }; },
     };
@@ -114,6 +122,18 @@ describe("SkyMP action v1 contract", () => {
     expect(success.headers["cache-control"]).toBe("no-store");
     expect(success.headers["set-cookie"]).toBeUndefined();
 
+    resultBytes = stableJsonBytes({
+      version: 1, code: "accepted", actionType: "bridge.observation.v1", actionVersion: 1,
+      correlationId: validEnvelope.correlationId,
+      result: { observed: true, aggregateVersion: "1", unexpected: true },
+    });
+    const invalidServiceResult = await app.inject({
+      method: "POST", url,
+      headers: sign(requestBody, "task5-invalid-service-result-0001"), payload: requestBody,
+    });
+    expect(invalidServiceResult.statusCode).toBe(503);
+    expect(invalidServiceResult.json()).toEqual({ code: "temporarily_unavailable" });
+
     const malformed = Buffer.from(JSON.stringify({ ...validEnvelope, accountId: validEnvelope.bindingId }));
     const badSignature = await app.inject({
       method: "POST", url,
@@ -122,7 +142,7 @@ describe("SkyMP action v1 contract", () => {
     });
     expect(badSignature.statusCode).toBe(401);
     expect(badSignature.json()).toEqual({ code: "skymp_auth_failed" });
-    expect(calls).toBe(1);
+    expect(calls).toBe(2);
     await app.close();
   });
 });

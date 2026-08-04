@@ -4,13 +4,15 @@ import { bufferToUuid, uuidToBuffer } from "../../db/uuid.js";
 import { appendOutboxEvent, reserveNextSequence } from "../repositories/events.js";
 import type { BridgeClock, BridgeRandom } from "../types.js";
 import { BridgeObservationIntentV1Schema, type BridgeObservationIntentV1 } from "../protocol/action-envelope.js";
-import { stableJsonBytes } from "../protocol/action-result.js";
+import {
+  BridgeObservationResultV1Schema,
+  isBridgeObservationResultV1,
+  stableJsonBytes,
+  type BridgeObservationResultV1,
+} from "../protocol/action-result.js";
 import type { ActionContext, ActionHandler, RegisteredAction } from "./action-registry.js";
 
-export interface BridgeObservationResultV1 {
-  observed: true;
-  aggregateVersion: string;
-}
+export type { BridgeObservationResultV1 } from "../protocol/action-result.js";
 
 class NoopObservationHandler implements ActionHandler<BridgeObservationIntentV1, BridgeObservationResultV1> {
   readonly type = "bridge.observation.v1";
@@ -63,6 +65,8 @@ export function createNoopObservationRegistration(dependencies: {
     type: "bridge.observation.v1",
     version: 1,
     intentSchema: BridgeObservationIntentV1Schema,
+    resultSchema: BridgeObservationResultV1Schema,
+    resultValidator: isBridgeObservationResultV1,
     handler: new NoopObservationHandler(dependencies),
     risk: "low",
     rateLimit: { limit: 20, windowSeconds: 60 },
