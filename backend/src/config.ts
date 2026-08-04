@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "./bridge/types.js";
 import type { Argon2Parameters } from "./security/passwords.js";
+import { isIP } from "node:net";
 
 export interface AppConfig {
   nodeEnv: string;
@@ -13,7 +14,10 @@ export interface AppConfig {
   tokenPepper: string;
   cookieSecret: string;
   smtpUrl: string;
+  smtpFrom: string;
   breachedPasswordApi: string;
+  termsVersion: string;
+  trustedProxyCidrs: readonly string[];
   passwordHashing: Readonly<Argon2Parameters>;
   bridge: BridgeConfig;
 }
@@ -195,6 +199,45 @@ function loadBridgeConfig(env: NodeJS.ProcessEnv, isProduction: boolean): Bridge
   };
 }
 
+function loadTokenPepper(env: NodeJS.ProcessEnv, required: boolean): string {
+  const value = required ? requiredValue(env, "TOKEN_PEPPER") : (env.TOKEN_PEPPER ?? "");
+  const length = Buffer.byteLength(value, "utf8");
+  if (required && (length < 32 || length > 256)) throw new Error("configuration_invalid");
+  return value;
+}
+
+function loadTermsVersion(env: NodeJS.ProcessEnv, required: boolean): string {
+  const value = required ? requiredValue(env, "SEVEN_EDICTS_VERSION") : (env.SEVEN_EDICTS_VERSION?.trim() ?? "");
+  if (required && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(value)) throw new Error("configuration_invalid");
+  return value;
+}
+
+function loadSmtpFrom(env: NodeJS.ProcessEnv, required: boolean): string {
+  const value = required ? requiredValue(env, "SMTP_FROM") : (env.SMTP_FROM?.trim() ?? "");
+  if (required && !/^[^\s@]{1,64}@[^\s@]{1,189}$/u.test(value)) throw new Error("configuration_invalid");
+  return value;
+}
+
+function loadTrustedProxyCidrs(env: NodeJS.ProcessEnv, required: boolean): readonly string[] {
+  const raw = required ? requiredValue(env, "TRUSTED_PROXY_CIDRS") : (env.TRUSTED_PROXY_CIDRS?.trim() ?? "");
+  if (!raw) return [];
+  const values = raw.split(",").map((value) => value.trim());
+  if (values.length < 1 || values.length > 8 || new Set(values).size !== values.length) {
+    throw new Error("configuration_invalid");
+  }
+  for (const value of values) {
+    const match = /^([^/]+)\/(\d{1,3})$/u.exec(value);
+    if (!match) throw new Error("configuration_invalid");
+    const version = isIP(match[1]!);
+    const prefix = Number(match[2]);
+    if ((version === 4 && (prefix < 8 || prefix > 32))
+      || (version === 6 && (prefix < 32 || prefix > 128)) || version === 0) {
+      throw new Error("configuration_invalid");
+    }
+  }
+  return Object.freeze(values);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
   const nodeEnv = env.NODE_ENV?.trim();
   if (!nodeEnv || !allowedNodeEnvironments.has(nodeEnv)) {
@@ -214,12 +257,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       : (env.WEBSITE_ORIGIN ?? "http://localhost:5173"),
     databaseUrl: isProduction ? requiredValue(env, "DATABASE_URL") : (env.DATABASE_URL ?? ""),
     databaseCaCertPath: loadKeyFile(env, "DATABASE_CA_CERT_PATH", isProduction),
-    tokenPepper: isProduction ? requiredValue(env, "TOKEN_PEPPER") : (env.TOKEN_PEPPER ?? ""),
+    tokenPepper: loadTokenPepper(env, isProduction),
     cookieSecret: isProduction ? requiredValue(env, "COOKIE_SECRET") : (env.COOKIE_SECRET ?? ""),
     smtpUrl: isProduction ? requiredValue(env, "SMTP_URL") : (env.SMTP_URL ?? ""),
+    smtpFrom: loadSmtpFrom(env, isProduction),
     breachedPasswordApi: isProduction
       ? requiredValue(env, "BREACHED_PASSWORD_API")
       : (env.BREACHED_PASSWORD_API ?? ""),
+    termsVersion: loadTermsVersion(env, isProduction),
+    trustedProxyCidrs: loadTrustedProxyCidrs(env, isProduction),
     passwordHashing: loadPasswordHashing(env),
     bridge: loadBridgeConfig(env, isProduction),
   };

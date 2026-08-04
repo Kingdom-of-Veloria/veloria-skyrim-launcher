@@ -15,6 +15,7 @@ import { IoredisStore, type IoredisClientFactory } from "./redis/ioredis-store.j
 import { createPasswordService, type PasswordService } from "./security/passwords.js";
 import type { Mailer } from "./mail/mailer.js";
 import type { RegistrationRepository } from "./repositories/registration.js";
+import type { EmailOutboxRepository } from "./repositories/email-outbox.js";
 import type { BreachedPasswordClient } from "./security/breached-passwords.js";
 import {
   RegistrationService,
@@ -22,6 +23,8 @@ import {
 } from "./services/registration.js";
 import { registerRegistrationRoute } from "./routes/registration.js";
 import { registerVerificationRoutes } from "./routes/verification.js";
+import { RedisRegistrationRateLimiter } from "./services/registration-rate-limit.js";
+import { EmailOutboxDispatcher, EmailOutboxWorker } from "./mail/outbox.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -51,13 +54,18 @@ export interface BuildAppOptions {
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
   passwordService?: PasswordService;
+  trustedProxyCidrs?: readonly string[];
   accountApi?: {
     repository: RegistrationRepository;
+    outboxRepository: EmailOutboxRepository;
     mailer: Mailer;
     breachedPasswordClient: BreachedPasswordClient;
-    rateLimiter: RegistrationRateLimiter;
-    rateLimitSecret: string;
+    rateLimiter?: RegistrationRateLimiter;
+    tokenDigestKey: Uint8Array;
+    outboxEncryptionKey: Uint8Array;
+    rateLimitKey: Uint8Array;
     termsVersion: string;
+    outboxDispatchIntervalMs?: number;
   };
 }
 
@@ -176,9 +184,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(productionRedis ? { redis: productionRedis } : {}),
   });
   const passwordService = options.passwordService ?? createPasswordService();
-  const registrationService = options.accountApi
+  const registrationRateLimiter = options.accountApi?.rateLimiter
+    ?? (productionRedis ? new RedisRegistrationRateLimiter(productionRedis) : undefined);
+  if (options.accountApi && !registrationRateLimiter) throw new Error("account_dependencies_required");
+  const registrationService = options.accountApi && registrationRateLimiter
     ? new RegistrationService({
       ...options.accountApi,
+      rateLimiter: registrationRateLimiter,
       passwordService,
       clock: dependencies.clock,
       random: dependencies.random,
@@ -187,6 +199,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
 
   const app = Fastify({
     logger: options.mode !== "test",
+    trustProxy: options.trustedProxyCidrs ? [...options.trustedProxyCidrs] : false,
     ajv: { customOptions: { removeAdditional: false } },
   });
   app.decorate("bridgeDependencies", dependencies);
@@ -219,6 +232,24 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     if (registrationService) {
       await registerRegistrationRoute(app, registrationService);
       await registerVerificationRoutes(app, registrationService);
+      const accountApi = options.accountApi!;
+      const dispatcher = new EmailOutboxDispatcher({
+        repository: accountApi.outboxRepository,
+        mailer: accountApi.mailer,
+        encryptionKey: accountApi.outboxEncryptionKey,
+        clock: dependencies.clock,
+        random: dependencies.random,
+      });
+      const intervalMs = accountApi.outboxDispatchIntervalMs
+        ?? (options.mode === "production" ? 5_000 : undefined);
+      if (intervalMs !== undefined) {
+        if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 60_000) {
+          throw new Error("account_dependencies_required");
+        }
+        const worker = new EmailOutboxWorker({ dispatcher, intervalMs });
+        worker.start();
+        app.addHook("onClose", async () => { await worker.stop(); });
+      }
     }
     await options.registerRoutes?.(app);
     await app.ready();

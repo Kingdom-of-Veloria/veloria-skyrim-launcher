@@ -46,6 +46,7 @@ describe("unified account migrations", () => {
       "auth_audit",
       "schema_migrations",
       "skymp_servers",
+      "email_outbox",
     ]));
 
     const [migrations] = await database.pool.query<RowDataPacket[]>(
@@ -55,6 +56,7 @@ describe("unified account migrations", () => {
       { version: 1, name: "001_unified_accounts.sql" },
       { version: 2, name: "002_skymp_authority_bridge.sql" },
       { version: 3, name: "003_account_registration.sql" },
+      { version: 4, name: "004_email_outbox.sql" },
     ]);
 
     const [foreignKeys] = await database.pool.query<RowDataPacket[]>(`
@@ -86,6 +88,7 @@ describe("unified account migrations", () => {
 
     const expectedUuidColumns = [
       "accounts.id",
+      "email_outbox.id", "email_outbox.lease_owner",
       "email_verifications.id", "email_verifications.account_id",
       "password_resets.id", "password_resets.account_id",
       "web_sessions.id", "web_sessions.account_id",
@@ -167,6 +170,7 @@ describe("unified account migrations", () => {
         { version: 1, name: "001_unified_accounts.sql", checksum_length: 32 },
         { version: 2, name: "002_skymp_authority_bridge.sql", checksum_length: 32 },
         { version: 3, name: "003_account_registration.sql", checksum_length: 32 },
+        { version: 4, name: "004_email_outbox.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

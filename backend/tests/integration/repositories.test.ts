@@ -5,6 +5,7 @@ import { runMigrations } from "../../src/db/migrate.js";
 import { withTransaction } from "../../src/db/transaction.js";
 import { MySqlAccountRepository } from "../../src/repositories/accounts.js";
 import { MySqlRegistrationRepository } from "../../src/repositories/registration.js";
+import { MySqlEmailOutboxRepository, type NewEmailOutbox } from "../../src/repositories/email-outbox.js";
 import { MySqlSessionRepository } from "../../src/repositories/sessions.js";
 import { MySqlTicketRepository } from "../../src/repositories/tickets.js";
 import { startMariaDb, type TestMariaDb } from "../helpers/mariadb.js";
@@ -17,11 +18,24 @@ function binaryUuid(value: string): Buffer {
   return Buffer.from(value.replaceAll("-", ""), "hex");
 }
 
+function outbox(id: string, label: string, at: Date): NewEmailOutbox {
+  return {
+    id,
+    dedupeKey: digest(`outbox-${label}`),
+    nonce: digest(`nonce-${label}`).subarray(0, 12),
+    ciphertext: Buffer.from(`encrypted-${label}`, "utf8"),
+    tag: digest(`tag-${label}`).subarray(0, 16),
+    availableAt: at,
+    createdAt: at,
+  };
+}
+
 let database: TestMariaDb;
 let accounts: MySqlAccountRepository;
 let sessions: MySqlSessionRepository;
 let tickets: MySqlTicketRepository;
 let registrations: MySqlRegistrationRepository;
+let emailOutbox: MySqlEmailOutboxRepository;
 const accountId = "01987056-0000-7000-8000-000000000401";
 const createdAt = new Date("2026-08-03T02:00:00.000Z");
 
@@ -32,6 +46,7 @@ beforeAll(async () => {
   sessions = new MySqlSessionRepository(database.pool);
   tickets = new MySqlTicketRepository(database.pool);
   registrations = new MySqlRegistrationRepository(database.pool);
+  emailOutbox = new MySqlEmailOutboxRepository(database.pool);
   await withTransaction(database.pool, (transaction) => accounts.create({
     id: accountId,
     emailDisplay: "Player@One.Example",
@@ -52,10 +67,9 @@ afterAll(async () => {
 });
 
 describe("registration repository", () => {
-  it("commits the pending account and only the verification digest after delivery succeeds", async () => {
+  it("commits the pending account, verification digest, and encrypted outbox atomically", async () => {
     const token = "repository-registration-token";
     const registrationId = "01987056-0000-7000-8000-000000000430";
-    let delivered = false;
     await registrations.createPending({
       accountId: registrationId,
       emailDisplay: "Pending@example.test",
@@ -69,11 +83,12 @@ describe("registration repository", () => {
       tokenDigest: digest(token),
       verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
       createdAt,
-    }, async () => { delivered = true; });
-    expect(delivered).toBe(true);
+      outbox: outbox("01987056-0000-7000-8000-000000000431", "registration", createdAt),
+    });
     const [rows] = await database.pool.query<RowDataPacket[]>(
-      `SELECT a.terms_version, a.terms_accepted_at, v.token_digest
+      `SELECT a.terms_version, a.terms_accepted_at, v.token_digest, o.status AS outbox_status
        FROM accounts a JOIN email_verifications v ON v.account_id = a.id
+       JOIN email_outbox o ON o.id = v.id
        WHERE a.id = ?`,
       [binaryUuid(registrationId)],
     );
@@ -81,11 +96,12 @@ describe("registration repository", () => {
       terms_version: "seven-edicts-v1",
       terms_accepted_at: createdAt,
       token_digest: digest(token),
+      outbox_status: "pending",
     }]);
     expect(JSON.stringify(rows)).not.toContain(token);
   });
 
-  it("rolls back both account and token when delivery fails", async () => {
+  it("rolls back both account and token when the atomic outbox enqueue fails", async () => {
     const registrationId = "01987056-0000-7000-8000-000000000432";
     const failure = await registrations.createPending({
       accountId: registrationId,
@@ -100,9 +116,9 @@ describe("registration repository", () => {
       tokenDigest: digest("mail-failure-token"),
       verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
       createdAt,
-    }, async () => { throw new Error("private mail failure detail"); }).catch((error: unknown) => error);
-    expect(failure).toMatchObject({ code: "repository_unavailable" });
-    expect(JSON.stringify(failure)).not.toContain("private mail failure detail");
+      outbox: outbox("01987056-0000-7000-8000-000000000433", "registration", createdAt),
+    }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "repository_conflict" });
     const [rows] = await database.pool.query<RowDataPacket[]>(
       "SELECT id FROM accounts WHERE id = ?",
       [binaryUuid(registrationId)],
@@ -127,16 +143,21 @@ describe("registration repository", () => {
       tokenDigest: digest(oldToken),
       verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
       createdAt,
-    }, async () => {});
+      outbox: outbox("01987056-0000-7000-8000-000000000435", "old", createdAt),
+    });
     await expect(registrations.replaceForUnverifiedEmail(
       "replace@example.test",
-      {
+      () => ({
         id: "01987056-0000-7000-8000-000000000436",
         tokenDigest: digest(currentToken),
         expiresAt: new Date("2026-08-04T02:05:00.000Z"),
         createdAt: new Date("2026-08-03T02:05:00.000Z"),
-      },
-      async (email) => { expect(email).toBe("Replace@example.test"); },
+        outbox: outbox(
+          "01987056-0000-7000-8000-000000000436",
+          "current",
+          new Date("2026-08-03T02:05:00.000Z"),
+        ),
+      }),
     )).resolves.toBe("sent");
     await expect(registrations.consume(digest(oldToken), new Date("2026-08-03T02:10:00.000Z")))
       .resolves.toBe(false);
@@ -150,6 +171,31 @@ describe("registration repository", () => {
       [binaryUuid(registrationId)],
     );
     expect(account[0]?.email_verified_at).toEqual(new Date("2026-08-03T02:10:00.000Z"));
+  });
+
+  it("recovers an expired dispatcher lease and preserves a bounded attempt count", async () => {
+    await database.pool.execute("UPDATE email_outbox SET status = 'sent' WHERE status = 'pending'");
+    const item = outbox("01987056-0000-7000-8000-000000000437", "lease-recovery", createdAt);
+    await database.pool.execute(
+      `INSERT INTO email_outbox (id, dedupe_key, nonce, ciphertext, auth_tag, available_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [binaryUuid(item.id), item.dedupeKey, item.nonce, item.ciphertext, item.tag, item.availableAt, item.createdAt],
+    );
+    const firstOwner = "01987056-0000-7000-8000-000000000438";
+    const secondOwner = "01987056-0000-7000-8000-000000000439";
+    await expect(emailOutbox.claim(firstOwner, createdAt, new Date("2026-08-03T02:01:00.000Z")))
+      .resolves.toMatchObject({ id: item.id, attemptCount: 1, leaseOwner: firstOwner });
+    await expect(emailOutbox.claim(secondOwner, new Date("2026-08-03T02:00:30.000Z"),
+      new Date("2026-08-03T02:01:30.000Z"))).resolves.toBeNull();
+    await expect(emailOutbox.claim(secondOwner, new Date("2026-08-03T02:01:00.001Z"),
+      new Date("2026-08-03T02:02:00.001Z")))
+      .resolves.toMatchObject({ id: item.id, attemptCount: 2, leaseOwner: secondOwner });
+    await emailOutbox.markFailed(item.id, secondOwner, "delivery_failed", new Date("2026-08-03T02:03:00.000Z"));
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT status, attempt_count, last_error_code, lease_owner FROM email_outbox WHERE id = ?",
+      [binaryUuid(item.id)],
+    );
+    expect(rows).toEqual([{ status: "pending", attempt_count: 2, last_error_code: "delivery_failed", lease_owner: null }]);
   });
 });
 

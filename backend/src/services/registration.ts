@@ -1,11 +1,12 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type { BridgeClock, BridgeRandom } from "../bridge/types.js";
 import { normalizeCharacterName } from "../identity/normalize-character.js";
 import { normalizeEmail } from "../identity/normalize-email.js";
-import type { Mailer } from "../mail/mailer.js";
+import { encryptVerificationMail } from "../mail/outbox.js";
 import type { RegistrationRepository, VerificationIssue } from "../repositories/registration.js";
 import type { BreachedPasswordClient } from "../security/breached-passwords.js";
 import { checkBreachedPassword } from "../security/breached-passwords.js";
+import { verificationTokenDigest } from "../security/account-keys.js";
 import type { PasswordService } from "../security/passwords.js";
 
 const verificationLifetimeMs = 24 * 60 * 60 * 1_000;
@@ -20,7 +21,7 @@ export type RegistrationRateLimitRoute =
 export interface RegistrationRateLimitInput {
   readonly route: RegistrationRateLimitRoute;
   readonly sourceBucket: string;
-  readonly identityBucket?: string;
+  readonly identityBuckets?: readonly string[];
 }
 
 export interface RegistrationRateLimiter {
@@ -58,11 +59,12 @@ export interface RegisterAccountInput {
 
 interface RegistrationServiceDependencies {
   readonly repository: RegistrationRepository;
-  readonly mailer: Mailer;
   readonly passwordService: PasswordService;
   readonly breachedPasswordClient: BreachedPasswordClient;
   readonly rateLimiter: RegistrationRateLimiter;
-  readonly rateLimitSecret: string;
+  readonly tokenDigestKey: Uint8Array;
+  readonly outboxEncryptionKey: Uint8Array;
+  readonly rateLimitKey: Uint8Array;
   readonly termsVersion: string;
   readonly clock: BridgeClock;
   readonly random: BridgeRandom;
@@ -78,17 +80,14 @@ function repositoryCode(error: unknown): string | undefined {
     : undefined;
 }
 
-function sha256(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
-}
-
 export class RegistrationService {
   readonly #rateLimitKey: Buffer;
 
   constructor(private readonly dependencies: RegistrationServiceDependencies) {
-    const key = Buffer.from(dependencies.rateLimitSecret, "utf8");
-    if (key.byteLength < 32 || key.byteLength > 256) throw new Error("account_dependencies_required");
-    this.#rateLimitKey = key;
+    if (dependencies.tokenDigestKey.byteLength !== 32
+      || dependencies.outboxEncryptionKey.byteLength !== 32
+      || dependencies.rateLimitKey.byteLength !== 32) throw new Error("account_dependencies_required");
+    this.#rateLimitKey = Buffer.from(dependencies.rateLimitKey);
     if (!dependencies.termsVersion || dependencies.termsVersion.length > 64) {
       throw new Error("account_dependencies_required");
     }
@@ -117,7 +116,10 @@ export class RegistrationService {
       throw new AccountOperationError("password_invalid");
     }
 
-    await this.enforceRateLimit("register", input.source, `${utf8(email.normalized)}\0${utf8(character.normalized)}`);
+    await this.enforceRateLimit("register", input.source, [
+      utf8(email.normalized),
+      utf8(character.normalized),
+    ]);
 
     let breachResult: "safe" | "breached";
     try {
@@ -141,7 +143,21 @@ export class RegistrationService {
     if (tokenBytes.byteLength !== 32) throw new AccountOperationError("registration_unavailable");
     const token = tokenBytes.toString("base64url");
     tokenBytes.fill(0);
-    const tokenDigest = sha256(token);
+    const tokenDigest = verificationTokenDigest(token, this.dependencies.tokenDigestKey);
+    const nonce = Buffer.from(this.dependencies.random.bytes(12));
+    if (nonce.byteLength !== 12) throw new AccountOperationError("registration_unavailable");
+    const outbox = {
+      id: verificationId,
+      dedupeKey: createHmac("sha256", this.dependencies.outboxEncryptionKey)
+        .update("veloria:email-outbox-dedupe:v1\0", "utf8").update(tokenDigest).digest(),
+      ...encryptVerificationMail({
+        to: email.display,
+        link: `${verificationLinkPrefix}${token}`,
+        idempotencyKey: verificationId,
+      }, this.dependencies.outboxEncryptionKey, nonce),
+      availableAt: createdAt,
+      createdAt,
+    };
 
     try {
       await this.dependencies.repository.createPending({
@@ -157,10 +173,8 @@ export class RegistrationService {
         tokenDigest,
         verificationExpiresAt: new Date(createdAt.getTime() + verificationLifetimeMs),
         createdAt,
-      }, () => this.dependencies.mailer.sendVerification({
-        to: email.display,
-        link: `${verificationLinkPrefix}${token}`,
-      }));
+        outbox,
+      });
     } catch (error) {
       if (repositoryCode(error) === "repository_conflict") {
         throw new AccountOperationError("identity_unavailable");
@@ -182,7 +196,7 @@ export class RegistrationService {
     const allowed = await this.checkRateLimit(
       "verification_resend",
       source,
-      email ? utf8(email.normalized) : undefined,
+      email ? [utf8(email.normalized)] : [],
     );
     if (!allowed || !email) return;
 
@@ -191,20 +205,30 @@ export class RegistrationService {
     if (tokenBytes.byteLength !== 32) return;
     const token = tokenBytes.toString("base64url");
     tokenBytes.fill(0);
-    const tokenDigest = sha256(token);
-    const issue: VerificationIssue = {
-      id: this.dependencies.random.uuidV7(),
-      tokenDigest,
-      expiresAt: new Date(issuedAt.getTime() + verificationLifetimeMs),
-      createdAt: issuedAt,
-    };
+    const tokenDigest = verificationTokenDigest(token, this.dependencies.tokenDigestKey);
+    const verificationId = this.dependencies.random.uuidV7();
+    const nonce = Buffer.from(this.dependencies.random.bytes(12));
+    if (nonce.byteLength !== 12) return;
     try {
       await this.dependencies.repository.replaceForUnverifiedEmail(
         utf8(email.normalized),
-        issue,
-        (emailDisplay) => this.dependencies.mailer.sendVerification({
-          to: emailDisplay,
-          link: `${verificationLinkPrefix}${token}`,
+        (emailDisplay): VerificationIssue => ({
+          id: verificationId,
+          tokenDigest,
+          expiresAt: new Date(issuedAt.getTime() + verificationLifetimeMs),
+          createdAt: issuedAt,
+          outbox: {
+            id: verificationId,
+            dedupeKey: createHmac("sha256", this.dependencies.outboxEncryptionKey)
+              .update("veloria:email-outbox-dedupe:v1\0", "utf8").update(tokenDigest).digest(),
+            ...encryptVerificationMail({
+              to: emailDisplay,
+              link: `${verificationLinkPrefix}${token}`,
+              idempotencyKey: verificationId,
+            }, this.dependencies.outboxEncryptionKey, nonce),
+            availableAt: issuedAt,
+            createdAt: issuedAt,
+          },
         }),
       );
     } catch {
@@ -219,7 +243,7 @@ export class RegistrationService {
     if (typeof token !== "string" || !tokenPattern.test(token)) {
       throw new AccountOperationError("verification_token_invalid");
     }
-    const tokenDigest = sha256(token);
+    const tokenDigest = verificationTokenDigest(token, this.dependencies.tokenDigestKey);
     try {
       const consumed = await this.dependencies.repository.consume(tokenDigest, this.dependencies.clock.now());
       if (!consumed) throw new AccountOperationError("verification_token_invalid");
@@ -242,13 +266,13 @@ export class RegistrationService {
   private async checkRateLimit(
     route: RegistrationRateLimitRoute,
     source: string,
-    identity?: string,
+    identities: readonly string[] = [],
   ): Promise<boolean> {
     try {
       const result = await this.dependencies.rateLimiter.consume({
         route,
         sourceBucket: this.bucket("source", source),
-        ...(identity === undefined ? {} : { identityBucket: this.bucket("identity", identity) }),
+        identityBuckets: identities.map((identity) => this.bucket("identity", identity)),
       });
       return result === "allowed";
     } catch {
@@ -259,9 +283,9 @@ export class RegistrationService {
   private async enforceRateLimit(
     route: RegistrationRateLimitRoute,
     source: string,
-    identity?: string,
+    identities: readonly string[] = [],
   ): Promise<void> {
-    if (!await this.checkRateLimit(route, source, identity)) {
+    if (!await this.checkRateLimit(route, source, identities)) {
       throw new AccountOperationError("rate_limited");
     }
   }

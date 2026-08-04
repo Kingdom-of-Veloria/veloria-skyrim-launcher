@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import type { Mailer, VerificationMail } from "../src/mail/mailer.js";
@@ -10,11 +9,15 @@ import type {
 import type { RegistrationRateLimitInput, RegistrationRateLimiter } from "../src/services/registration.js";
 import { validatePassword, type PasswordService } from "../src/security/passwords.js";
 import type { BreachedPasswordClient } from "../src/security/breached-passwords.js";
+import { deriveAccountSecurityKeys, verificationTokenDigest } from "../src/security/account-keys.js";
+import { decryptVerificationMail } from "../src/mail/outbox.js";
+import type { ClaimedEmailOutbox, EmailOutboxRepository } from "../src/repositories/email-outbox.js";
 
 const now = new Date("2026-08-03T12:00:00.000Z");
+const keys = deriveAccountSecurityKeys("synthetic-token-pepper-that-is-at-least-thirty-two-bytes");
 
 function digest(value: string): Buffer {
-  return createHash("sha256").update(value, "utf8").digest();
+  return verificationTokenDigest(value, keys.verificationDigestKey);
 }
 
 async function* safeBody(): AsyncIterable<Uint8Array> {
@@ -68,18 +71,17 @@ class VerificationRepository implements RegistrationRepository {
     });
   }
 
-  async createPending(_input: PendingRegistration, _deliver: () => Promise<void>): Promise<void> {
+  async createPending(_input: PendingRegistration): Promise<void> {
     throw new Error("unused");
   }
 
   async replaceForUnverifiedEmail(
     emailNormalized: string,
-    issue: VerificationIssue,
-    deliver: (emailDisplay: string) => Promise<void>,
+    createIssue: (emailDisplay: string) => VerificationIssue,
   ): Promise<"sent" | "ineligible"> {
     const account = this.accounts.find((candidate) => candidate.emailNormalized === emailNormalized);
     if (!account || account.verifiedAt) return "ineligible";
-    await deliver(account.emailDisplay);
+    const issue = createIssue(account.emailDisplay);
     for (const existing of this.verifications) {
       if (existing.accountId === account.id && !existing.consumedAt) existing.consumedAt = issue.createdAt;
     }
@@ -99,6 +101,12 @@ class VerificationRepository implements RegistrationRepository {
     account.verifiedAt = consumedAt;
     return true;
   }
+}
+
+class MemoryOutboxRepository implements EmailOutboxRepository {
+  async claim(): Promise<ClaimedEmailOutbox | null> { return null; }
+  async markSent(): Promise<void> {}
+  async markFailed(): Promise<void> {}
 }
 
 class MemoryMailer implements Mailer {
@@ -137,10 +145,13 @@ async function testApp(overrides: {
     dependencies: { clock: { now: () => now } },
     accountApi: {
       repository,
+      outboxRepository: new MemoryOutboxRepository(),
       mailer,
       breachedPasswordClient: breachClient,
       rateLimiter,
-      rateLimitSecret: "synthetic-rate-limit-secret-with-32-bytes",
+      tokenDigestKey: keys.verificationDigestKey,
+      outboxEncryptionKey: keys.outboxEncryptionKey,
+      rateLimitKey: keys.rateLimitKey,
       termsVersion: "seven-edicts-v1",
     },
   });
@@ -175,9 +186,10 @@ describe("POST /auth/verification/resend", () => {
       expect(response.statusCode).toBe(202);
       expect(response.json()).toEqual(expected);
     }
-    expect(successful.mailer.sent).toHaveLength(1);
-    expect(successful.mailer.sent[0]?.to).toBe("Player@example.com");
-    expect(successful.mailer.sent[0]?.link).toMatch(
+    expect(successful.mailer.sent).toHaveLength(0);
+    const queued = decryptVerificationMail(repository.verifications.at(-1)!.outbox, keys.outboxEncryptionKey);
+    expect(queued.to).toBe("Player@example.com");
+    expect(queued.link).toMatch(
       /^https:\/\/kingdomsofveloria\.com\/account\/verify\?token=[A-Za-z0-9_-]{43}$/,
     );
     await successful.app.close();
@@ -194,7 +206,7 @@ describe("POST /auth/verification/resend", () => {
     await failing.app.close();
   });
 
-  it("invalidates the previous token only after the replacement mail succeeds", async () => {
+  it("atomically invalidates the previous token when the replacement mail is durably enqueued", async () => {
     const repository = new VerificationRepository();
     repository.seedAccount({
       id: "01987056-0000-7000-8000-000000000503",
@@ -202,11 +214,11 @@ describe("POST /auth/verification/resend", () => {
       emailNormalized: "player@example.com",
       verifiedAt: null,
     });
-    const { app, mailer } = await testApp({ repository });
+    const { app } = await testApp({ repository });
     await app.inject({ method: "POST", url: "/auth/verification/resend", payload: { email: "player@example.com" } });
     await app.inject({ method: "POST", url: "/auth/verification/resend", payload: { email: "player@example.com" } });
-    const first = tokenFromMail(mailer.sent[0]!);
-    const second = tokenFromMail(mailer.sent[1]!);
+    const first = tokenFromMail(decryptVerificationMail(repository.verifications[0]!.outbox, keys.outboxEncryptionKey));
+    const second = tokenFromMail(decryptVerificationMail(repository.verifications[1]!.outbox, keys.outboxEncryptionKey));
 
     const replaced = await app.inject({ method: "POST", url: "/auth/verification/consume", payload: { token: first } });
     const current = await app.inject({ method: "POST", url: "/auth/verification/consume", payload: { token: second } });

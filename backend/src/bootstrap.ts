@@ -5,6 +5,13 @@ import { buildApp, type BuildAppOptions } from "./app.js";
 import type { AppConfig } from "./config.js";
 import { createDatabasePool, type DatabasePoolConfig } from "./db/pool.js";
 import { createPasswordService } from "./security/passwords.js";
+import type { Mailer } from "./mail/mailer.js";
+import { createSmtpMailer } from "./mail/smtp-mailer.js";
+import type { BreachedPasswordClient } from "./security/breached-passwords.js";
+import { createFetchBreachedPasswordClient } from "./security/fetch-breached-password-client.js";
+import { deriveAccountSecurityKeys } from "./security/account-keys.js";
+import { MySqlRegistrationRepository } from "./repositories/registration.js";
+import { MySqlEmailOutboxRepository } from "./repositories/email-outbox.js";
 
 export class ServerBootstrapError extends Error {
   constructor() {
@@ -17,12 +24,16 @@ interface BootstrapDependencies {
   readUtf8File(filePath: string): Promise<string>;
   createDatabasePool(config: DatabasePoolConfig): Pool;
   buildApp(options: BuildAppOptions): Promise<FastifyInstance>;
+  createMailer?(smtpUrl: string, from: string): Mailer;
+  createBreachedPasswordClient?(endpoint: string): BreachedPasswordClient;
 }
 
 const productionDependencies: BootstrapDependencies = {
   readUtf8File: (filePath) => readFile(filePath, "utf8"),
   createDatabasePool,
   buildApp,
+  createMailer: createSmtpMailer,
+  createBreachedPasswordClient: createFetchBreachedPasswordClient,
 };
 
 async function composeConfiguredApp(
@@ -55,9 +66,24 @@ async function composeConfiguredApp(
       environment: "production",
       ca,
     });
+    const keys = deriveAccountSecurityKeys(config.tokenPepper);
+    const mailer = (dependencies.createMailer ?? createSmtpMailer)(config.smtpUrl, config.smtpFrom);
+    const breachedPasswordClient = (dependencies.createBreachedPasswordClient
+      ?? createFetchBreachedPasswordClient)(config.breachedPasswordApi);
     return await dependencies.buildApp({
       mode: "production",
       passwordService,
+      trustedProxyCidrs: config.trustedProxyCidrs,
+      accountApi: {
+        repository: new MySqlRegistrationRepository(pool),
+        outboxRepository: new MySqlEmailOutboxRepository(pool),
+        mailer,
+        breachedPasswordClient,
+        tokenDigestKey: keys.verificationDigestKey,
+        outboxEncryptionKey: keys.outboxEncryptionKey,
+        rateLimitKey: keys.rateLimitKey,
+        termsVersion: config.termsVersion,
+      },
       authoritativeSkyMpAuthentication: {
         databasePool: pool,
         serverKeysFile: config.bridge.serverKeysFile,

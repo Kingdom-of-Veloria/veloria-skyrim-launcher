@@ -1,0 +1,44 @@
+import { createHmac } from "node:crypto";
+
+export interface AccountSecurityKeys {
+  readonly verificationDigestKey: Buffer;
+  readonly outboxEncryptionKey: Buffer;
+  readonly rateLimitKey: Buffer;
+}
+
+const derivationPrefix = "veloria:account-key:v1\0";
+const verificationDigestPrefix = "veloria:verification-token:v1\0";
+
+function derive(pepper: Buffer, purpose: string): Buffer {
+  return createHmac("sha256", pepper)
+    .update(derivationPrefix, "utf8")
+    .update(purpose, "utf8")
+    .digest();
+}
+
+export function deriveAccountSecurityKeys(tokenPepper: string): AccountSecurityKeys {
+  const pepper = Buffer.from(tokenPepper, "utf8");
+  if (pepper.byteLength < 32 || pepper.byteLength > 256) {
+    pepper.fill(0);
+    throw new Error("account_key_configuration_invalid");
+  }
+  try {
+    return {
+      verificationDigestKey: derive(pepper, "verification-digest"),
+      outboxEncryptionKey: derive(pepper, "email-outbox-encryption"),
+      rateLimitKey: derive(pepper, "registration-rate-limit"),
+    };
+  } finally {
+    pepper.fill(0);
+  }
+}
+
+export function verificationTokenDigest(token: string, key: Uint8Array): Buffer {
+  if (typeof token !== "string" || !(key instanceof Uint8Array) || key.byteLength !== 32) {
+    throw new Error("account_key_configuration_invalid");
+  }
+  return createHmac("sha256", key)
+    .update(verificationDigestPrefix, "utf8")
+    .update(token, "utf8")
+    .digest();
+}

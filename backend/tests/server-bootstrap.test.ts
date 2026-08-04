@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Pool, PoolOptions } from "mysql2/promise";
 import { describe, expect, it } from "vitest";
 import { buildConfiguredAppForTest } from "../src/bootstrap.js";
+import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createDatabasePoolForTest, DatabaseConfigurationError } from "../src/db/pool.js";
 
@@ -17,10 +18,13 @@ function productionConfig() {
     WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
     DATABASE_URL: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
     DATABASE_CA_CERT_PATH: path.join(externalDirectory, "database-ca.pem"),
-    TOKEN_PEPPER: "synthetic-token-pepper",
+    TOKEN_PEPPER: "synthetic-token-pepper-that-is-at-least-thirty-two-bytes",
     COOKIE_SECRET: "synthetic-cookie-secret",
     SMTP_URL: "smtps://smtp.example.test",
+    SMTP_FROM: "no-reply@kingdomsofveloria.com",
     BREACHED_PASSWORD_API: "https://api.pwnedpasswords.com",
+    SEVEN_EDICTS_VERSION: "seven-edicts-v1",
+    TRUSTED_PROXY_CIDRS: "10.0.0.0/8",
     REDIS_URL: "rediss://cache.example.test:6380",
     SKYMP_SERVER_KEYS_FILE: path.join(externalDirectory, "server-keys.json"),
     SKYMP_CHANNEL_KEYS_FILE: path.join(externalDirectory, "channel-keys.json"),
@@ -33,6 +37,55 @@ function productionConfig() {
 }
 
 describe("production server bootstrap", () => {
+  it("binds all account dependencies and exposes every Task 4 route without production contact", async () => {
+    const config = productionConfig();
+    const pool = { end: async () => {} } as Pool;
+    const syntheticMailer = { sendVerification: async () => {} };
+    const syntheticBreachClient = {
+      endpoint: "https://breaches.example.test/range",
+      request: async () => { throw new Error("must not contact synthetic breach client at startup"); },
+    };
+    const app = await buildConfiguredAppForTest(config, {
+      readUtf8File: async () => "synthetic-ca",
+      createDatabasePool: () => pool,
+      createMailer: () => syntheticMailer,
+      createBreachedPasswordClient: () => syntheticBreachClient,
+      buildApp: async (options) => {
+        expect(options.accountApi).toEqual(expect.objectContaining({
+          repository: expect.any(Object),
+          outboxRepository: expect.any(Object),
+          mailer: syntheticMailer,
+          breachedPasswordClient: syntheticBreachClient,
+          termsVersion: "seven-edicts-v1",
+          tokenDigestKey: expect.any(Uint8Array),
+          outboxEncryptionKey: expect.any(Uint8Array),
+        }));
+        expect(options.trustedProxyCidrs).toEqual(["10.0.0.0/8"]);
+        return buildApp({
+          mode: "test",
+          passwordService: options.passwordService,
+          trustedProxyCidrs: options.trustedProxyCidrs,
+          accountApi: {
+            ...options.accountApi!,
+            rateLimiter: { consume: async () => "allowed" },
+            outboxDispatchIntervalMs: undefined,
+          },
+        });
+      },
+    });
+
+    for (const url of [
+      "/auth/register",
+      "/auth/verification/resend",
+      "/auth/verification/consume",
+    ]) {
+      const response = await app.inject({ method: "POST", url, payload: {} });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({ error: "request_invalid" });
+    }
+    await app.close();
+  });
+
   it("loads the external CA and constructs only the hardened production pool", async () => {
     const config = productionConfig();
     const syntheticCa = "-----BEGIN CERTIFICATE-----\nsynthetic-ca\n-----END CERTIFICATE-----";

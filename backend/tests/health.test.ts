@@ -34,6 +34,38 @@ describe("backend boundary", () => {
     ).toThrow("configuration_invalid");
   });
 
+  it.each([
+    ["short token pepper", { TOKEN_PEPPER: "short" }],
+    ["blank Seven Edicts version", { SEVEN_EDICTS_VERSION: " " }],
+    ["blank SMTP sender", { SMTP_FROM: " " }],
+    ["blank trusted proxies", { TRUSTED_PROXY_CIDRS: " " }],
+    ["blanket proxy trust", { TRUSTED_PROXY_CIDRS: "0.0.0.0/0" }],
+    ["malformed proxy CIDR", { TRUSTED_PROXY_CIDRS: "10.0.0.0/99" }],
+  ])("rejects production configuration with %s", (_label, override) => {
+    const valid = {
+      NODE_ENV: "production",
+      PORT: "3000",
+      PUBLIC_ORIGIN: "https://api.kingdomsofveloria.com",
+      WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
+      DATABASE_URL: "mysql://account-api:password@db.example.com/account_api",
+      DATABASE_CA_CERT_PATH: "C:\\external\\database-ca.pem",
+      TOKEN_PEPPER: "synthetic-token-pepper-that-is-at-least-thirty-two-bytes",
+      COOKIE_SECRET: "synthetic-cookie-secret",
+      SMTP_URL: "smtps://smtp.example.com",
+      SMTP_FROM: "no-reply@kingdomsofveloria.com",
+      BREACHED_PASSWORD_API: "https://api.pwnedpasswords.com",
+      SEVEN_EDICTS_VERSION: "seven-edicts-v1",
+      TRUSTED_PROXY_CIDRS: "10.0.0.0/8",
+      REDIS_URL: "rediss://cache.example.test:6380",
+      SKYMP_SERVER_KEYS_FILE: "C:\\external\\server-keys.json",
+      SKYMP_CHANNEL_KEYS_FILE: "C:\\external\\channel-keys.json",
+      SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
+      SKYMP_NONCE_TTL_SECONDS: "120",
+      ...override,
+    };
+    expect(() => loadConfig(valid)).toThrow("configuration_invalid");
+  });
+
   it("serves a dependency-neutral health response", async () => {
     const app = await buildApp({ mode: "test" });
     const response = await app.inject({ method: "GET", url: "/healthz" });

@@ -17,29 +17,32 @@ All RED runs used official Node `v22.23.2`.
 - Focused route/service RED: `tests/registration.test.ts` and `tests/verification.test.ts` ran as 2 failing files / 16 failing tests. The expected failure was that all three Task 4 routes returned `404` before route wiring existed.
 - Repository/schema RED: the focused integration run failed because `src/repositories/registration.ts` and migration `003_account_registration.sql` did not exist yet.
 - Full-suite regression RED after the additive terms schema: two SkyMP bridge schema fixtures failed because they had not supplied the newly required terms fields. The fixture was updated without changing bridge production behavior.
+- Review-fix RED: the production bootstrap route test failed with a generic startup error because no account dependencies were composed; proxy attribution kept the trusted proxy address instead of the forwarded client; six unsafe configuration cases were accepted; and the new account-security/outbox suites failed because their production modules did not exist.
 
 ## GREEN implementation
 
 - Exact JSON-only TypeBox bodies reject unsupported fields, unsupported media types, and route-specific oversized bodies.
 - Registration normalizes email and character identity, enforces the configured Seven Edicts version, validates and hashes the password through the startup-bound password service, and fails closed through the existing k-anonymity breach checker with an injected client.
 - Duplicate normalized email and character identities share `identity_unavailable`.
-- Verification tokens use 32 random bytes and only SHA-256 digests cross the repository boundary or reach MariaDB.
-- The only mail content is the injected `Mailer.sendVerification` call with `https://kingdomsofveloria.com/account/verify?token=<token>`.
-- Registration mail delivery participates in the account/token transaction. A delivery failure rolls back both rows, so a failed response leaves neither an undisclosed usable account nor a live token.
-- Resend locks the unverified account, invalidates prior unconsumed tokens, inserts the replacement digest, and delivers inside one transaction. Delivery failure rolls back replacement and preserves the prior valid token.
+- Verification tokens use 32 random bytes. A dedicated key derived from `TOKEN_PEPPER` produces domain-separated HMAC-SHA-256 digests for issue, resend, and consume; raw SHA-256 does not match stored values.
+- Registration and resend atomically persist the account/token mutation and an AES-256-GCM encrypted mail payload in `email_outbox`. No SMTP or other network operation runs inside a database transaction.
+- The bounded single-flight dispatcher claims one ready row with an expiring lease, sends after commit with a stable Message-ID/idempotency key, marks success, retries with bounded exponential delay and sanitized error codes, recovers expired leases, and dead-letters after ten attempts. Shutdown cancels future ticks, awaits active delivery, and closes the SMTP pool.
+- Resend locks the unverified account, invalidates prior unconsumed tokens, inserts the replacement digest, and enqueues its encrypted mail in the same transaction. Eligible, missing, malformed, verified, enqueue-failure, and eventual delivery states retain the same generic accepted response.
 - Consume uses account-first lock ordering, then atomically consumes one current unexpired digest and sets `email_verified_at`. Replacement, expiry, malformed input, reuse, and concurrent losing calls share `verification_token_invalid`.
-- Route-specific protection receives only HMAC-SHA-256 source/identity buckets. Registration and consume return bounded limit errors; resend remains generic when limited. Limiter unavailability fails closed.
+- Route-specific protection receives only HMAC-SHA-256 buckets. Registration atomically consumes independent source, normalized-email, and normalized-character buckets in Redis, so varying one identity cannot evade the other. Limiter unavailability fails closed.
 - Migration `003_account_registration.sql` adds required `terms_version` and `terms_accepted_at` fields without rewriting prior migration checksums.
+- Migration `004_email_outbox.sql` adds the durable delivery queue with encrypted payload fields, dedupe uniqueness, dispatch ordering, leases, bounded attempts, and recovery state.
+- Production bootstrap now constructs the MySQL registration/outbox repositories, bounded Nodemailer SMTP adapter, bounded injected fetch breach-range client, derived account keys, Redis limiter, configured Seven Edicts version, and validated trusted-proxy CIDRs. All three routes are present in a synthetic bootstrap test without production contact.
 
 ## Verification evidence
 
 The database runs were against a disposable localhost MariaDB `11.4.12` extracted from MariaDB's official Windows archive. Its ZIP SHA-256 matched the published checksum. No production mail, breach, API, or database service was contacted.
 
-- Focused Task 4: 2 files passed, 16 tests passed.
-- Schema/repository integration: 2 files passed, 18 tests passed, including mail rollback, digest-only storage, replacement invalidation, and concurrent single-use consumption.
-- Complete backend suite: 18 files passed, 291 tests passed.
-- TypeScript build: `tsc -p tsconfig.json` exited 0 under Node 22 through pnpm 11.9.0.
-- Final `git diff --check`: passed before staging; the staged patch check also passed before commit.
+- Focused review-fix suite: 7 files passed, 46 tests passed.
+- Schema/repository integration: 3 files passed, 24 tests passed, including atomic outbox commit/rollback, expired-lease recovery, replacement invalidation, and concurrent single-use consumption.
+- Complete backend suite: 21 files passed, 315 tests passed.
+- TypeScript build: `tsc -p tsconfig.json` exited 0 under official Node 22.23.2.
+- Final `git diff --check`: passed after the full suite and build.
 
 ## Security self-review
 
@@ -47,4 +50,7 @@ The database runs were against a disposable localhost MariaDB `11.4.12` extracte
 - Public responses and default request logs do not include request bodies, passwords, hashes, raw tokens, repository rows, or dependency exception details.
 - Resend behavior does not disclose account existence, verification state, mail success, or repository availability.
 - Raw verification tokens exist only long enough to construct the fixed mail link; digests and password buffers are cleared where owned after use.
-- Production account routes remain dependency-injected: this task defines no production SMTP or breach-network contact and uses only synthetic clients in tests.
+- Outbox persistence contains no plaintext recipient or raw token. Payload authentication failure and SMTP exceptions cross boundaries only as fixed error codes.
+- Resend derives the destination only from the stored email display under the account lock; caller-supplied casing cannot override the delivery target.
+- Production startup fails closed when the token pepper, SMTP sender, Seven Edicts version, or trusted proxy CIDRs are missing or unsafe. Blanket proxy trust is rejected, and forwarded-address spoofing tests cover trusted and untrusted peers plus leftmost-header injection.
+- Production account routes retain dependency seams for tests; all verification uses synthetic clients and no production SMTP, breach, Redis, API, or database service was contacted.

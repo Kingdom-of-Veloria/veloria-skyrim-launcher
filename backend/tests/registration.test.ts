@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import type { Mailer, VerificationMail } from "../src/mail/mailer.js";
+import { decryptVerificationMail } from "../src/mail/outbox.js";
+import { deriveAccountSecurityKeys, verificationTokenDigest } from "../src/security/account-keys.js";
+import type { EmailOutboxRepository, ClaimedEmailOutbox } from "../src/repositories/email-outbox.js";
 import type {
   PendingRegistration,
   RegistrationRepository,
@@ -17,6 +20,7 @@ import type {
 
 const validPassword = "correct horse citadel 47";
 const now = new Date("2026-08-03T12:00:00.000Z");
+const keys = deriveAccountSecurityKeys("synthetic-token-pepper-that-is-at-least-thirty-two-bytes");
 
 function digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -49,7 +53,7 @@ class MemoryRegistrationRepository implements RegistrationRepository {
   readonly accounts: PendingRegistration[] = [];
   readonly verifications: Array<VerificationIssue & { accountId: string }> = [];
 
-  async createPending(input: PendingRegistration, deliver: () => Promise<void>): Promise<void> {
+  async createPending(input: PendingRegistration): Promise<void> {
     if (this.accounts.some((account) =>
       account.emailNormalized === input.emailNormalized ||
       account.characterNameNormalized === input.characterNameNormalized)) {
@@ -57,7 +61,6 @@ class MemoryRegistrationRepository implements RegistrationRepository {
       conflict.code = "repository_conflict";
       throw conflict;
     }
-    await deliver();
     this.accounts.push(structuredClone(input));
     this.verifications.push({
       id: input.verificationId,
@@ -75,6 +78,12 @@ class MemoryRegistrationRepository implements RegistrationRepository {
   async consume(): Promise<boolean> {
     return false;
   }
+}
+
+class MemoryOutboxRepository implements EmailOutboxRepository {
+  async claim(): Promise<ClaimedEmailOutbox | null> { return null; }
+  async markSent(): Promise<void> {}
+  async markFailed(): Promise<void> {}
 }
 
 class MemoryMailer implements Mailer {
@@ -114,10 +123,13 @@ async function testApp(overrides: {
     dependencies: { clock: { now: () => now } },
     accountApi: {
       repository,
+      outboxRepository: new MemoryOutboxRepository(),
       mailer,
       breachedPasswordClient: overrides.breachClient ?? safeBreachClient(),
       rateLimiter,
-      rateLimitSecret: "synthetic-rate-limit-secret-with-32-bytes",
+      tokenDigestKey: keys.verificationDigestKey,
+      outboxEncryptionKey: keys.outboxEncryptionKey,
+      rateLimitKey: keys.rateLimitKey,
       termsVersion: "seven-edicts-v1",
     },
   });
@@ -153,18 +165,23 @@ describe("POST /auth/register", () => {
     });
     expect(repository.verifications).toHaveLength(1);
     expect(repository.verifications[0]?.tokenDigest).toHaveLength(32);
-    expect(mailer.sent).toHaveLength(1);
-    expect(mailer.sent[0]?.to).toBe("Player@example.com");
-    expect(mailer.sent[0]?.link).toMatch(
+    expect(mailer.sent).toHaveLength(0);
+    const queuedMail = decryptVerificationMail(repository.accounts[0]!.outbox, keys.outboxEncryptionKey);
+    expect(queuedMail.to).toBe("Player@example.com");
+    expect(queuedMail.link).toMatch(
       /^https:\/\/kingdomsofveloria\.com\/account\/verify\?token=[A-Za-z0-9_-]{43}$/,
     );
-    const token = new URL(mailer.sent[0]!.link).searchParams.get("token")!;
-    expect(repository.verifications[0]?.tokenDigest).toEqual(digest(token));
+    const token = new URL(queuedMail.link).searchParams.get("token")!;
+    expect(repository.verifications[0]?.tokenDigest).toEqual(verificationTokenDigest(token, keys.verificationDigestKey));
+    expect(repository.verifications[0]?.tokenDigest).not.toEqual(digest(token));
     expect(JSON.stringify({ response: response.json(), mail: mailer.sent, stored: repository.accounts }))
       .not.toContain(validPassword);
     expect(rateLimiter.inputs).toEqual([expect.objectContaining({ route: "register" })]);
     expect(rateLimiter.inputs[0]?.sourceBucket).toMatch(/^[0-9a-f]{64}$/);
-    expect(rateLimiter.inputs[0]?.identityBucket).toMatch(/^[0-9a-f]{64}$/);
+    expect(rateLimiter.inputs[0]?.identityBuckets).toHaveLength(2);
+    expect(rateLimiter.inputs[0]?.identityBuckets).toEqual([
+      expect.stringMatching(/^[0-9a-f]{64}$/), expect.stringMatching(/^[0-9a-f]{64}$/),
+    ]);
     expect(JSON.stringify(rateLimiter.inputs)).not.toContain("127.0.0.1");
     expect(JSON.stringify(rateLimiter.inputs)).not.toContain("player@example.com");
     await app.close();
@@ -266,17 +283,18 @@ describe("POST /auth/register", () => {
     await breached.app.close();
   });
 
-  it("rolls back the pending account and live token when mail delivery fails", async () => {
+  it("accepts after durable enqueue without contacting SMTP in the request transaction", async () => {
     const mailer = new MemoryMailer();
     mailer.failure = new Error(`private smtp detail ${validPassword}`);
     const { app, repository } = await testApp({ mailer });
     const response = await app.inject({ method: "POST", url: "/auth/register", payload: validPayload() });
 
-    expect(response.statusCode).toBe(503);
-    expect(response.json()).toEqual({ error: "registration_unavailable" });
+    expect(response.statusCode).toBe(202);
+    expect(response.json()).toEqual({ status: "verification_required" });
     expect(response.body).not.toContain(validPassword);
-    expect(repository.accounts).toHaveLength(0);
-    expect(repository.verifications).toHaveLength(0);
+    expect(repository.accounts).toHaveLength(1);
+    expect(repository.verifications).toHaveLength(1);
+    expect(mailer.sent).toHaveLength(0);
     await app.close();
   });
 
@@ -302,5 +320,26 @@ describe("POST /auth/register", () => {
     expect(unavailableResponse.json()).toEqual({ error: "protection_unavailable" });
     expect(unavailableApp.repository.accounts).toHaveLength(0);
     await unavailableApp.app.close();
+  });
+
+  it("keeps email and character buckets independent so varying either identity cannot evade its limit", async () => {
+    const { app, rateLimiter } = await testApp();
+    await app.inject({ method: "POST", url: "/auth/register", payload: validPayload() });
+    await app.inject({
+      method: "POST", url: "/auth/register",
+      payload: { ...validPayload(), characterName: "Another Hero" },
+    });
+    await app.inject({
+      method: "POST", url: "/auth/register",
+      payload: { ...validPayload(), email: "another@example.com" },
+    });
+
+    const [first, sameEmail, sameCharacter] = rateLimiter.inputs.map((input) => input.identityBuckets!);
+    expect(first).toHaveLength(2);
+    expect(sameEmail?.[0]).toBe(first?.[0]);
+    expect(sameEmail?.[1]).not.toBe(first?.[1]);
+    expect(sameCharacter?.[0]).not.toBe(first?.[0]);
+    expect(sameCharacter?.[1]).toBe(first?.[1]);
+    await app.close();
   });
 });

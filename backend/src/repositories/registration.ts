@@ -1,6 +1,7 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { withTransaction } from "../db/transaction.js";
 import { MySqlAccountRepository } from "./accounts.js";
+import type { NewEmailOutbox } from "./email-outbox.js";
 import {
   dateValue,
   invalidRepositoryValue,
@@ -14,6 +15,7 @@ export interface VerificationIssue {
   readonly tokenDigest: Uint8Array;
   readonly expiresAt: Date;
   readonly createdAt: Date;
+  readonly outbox: NewEmailOutbox;
 }
 
 export interface PendingRegistration {
@@ -29,14 +31,14 @@ export interface PendingRegistration {
   readonly tokenDigest: Uint8Array;
   readonly verificationExpiresAt: Date;
   readonly createdAt: Date;
+  readonly outbox: NewEmailOutbox;
 }
 
 export interface RegistrationRepository {
-  createPending(input: PendingRegistration, deliver: () => Promise<void>): Promise<void>;
+  createPending(input: PendingRegistration): Promise<void>;
   replaceForUnverifiedEmail(
     emailNormalized: string,
-    issue: VerificationIssue,
-    deliver: (emailDisplay: string) => Promise<void>,
+    createIssue: (emailDisplay: string) => VerificationIssue,
   ): Promise<"sent" | "ineligible">;
   consume(tokenDigest: Uint8Array, consumedAt: Date): Promise<boolean>;
 }
@@ -58,7 +60,7 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
     this.#accounts = new MySqlAccountRepository(pool);
   }
 
-  async createPending(input: PendingRegistration, deliver: () => Promise<void>): Promise<void> {
+  async createPending(input: PendingRegistration): Promise<void> {
     await repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
       await this.#accounts.create({
         id: input.accountId,
@@ -85,16 +87,13 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
           input.createdAt,
         ],
       );
-      // Delivery participates in the transaction: failure rolls back both rows,
-      // so a failed response cannot leave a usable undisclosed account or token.
-      await deliver();
+      await insertOutbox(transaction, input.outbox);
     }));
   }
 
   async replaceForUnverifiedEmail(
     emailNormalized: string,
-    issue: VerificationIssue,
-    deliver: (emailDisplay: string) => Promise<void>,
+    createIssue: (emailDisplay: string) => VerificationIssue,
   ): Promise<"sent" | "ineligible"> {
     return repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
       const [accounts] = await transaction.execute<RowDataPacket[]>(
@@ -106,6 +105,7 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
       if (!account || account.email_verified_at !== null || typeof account.email_display !== "string") {
         return "ineligible";
       }
+      const issue = createIssue(account.email_display);
       await transaction.execute(
         `UPDATE email_verifications SET consumed_at = ?
          WHERE account_id = ? AND consumed_at IS NULL`,
@@ -123,8 +123,7 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
           issue.createdAt,
         ],
       );
-      // A failed resend rolls back replacement, preserving the prior valid token.
-      await deliver(account.email_display);
+      await insertOutbox(transaction, issue.outbox);
       return "sent";
     }));
   }
@@ -171,4 +170,21 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
       return true;
     }));
   }
+}
+
+async function insertOutbox(
+  transaction: import("mysql2/promise").PoolConnection,
+  outbox: NewEmailOutbox,
+): Promise<void> {
+  if (outbox.dedupeKey.byteLength !== 32 || outbox.nonce.byteLength !== 12
+    || outbox.tag.byteLength !== 16 || outbox.ciphertext.byteLength < 1 || outbox.ciphertext.byteLength > 2_048) {
+    return invalidRepositoryValue();
+  }
+  await transaction.execute(
+    `INSERT INTO email_outbox (
+      id, dedupe_key, nonce, ciphertext, auth_tag, available_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [uuidBytes(outbox.id), outbox.dedupeKey, outbox.nonce, outbox.ciphertext,
+      outbox.tag, outbox.availableAt, outbox.createdAt],
+  );
 }
