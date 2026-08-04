@@ -1,0 +1,265 @@
+import { Type, type Static } from "@sinclair/typebox";
+import { Value } from "@sinclair/typebox/value";
+import type { BridgeClock } from "../types.js";
+import type {
+  BridgeChannelCredentialService,
+  BridgeEnvironment,
+  ChannelScope,
+} from "../security/channel-credentials.js";
+import { AuthoritativeEventV1Schema, type AuthoritativeEventV1 } from "./event-contract.js";
+import type { AcknowledgementService } from "./acknowledge.js";
+import type { ReplayService } from "./replay.js";
+import type { ClaimedAuthoritativeEvent } from "./claim-events.js";
+
+const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+const sequencePattern = "^[1-9][0-9]{0,19}$";
+const isoPattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$";
+
+export const EventFrameV1Schema = Type.Object({
+  type: Type.Literal("event"),
+  version: Type.Literal(1),
+  event: AuthoritativeEventV1Schema,
+}, { additionalProperties: false });
+
+export const AckFrameV1Schema = Type.Object({
+  type: Type.Literal("ack"),
+  version: Type.Literal(1),
+  streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  sequence: Type.String({ minLength: 1, maxLength: 20, pattern: sequencePattern }),
+}, { additionalProperties: false });
+
+export const ReplayRequestFrameV1Schema = Type.Object({
+  type: Type.Literal("replay_request"),
+  version: Type.Literal(1),
+  streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  expectedSequence: Type.String({ minLength: 1, maxLength: 20, pattern: sequencePattern }),
+}, { additionalProperties: false });
+
+export const HeartbeatFrameV1Schema = Type.Object({
+  type: Type.Literal("heartbeat"),
+  version: Type.Literal(1),
+  sentAt: Type.String({ minLength: 24, maxLength: 24, pattern: isoPattern }),
+}, { additionalProperties: false });
+
+export const ErrorFrameV1Schema = Type.Object({
+  type: Type.Literal("error"),
+  version: Type.Literal(1),
+  code: Type.Union([
+    Type.Literal("frame_invalid"),
+    Type.Literal("acknowledgement_invalid"),
+    Type.Literal("replay_denied"),
+    Type.Literal("replay_gap"),
+    Type.Literal("temporarily_unavailable"),
+  ]),
+}, { additionalProperties: false });
+
+export type EventFrameV1 = Static<typeof EventFrameV1Schema>;
+export type AckFrameV1 = Static<typeof AckFrameV1Schema>;
+export type ReplayRequestFrameV1 = Static<typeof ReplayRequestFrameV1Schema>;
+export type HeartbeatFrameV1 = Static<typeof HeartbeatFrameV1Schema>;
+export type ErrorFrameV1 = Static<typeof ErrorFrameV1Schema>;
+
+export class ChannelSessionError extends Error {
+  constructor(readonly code: "channel_denied" | "channel_limit_reached") {
+    super(code);
+    this.name = "ChannelSessionError";
+  }
+}
+
+export interface ActiveChannelLease {
+  readonly serverId: string;
+  close(): void;
+}
+
+export class ActiveChannelRegistry {
+  readonly #counts = new Map<string, number>();
+
+  constructor(private readonly maximumPerServer = 1) {
+    if (!Number.isSafeInteger(maximumPerServer) || maximumPerServer < 1 || maximumPerServer > 16) {
+      throw new ChannelSessionError("channel_limit_reached");
+    }
+  }
+
+  open(serverId: string): ActiveChannelLease {
+    const count = this.#counts.get(serverId) ?? 0;
+    if (count >= this.maximumPerServer) throw new ChannelSessionError("channel_limit_reached");
+    this.#counts.set(serverId, count + 1);
+    let active = true;
+    return Object.freeze({
+      serverId,
+      close: () => {
+        if (!active) return;
+        active = false;
+        const current = this.#counts.get(serverId) ?? 1;
+        if (current <= 1) this.#counts.delete(serverId);
+        else this.#counts.set(serverId, current - 1);
+      },
+    });
+  }
+}
+
+export function isSecureBridgeTransport(
+  mode: BridgeEnvironment,
+  transport: { encrypted: boolean; forwardedProto?: string; trustedProxy?: boolean },
+): boolean {
+  if (mode !== "production") return true;
+  if (transport.encrypted) return true;
+  return transport.trustedProxy === true && transport.forwardedProto === "https";
+}
+
+export async function authorizeChannelUpgrade(input: {
+  authorization: string | undefined;
+  requestTarget: string;
+  serverId: string;
+  environment: BridgeEnvironment;
+  credentials: Pick<BridgeChannelCredentialService, "consume">;
+  registry: ActiveChannelRegistry;
+}): Promise<{
+  serverId: string;
+  environment: BridgeEnvironment;
+  scopes: readonly ChannelScope[];
+  lease: ActiveChannelLease;
+}> {
+  if (input.requestTarget !== "/internal/skymp/v1/events/socket") {
+    throw new ChannelSessionError("channel_denied");
+  }
+  const match = /^BridgeChannel ([A-Za-z0-9_-]{43})$/u.exec(input.authorization ?? "");
+  if (!match) throw new ChannelSessionError("channel_denied");
+  const authenticated = await input.credentials.consume({
+    credential: match[1] as string,
+    serverId: input.serverId,
+    environment: input.environment,
+  });
+  const lease = input.registry.open(authenticated.serverId);
+  return { ...authenticated, lease };
+}
+
+function safeErrorCode(error: unknown): ErrorFrameV1["code"] {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? (error as { code?: unknown }).code : undefined;
+  if (code === "acknowledgement_invalid" || code === "replay_denied" || code === "replay_gap") return code;
+  return "temporarily_unavailable";
+}
+
+export class EventChannelSession {
+  readonly #deliveredThrough = new Map<string, bigint>();
+  readonly #pendingClaims = new Map<string, ClaimedAuthoritativeEvent>();
+  #closed = false;
+
+  constructor(private readonly dependencies: {
+    serverId: string;
+    acknowledgements: AcknowledgementService;
+    replay: ReplayService;
+    send(frame: string): void | Promise<void>;
+    clock: BridgeClock;
+  }) {}
+
+  async heartbeat(): Promise<void> {
+    await this.send({ type: "heartbeat", version: 1, sentAt: this.dependencies.clock.now().toISOString() });
+  }
+
+  async resume(): Promise<void> {
+    try {
+      for (const page of await this.dependencies.replay.resume(this.dependencies.serverId)) {
+        await this.sendEvents(page.events);
+      }
+    } catch (error) {
+      await this.sendError(safeErrorCode(error));
+    }
+  }
+
+  async receive(value: string | Uint8Array): Promise<void> {
+    let frame: unknown;
+    try {
+      const bytes = typeof value === "string" ? Buffer.byteLength(value, "utf8") : value.byteLength;
+      if (bytes > 65_536) throw new Error();
+      frame = JSON.parse(typeof value === "string" ? value : Buffer.from(value).toString("utf8")) as unknown;
+    } catch {
+      await this.sendError("frame_invalid");
+      return;
+    }
+    if (Value.Check(AckFrameV1Schema, frame)) {
+      const through = this.#deliveredThrough.get(frame.streamId);
+      if (through === undefined) {
+        await this.sendError("acknowledgement_invalid");
+        return;
+      }
+      try {
+        const acknowledgedSequence = BigInt(frame.sequence);
+        const claims = [...this.#pendingClaims.values()].filter((claim) =>
+          claim.event.streamId === frame.streamId && BigInt(claim.event.sequence) <= acknowledgedSequence,
+        );
+        await this.dependencies.acknowledgements.acknowledge({
+          serverId: this.dependencies.serverId,
+          streamId: frame.streamId,
+          sequence: frame.sequence,
+          deliveredThrough: through.toString(),
+          updatedAt: this.dependencies.clock.now(),
+          claims,
+        });
+        for (const claim of claims) this.#pendingClaims.delete(claim.event.eventId);
+      } catch (error) {
+        await this.sendError(safeErrorCode(error));
+      }
+      return;
+    }
+    if (Value.Check(ReplayRequestFrameV1Schema, frame)) {
+      try {
+        await this.sendEvents(await this.dependencies.replay.loadPage({
+          serverId: this.dependencies.serverId,
+          streamId: frame.streamId,
+          expectedSequence: frame.expectedSequence,
+          limit: 100,
+        }));
+      } catch (error) {
+        await this.sendError(safeErrorCode(error));
+      }
+      return;
+    }
+    if (Value.Check(HeartbeatFrameV1Schema, frame)) {
+      await this.heartbeat();
+      return;
+    }
+    await this.sendError("frame_invalid");
+  }
+
+  async deliver(events: readonly AuthoritativeEventV1[]): Promise<void> {
+    await this.sendEvents(events);
+  }
+
+  async deliverClaimed(claims: readonly ClaimedAuthoritativeEvent[]): Promise<void> {
+    for (const claim of claims) {
+      this.#pendingClaims.set(claim.event.eventId, claim);
+      await this.sendEvents([claim.event]);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const claims = [...this.#pendingClaims.values()];
+    this.#pendingClaims.clear();
+    await this.dependencies.acknowledgements.release(claims);
+  }
+
+  private async sendEvents(events: readonly AuthoritativeEventV1[]): Promise<void> {
+    for (const event of events) {
+      const sequence = BigInt(event.sequence);
+      const previous = this.#deliveredThrough.get(event.streamId);
+      if (previous !== undefined && sequence > previous + 1n) {
+        await this.sendError("replay_gap");
+        return;
+      }
+      await this.send({ type: "event", version: 1, event });
+      if (previous === undefined || sequence > previous) this.#deliveredThrough.set(event.streamId, sequence);
+    }
+  }
+
+  private async sendError(code: ErrorFrameV1["code"]): Promise<void> {
+    await this.send({ type: "error", version: 1, code });
+  }
+
+  private async send(frame: EventFrameV1 | HeartbeatFrameV1 | ErrorFrameV1): Promise<void> {
+    await this.dependencies.send(JSON.stringify(frame));
+  }
+}

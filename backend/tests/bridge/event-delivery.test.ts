@@ -1,0 +1,182 @@
+import { describe, expect, it } from "vitest";
+import {
+  AcknowledgementError,
+  AcknowledgementService,
+  type AcknowledgementRepository,
+} from "../../src/bridge/events/acknowledge.js";
+import { EventChannelSession } from "../../src/bridge/events/channel-session.js";
+import { ReplayError, ReplayService, type ReplayRepository } from "../../src/bridge/events/replay.js";
+import type { AuthoritativeEventV1 } from "../../src/bridge/events/event-contract.js";
+import type { ClaimedAuthoritativeEvent } from "../../src/bridge/events/claim-events.js";
+
+const serverId = "01989c70-0000-7000-8000-000000000001";
+const streamId = "01989c70-0000-7000-8000-000000000101";
+
+function event(sequence: number): AuthoritativeEventV1 {
+  return {
+    eventId: `01989c70-0000-7000-8000-${String(sequence).padStart(12, "0")}`,
+    streamId,
+    sequence: String(sequence),
+    schemaVersion: 1,
+    eventType: "bridge.observation.accepted.v1",
+    createdAt: `2026-08-04T12:00:0${sequence}.000Z`,
+    payload: {
+      version: 1,
+      actionType: "bridge.observation.v1",
+      aggregateVersion: String(sequence),
+      bindingId: "01989c70-0000-7000-8000-000000000201",
+      characterId: "01989c70-0000-7000-8000-000000000301",
+      observationKind: "presence",
+    },
+    payloadSha256: "a".repeat(64),
+    keyVersion: "channel-v1",
+    mac: Buffer.alloc(32, sequence).toString("base64url"),
+  };
+}
+
+class MemoryAcks implements AcknowledgementRepository {
+  cursor = 0n;
+  writes: bigint[] = [];
+  completed: string[] = [];
+  released: string[] = [];
+  async getCursor(): Promise<bigint> { return this.cursor; }
+  async advanceCursor(input: { acknowledgedSequence: bigint; claims?: readonly ClaimedAuthoritativeEvent[] }): Promise<void> {
+    this.cursor = this.cursor > input.acknowledgedSequence ? this.cursor : input.acknowledgedSequence;
+    this.writes.push(input.acknowledgedSequence);
+    this.completed.push(...(input.claims ?? []).map((claim) => claim.event.eventId));
+  }
+  async releaseClaims(input: { claims: readonly ClaimedAuthoritativeEvent[] }): Promise<void> {
+    this.released.push(...input.claims.map((claim) => claim.event.eventId));
+  }
+}
+
+function claim(sequence: number): ClaimedAuthoritativeEvent {
+  return {
+    event: event(sequence),
+    leaseOwner: "01989c70-0000-7000-8000-000000000401",
+    leaseToken: `01989c70-0000-7000-8000-${String(500 + sequence).padStart(12, "0")}`,
+    leaseExpiresAt: new Date("2026-08-04T12:01:00.000Z"),
+    deliveryAttempts: 1,
+  };
+}
+
+class MemoryReplay implements ReplayRepository {
+  events = [event(1), event(2), event(3)];
+  nextSequence = 4n;
+  acknowledgedSequence = 0n;
+  async canConsume(input: { serverId: string; streamId: string }): Promise<boolean> {
+    return input.serverId === serverId && input.streamId === streamId;
+  }
+  async getCursor(): Promise<bigint> { return this.acknowledgedSequence; }
+  async readPage(input: { expectedSequence: bigint; limit: number }): Promise<{ events: AuthoritativeEventV1[]; nextSequence: bigint }> {
+    return {
+      events: this.events.filter((item) => BigInt(item.sequence) >= input.expectedSequence).slice(0, input.limit),
+      nextSequence: this.nextSequence,
+    };
+  }
+  async listConsumerStreams(): Promise<Array<{ streamId: string; acknowledgedSequence: bigint }>> {
+    return [{ streamId, acknowledgedSequence: this.acknowledgedSequence }];
+  }
+}
+
+describe("authoritative event delivery", () => {
+  it("sends replay pages in strict sequence order and advances only after an explicit acknowledgement", async () => {
+    const frames: unknown[] = [];
+    const acknowledgements = new MemoryAcks();
+    const session = new EventChannelSession({
+      serverId,
+      acknowledgements: new AcknowledgementService(acknowledgements),
+      replay: new ReplayService(new MemoryReplay()),
+      send: (frame) => { frames.push(JSON.parse(frame)); },
+      clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+    });
+
+    await session.receive(JSON.stringify({ type: "replay_request", version: 1, streamId, expectedSequence: "1" }));
+    expect(frames).toEqual([1, 2, 3].map((sequence) => ({ type: "event", version: 1, event: event(sequence) })));
+    await session.receive(JSON.stringify({ type: "replay_request", version: 1, streamId, expectedSequence: "1" }));
+    expect(frames.slice(3)).toEqual([1, 2, 3].map((sequence) => ({ type: "event", version: 1, event: event(sequence) })));
+    expect(acknowledgements.cursor).toBe(0n);
+    await session.receive(JSON.stringify({ type: "ack", version: 1, streamId, sequence: "3" }));
+    expect(acknowledgements.cursor).toBe(3n);
+  });
+
+  it("resends duplicates after acknowledgement loss and resumes after reconnect from the durable cursor", async () => {
+    const replaySource = new MemoryReplay();
+    const replay = new ReplayService(replaySource);
+    const acknowledgements = new MemoryAcks();
+    const firstFrames: unknown[] = [];
+    const first = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(acknowledgements), replay, send: (value) => firstFrames.push(JSON.parse(value)), clock: { now: () => new Date() } });
+    await first.receive(JSON.stringify({ type: "replay_request", version: 1, streamId, expectedSequence: "1" }));
+    expect(firstFrames).toHaveLength(3);
+
+    const reconnectFrames: unknown[] = [];
+    const reconnect = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(acknowledgements), replay, send: (value) => reconnectFrames.push(JSON.parse(value)), clock: { now: () => new Date() } });
+    await reconnect.resume();
+    expect(reconnectFrames).toHaveLength(3);
+    await reconnect.receive(JSON.stringify({ type: "ack", version: 1, streamId, sequence: "2" }));
+    replaySource.acknowledgedSequence = acknowledgements.cursor;
+
+    const finalFrames: unknown[] = [];
+    const final = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(acknowledgements), replay, send: (value) => finalFrames.push(JSON.parse(value)), clock: { now: () => new Date() } });
+    await final.resume();
+    expect(finalFrames).toEqual([{ type: "event", version: 1, event: event(3) }]);
+  });
+
+  it("ignores an older acknowledgement and rejects acknowledgement beyond the delivered contiguous frontier", async () => {
+    const repository = new MemoryAcks();
+    repository.cursor = 2n;
+    const service = new AcknowledgementService(repository);
+    await expect(service.acknowledge({ serverId, streamId, sequence: "1", deliveredThrough: "3", updatedAt: new Date() }))
+      .resolves.toBe("2");
+    expect(repository.writes).toEqual([]);
+    await expect(service.acknowledge({ serverId, streamId, sequence: "4", deliveredThrough: "3", updatedAt: new Date() }))
+      .rejects.toBeInstanceOf(AcknowledgementError);
+  });
+
+  it("pauses on a missing retained sequence instead of skipping to a later event", async () => {
+    const source = new MemoryReplay();
+    source.events = [event(2), event(3)];
+    const replay = new ReplayService(source);
+    await expect(replay.loadPage({ serverId, streamId, expectedSequence: "1", limit: 100 }))
+      .rejects.toBeInstanceOf(ReplayError);
+    source.acknowledgedSequence = 1n;
+    await expect(replay.loadPage({ serverId, streamId, expectedSequence: "2", limit: 100 }))
+      .resolves.toEqual([event(2), event(3)]);
+  });
+
+  it("rejects a replay request that would skip ahead of the durable contiguous cursor", async () => {
+    const source = new MemoryReplay();
+    source.acknowledgedSequence = 0n;
+    await expect(new ReplayService(source).loadPage({
+      serverId,
+      streamId,
+      expectedSequence: "2",
+      limit: 100,
+    })).rejects.toMatchObject({ code: "replay_gap" });
+  });
+
+  it("uses TypeBox-exact ack, replay_request, heartbeat, and error envelopes", async () => {
+    const frames: Array<{ type?: string; code?: string }> = [];
+    const session = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(new MemoryAcks()), replay: new ReplayService(new MemoryReplay()), send: (value) => frames.push(JSON.parse(value)), clock: { now: () => new Date("2026-08-04T12:00:00.000Z") } });
+    await session.heartbeat();
+    await session.receive(JSON.stringify({ type: "ack", version: 1, streamId, sequence: "1", extra: true }));
+    expect(frames).toEqual([
+      { type: "heartbeat", version: 1, sentAt: "2026-08-04T12:00:00.000Z" },
+      { type: "error", version: 1, code: "frame_invalid" },
+    ]);
+  });
+
+  it("completes fenced outbox claims with the durable acknowledgement and releases them on disconnect", async () => {
+    const acknowledgements = new MemoryAcks();
+    const session = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(acknowledgements), replay: new ReplayService(new MemoryReplay()), send: () => {}, clock: { now: () => new Date() } });
+    await session.deliverClaimed([claim(1), claim(2)]);
+    await session.receive(JSON.stringify({ type: "ack", version: 1, streamId, sequence: "2" }));
+    expect(acknowledgements.completed).toEqual([event(1).eventId, event(2).eventId]);
+    expect(acknowledgements.cursor).toBe(2n);
+
+    const disconnected = new EventChannelSession({ serverId, acknowledgements: new AcknowledgementService(acknowledgements), replay: new ReplayService(new MemoryReplay()), send: () => {}, clock: { now: () => new Date() } });
+    await disconnected.deliverClaimed([claim(3)]);
+    await disconnected.close();
+    expect(acknowledgements.released).toEqual([event(3).eventId]);
+  });
+});

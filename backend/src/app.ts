@@ -57,6 +57,15 @@ import type { SkyMpActionService } from "./bridge/actions/execute-action.js";
 import { MySqlSkyMpActionService } from "./bridge/actions/execute-action.js";
 import { registerSkyMpActionRoutes } from "./routes/internal/skymp-actions.js";
 import { FileChannelKeyProvider } from "./bridge/events/event-mac.js";
+import {
+  BridgeChannelCredentialService,
+  MySqlChannelCredentialRepository,
+} from "./bridge/security/channel-credentials.js";
+import { AcknowledgementService, MySqlAcknowledgementRepository } from "./bridge/events/acknowledge.js";
+import { MySqlReplayRepository, ReplayService } from "./bridge/events/replay.js";
+import { ActiveChannelRegistry } from "./bridge/events/channel-session.js";
+import { registerSkyMpChannelRoute } from "./routes/internal/skymp-channel.js";
+import { registerBridgeEventRoutes, type BridgeEventRoutesOptions } from "./routes/bridge-websocket.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -87,6 +96,9 @@ export interface BuildAppOptions {
   };
   skyMpAdmission?: SkyMpAdmissionService;
   skyMpActions?: SkyMpActionService;
+  skyMpEventChannels?: Omit<BridgeEventRoutesOptions, "mode" | "clock"> & {
+    issue: Pick<BridgeChannelCredentialService, "issue">;
+  };
   authoritativeSkyMpAdmission?: {
     databasePool: Pool;
     ticketDigestKey: Uint8Array;
@@ -250,6 +262,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.skyMpActions && !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication) {
     throw new Error("bridge_dependencies_required");
   }
+  if (options.skyMpEventChannels && options.mode !== "test") {
+    throw new Error("bridge_dependencies_required");
+  }
+  if (options.skyMpEventChannels && !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication) {
+    throw new Error("bridge_dependencies_required");
+  }
   if (options.skyMpAdmission && options.authoritativeSkyMpAdmission) {
     throw new Error("bridge_dependencies_required");
   }
@@ -294,6 +312,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
   let skyMpActions = options.skyMpActions;
+  let skyMpEventChannels = options.skyMpEventChannels;
   if (options.authoritativeSkyMpAdmission) {
     try {
       skyMpAdmission = new MySqlSkyMpAdmissionService({
@@ -321,6 +340,23 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       random: dependencies.random,
       channelKeys: new FileChannelKeyProvider(channelKeysFile),
     });
+  }
+  if (options.authoritativeSkyMpAuthentication) {
+    const pool = options.authoritativeSkyMpAuthentication.databasePool;
+    const servers = new MySqlSkyMpServerMetadataProvider(pool);
+    const credentialService = new BridgeChannelCredentialService({
+      repository: new MySqlChannelCredentialRepository(pool),
+      servers,
+      clock: dependencies.clock,
+      random: dependencies.random,
+    });
+    skyMpEventChannels = {
+      issue: credentialService,
+      credentials: credentialService,
+      acknowledgements: new AcknowledgementService(new MySqlAcknowledgementRepository(pool)),
+      replay: new ReplayService(new MySqlReplayRepository(pool)),
+      registry: new ActiveChannelRegistry(1),
+    };
   }
   const registrationRateLimiter = options.accountApi?.rateLimiter
     ?? (productionRedis ? new RedisRegistrationRateLimiter(productionRedis) : undefined);
@@ -438,7 +474,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
 
   const app = Fastify({
-    logger: options.mode !== "test",
+    logger: options.mode === "test" ? false : {
+      redact: {
+        paths: ["req.url", "req.headers.authorization", "req.headers.Authorization"],
+        censor: "[REDACTED]",
+      },
+    },
     trustProxy: options.trustedProxyCidrs ? [...options.trustedProxyCidrs] : false,
     ajv: { customOptions: { removeAdditional: false } },
   });
@@ -520,6 +561,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     }
     if (skyMpActions) {
       await registerSkyMpActionRoutes(app, skyMpActions);
+    }
+    if (skyMpEventChannels) {
+      await registerSkyMpChannelRoute(app, skyMpEventChannels.issue, options.mode);
+      await registerBridgeEventRoutes(app, {
+        mode: options.mode,
+        clock: dependencies.clock,
+        credentials: skyMpEventChannels.credentials,
+        acknowledgements: skyMpEventChannels.acknowledgements,
+        replay: skyMpEventChannels.replay,
+        registry: skyMpEventChannels.registry,
+      });
     }
     if (recoveryService && allowedOrigins) {
       await registerRecoveryRoutes(app, recoveryService);
