@@ -89,7 +89,7 @@ afterAll(async () => {
 });
 
 describe("verification-aware email outbox", () => {
-  it("migrates a version-4 live pending lease without making it claimable", async () => {
+  it("quarantines version-4 leases permanently while preserving unleased pending delivery", async () => {
     const legacyDatabase = await startMariaDb();
     const legacyMigrations = await mkdtemp(join(tmpdir(), "veloria-v4-outbox-"));
     try {
@@ -105,6 +105,7 @@ describe("verification-aware email outbox", () => {
       await runMigrations(legacyDatabase.pool, { migrationsDirectory: legacyMigrations });
       const legacyRegistrations = new MySqlRegistrationRepository(legacyDatabase.pool);
       const id = "01987056-0000-7000-8000-000000000751";
+      const unleasedId = "01987056-0000-7000-8000-000000000754";
       await legacyRegistrations.createPending(pending(
         "01987056-0000-7000-8000-000000000750",
         id,
@@ -112,24 +113,73 @@ describe("verification-aware email outbox", () => {
         "H".repeat(43),
         new Date("2026-08-04T04:00:00.000Z"),
       ));
+      await legacyRegistrations.createPending(pending(
+        "01987056-0000-7000-8000-000000000755",
+        unleasedId,
+        "v4-unleased",
+        "K".repeat(43),
+        new Date("2026-08-04T04:00:00.000Z"),
+      ));
       await legacyDatabase.pool.execute(
         `UPDATE email_outbox SET lease_owner = ?, lease_expires_at = ? WHERE id = ?`,
         [binaryUuid("01987056-0000-7000-8000-000000000752"),
           new Date("2026-08-03T04:20:00.000Z"), binaryUuid(id)],
       );
+      await legacyDatabase.pool.execute(
+        "UPDATE email_outbox SET available_at = ? WHERE id = ?",
+        [new Date("2026-08-03T04:22:00.000Z"), binaryUuid(unleasedId)],
+      );
 
       await runMigrations(legacyDatabase.pool);
       const [rows] = await legacyDatabase.pool.query<RowDataPacket[]>(
-        "SELECT status FROM email_outbox WHERE id = ?",
-        [binaryUuid(id)],
+        `SELECT id, status, lease_owner, lease_expires_at, last_error_code
+         FROM email_outbox WHERE id IN (?, ?) ORDER BY id`,
+        [binaryUuid(id), binaryUuid(unleasedId)],
       );
-      expect(rows).toEqual([{ status: "leased" }]);
+      expect(rows).toEqual([
+        {
+          id: binaryUuid(id),
+          status: "uncertain",
+          lease_owner: null,
+          lease_expires_at: null,
+          last_error_code: "delivery_uncertain",
+        },
+        {
+          id: binaryUuid(unleasedId),
+          status: "pending",
+          lease_owner: null,
+          lease_expires_at: null,
+          last_error_code: null,
+        },
+      ]);
       const migratedOutbox = new MySqlEmailOutboxRepository(legacyDatabase.pool);
-      await expect(migratedOutbox.claim(
-        "01987056-0000-7000-8000-000000000753",
-        dispatchAt,
-        new Date("2026-08-03T04:11:00.000Z"),
-      )).resolves.toBeNull();
+      const mailer = new RecordingMailer();
+      let now = new Date("2026-08-03T04:21:00.000Z");
+      let lease = 756;
+      const dispatcher = new EmailOutboxDispatcher({
+        repository: migratedOutbox,
+        mailer,
+        encryptionKey,
+        clock: { now: () => now },
+        random: { uuidV7: () => `01987056-0000-7000-8000-${String(lease++).padStart(12, "0")}` },
+      });
+
+      await expect(dispatcher.dispatchOnce()).resolves.toBe(0);
+      expect(mailer.sent).toEqual([]);
+
+      now = new Date("2026-08-03T04:23:00.000Z");
+      await expect(dispatcher.dispatchOnce()).resolves.toBe(1);
+      await expect(dispatcher.dispatchOnce()).resolves.toBe(0);
+      expect(mailer.sent).toEqual([expect.objectContaining({ idempotencyKey: unleasedId })]);
+
+      const [deliveredRows] = await legacyDatabase.pool.query<RowDataPacket[]>(
+        "SELECT id, status FROM email_outbox WHERE id IN (?, ?) ORDER BY id",
+        [binaryUuid(id), binaryUuid(unleasedId)],
+      );
+      expect(deliveredRows).toEqual([
+        { id: binaryUuid(id), status: "uncertain" },
+        { id: binaryUuid(unleasedId), status: "sent" },
+      ]);
     } finally {
       await rm(legacyMigrations, { recursive: true, force: true });
       await legacyDatabase.stop();
