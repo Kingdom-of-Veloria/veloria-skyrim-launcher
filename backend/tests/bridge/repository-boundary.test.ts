@@ -1,13 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { createActionRequest, findActionRequest } from "../../src/bridge/repositories/actions.js";
+import { recordGameplayAudit } from "../../src/bridge/repositories/audit.js";
 import { BridgeRepositoryError } from "../../src/bridge/repositories/boundary.js";
-import { appendOutboxEvent, createBridgeSnapshot, reserveNextSequence } from "../../src/bridge/repositories/events.js";
+import { createGameConnection } from "../../src/bridge/repositories/connections.js";
+import {
+  acquireWorkerLease,
+  appendOutboxEvent,
+  createBridgeSnapshot,
+  reserveNextSequence,
+} from "../../src/bridge/repositories/events.js";
+import { createSecurityNonce } from "../../src/bridge/repositories/nonces.js";
 import {
   createSkyMpServer,
   findSkyMpServer,
   MySqlSkyMpServerMetadataProvider,
 } from "../../src/bridge/repositories/servers.js";
 import { withTransaction } from "../../src/db/transaction.js";
+
+function binaryUuid(value: string): Buffer {
+  return Buffer.from(value.replaceAll("-", ""), "hex");
+}
 
 describe("SkyMP bridge repository boundary", () => {
   it("writes versioned capability metadata without any secret material", async () => {
@@ -32,13 +44,14 @@ describe("SkyMP bridge repository boundary", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]?.sql).toContain("capabilities");
     expect(calls[0]?.values).toContain('{"version":1,"allowed":["admission","actions.write"]}');
+    expect(calls[0]?.values[0]).toEqual(binaryUuid("01987056-0000-7000-8000-000000000001"));
     expect(JSON.stringify(calls)).not.toMatch(/secret|hmac/i);
   });
 
   it("strictly decodes versioned authoritative server capabilities", async () => {
     const connection = {
       execute: async () => [[{
-        id: "01987056-0000-7000-8000-000000000001",
+        id: binaryUuid("01987056-0000-7000-8000-000000000001"),
         environment: "production",
         status: "active",
         public_name: "Veloria One",
@@ -58,6 +71,39 @@ describe("SkyMP bridge repository boundary", () => {
         nextKeyVersion: "v2",
         capabilities: ["admission", "actions.write"],
       });
+  });
+
+  it("queries binary UUIDs and rejects malformed UUID strings before SQL", async () => {
+    const parameters: unknown[][] = [];
+    const connection = {
+      execute: async (_sql: string, values: unknown[]) => {
+        parameters.push(values);
+        return [[]];
+      },
+    };
+    await expect(findSkyMpServer(connection as never, "01987056-0000-7000-8000-000000000001"))
+      .resolves.toBeNull();
+    expect(parameters).toEqual([[binaryUuid("01987056-0000-7000-8000-000000000001")]]);
+
+    await expect(findSkyMpServer(connection as never, "NOT-A-CANONICAL-UUID"))
+      .rejects.toMatchObject({ code: "bridge_repository_invalid_record" });
+    expect(parameters).toHaveLength(1);
+  });
+
+  it("rejects an invalid binary UUID returned by the database", async () => {
+    const connection = { execute: async () => [[{
+      id: Buffer.alloc(15),
+      environment: "test",
+      status: "active",
+      public_name: "Synthetic",
+      current_key_version: "v1",
+      next_key_version: null,
+      capabilities: '{"version":1,"allowed":[]}',
+      created_at: new Date("2026-08-03T00:00:00.000Z"),
+      updated_at: new Date("2026-08-03T00:00:00.000Z"),
+    }]] };
+    await expect(findSkyMpServer(connection as never, "01987056-0000-7000-8000-000000000001"))
+      .rejects.toMatchObject({ code: "bridge_repository_invalid_record" });
   });
 
   it.each([
@@ -151,17 +197,17 @@ describe("SkyMP bridge repository boundary", () => {
       execute: async () => [
         [
           {
-            id: "01987056-0000-7000-8000-000000000000",
-            server_id: "01987056-0000-7000-8000-000000000001",
-            character_id: "01987056-0000-7000-8000-000000000002",
-            idempotency_key: "synthetic-key",
+            id: binaryUuid("01987056-0000-7000-8000-000000000000"),
+            server_id: binaryUuid("01987056-0000-7000-8000-000000000001"),
+            character_id: binaryUuid("01987056-0000-7000-8000-000000000002"),
+            idempotency_key: binaryUuid("01987056-0000-7000-8000-000000000004"),
             request_digest: "a".repeat(64),
             action_type: "grant_reward",
             action_version: 1,
             state: "completed",
             response_code: "ok",
             response_payload: '{"version":1,"result":"accepted"}',
-            correlation_id: "01987056-0000-7000-8000-000000000003",
+            correlation_id: binaryUuid("01987056-0000-7000-8000-000000000003"),
             created_at: new Date("2026-08-03T00:00:00.000Z"),
             updated_at: new Date("2026-08-03T00:00:01.000Z"),
             amount_minor: "9007199254740993",
@@ -173,6 +219,11 @@ describe("SkyMP bridge repository boundary", () => {
     await expect(
       findActionRequest(connection as never, "01987056-0000-7000-8000-000000000000"),
     ).resolves.toMatchObject({
+      id: "01987056-0000-7000-8000-000000000000",
+      serverId: "01987056-0000-7000-8000-000000000001",
+      characterId: "01987056-0000-7000-8000-000000000002",
+      idempotencyKey: "01987056-0000-7000-8000-000000000004",
+      correlationId: "01987056-0000-7000-8000-000000000003",
       amountMinor: 9007199254740993n,
       responsePayload: { version: 1, result: "accepted" },
     });
@@ -190,7 +241,7 @@ describe("SkyMP bridge repository boundary", () => {
       id: "01987056-0000-7000-8000-000000000000",
       serverId: "01987056-0000-7000-8000-000000000001",
       characterId: "01987056-0000-7000-8000-000000000002",
-      idempotencyKey: "synthetic-key",
+      idempotencyKey: "01987056-0000-7000-8000-000000000004",
       requestDigest: "a".repeat(64),
       actionType: "grant_reward",
       actionVersion: 1,
@@ -206,6 +257,13 @@ describe("SkyMP bridge repository boundary", () => {
     await expect(createActionRequest(connection as never, request)).resolves.toEqual(request);
     expect(executed).toHaveLength(1);
     expect(executed[0]).toContain("9007199254740993");
+    expect(executed[0]?.slice(0, 4)).toEqual([
+      binaryUuid(request.id),
+      binaryUuid(request.serverId),
+      binaryUuid(request.characterId),
+      binaryUuid(request.idempotencyKey),
+    ]);
+    expect(executed[0]?.[11]).toEqual(binaryUuid(request.correlationId));
   });
 
   it("fails closed when action JSON is malformed without exposing database details", async () => {
@@ -214,17 +272,17 @@ describe("SkyMP bridge repository boundary", () => {
       execute: async () => [
         [
           {
-            id: "01987056-0000-7000-8000-000000000000",
-            server_id: "01987056-0000-7000-8000-000000000001",
-            character_id: "01987056-0000-7000-8000-000000000002",
-            idempotency_key: "synthetic-key",
+            id: binaryUuid("01987056-0000-7000-8000-000000000000"),
+            server_id: binaryUuid("01987056-0000-7000-8000-000000000001"),
+            character_id: binaryUuid("01987056-0000-7000-8000-000000000002"),
+            idempotency_key: binaryUuid("01987056-0000-7000-8000-000000000004"),
             request_digest: "a".repeat(64),
             action_type: "grant_reward",
             action_version: 1,
             state: "completed",
             response_code: "ok",
             response_payload: "{invalid-json",
-            correlation_id: "01987056-0000-7000-8000-000000000003",
+            correlation_id: binaryUuid("01987056-0000-7000-8000-000000000003"),
             created_at: new Date("2026-08-03T00:00:00.000Z"),
             updated_at: new Date("2026-08-03T00:00:01.000Z"),
             amount_minor: "1",
@@ -293,7 +351,7 @@ describe("SkyMP bridge repository boundary", () => {
       id: "01987056-0000-7000-8000-000000000000",
       serverId: "01987056-0000-7000-8000-000000000001",
       characterId: "01987056-0000-7000-8000-000000000002",
-      idempotencyKey: "synthetic-key",
+      idempotencyKey: "01987056-0000-7000-8000-000000000004",
       requestDigest: "a".repeat(64),
       actionType: "grant_reward",
       actionVersion: 1,
@@ -337,5 +395,71 @@ describe("SkyMP bridge repository boundary", () => {
         !error.message.includes(privateMessage) &&
         !error.message.includes("mysql://");
     });
+  });
+
+  it("converts every bridge writer UUID while preserving non-UUID entity references", async () => {
+    const writes: unknown[][] = [];
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        writes.push(values);
+        if (sql.includes("SELECT owner_id")) {
+          return [[{
+            owner_id: binaryUuid("01987056-0000-7000-8000-000000000070"),
+            expires_at: new Date("2026-08-03T00:01:00.000Z"),
+          }]];
+        }
+        return [{ affectedRows: 1 }];
+      },
+    };
+    const at = new Date("2026-08-03T00:00:00.000Z");
+    await createGameConnection(connection as never, {
+      id: "01987056-0000-7000-8000-000000000060",
+      serverId: "01987056-0000-7000-8000-000000000061",
+      accountId: "01987056-0000-7000-8000-000000000062",
+      characterId: "01987056-0000-7000-8000-000000000062",
+      gameTicketId: "01987056-0000-7000-8000-000000000063",
+      actorReference: "skymp-actor-17",
+      state: "active",
+      version: 1n,
+      createdAt: at,
+      expiresAt: new Date("2026-08-03T00:01:00.000Z"),
+      closedAt: null,
+    });
+    await recordGameplayAudit(connection as never, {
+      id: "01987056-0000-7000-8000-000000000064",
+      serverId: "01987056-0000-7000-8000-000000000061",
+      accountId: "01987056-0000-7000-8000-000000000062",
+      characterId: "01987056-0000-7000-8000-000000000062",
+      actionType: "grant_reward",
+      aggregateType: "inventory-item",
+      aggregateId: "iron-sword:17",
+      beforeVersion: 1n,
+      afterVersion: 2n,
+      outcome: "accepted",
+      correlationId: "01987056-0000-7000-8000-000000000065",
+      createdAt: at,
+    });
+    await createSecurityNonce(connection as never, {
+      id: "01987056-0000-7000-8000-000000000066",
+      serverId: "01987056-0000-7000-8000-000000000061",
+      nonceDigest: new Uint8Array(32),
+      expiresAt: new Date("2026-08-03T00:01:00.000Z"),
+      createdAt: at,
+    });
+    await expect(acquireWorkerLease(
+      connection as never,
+      "delivery",
+      "01987056-0000-7000-8000-000000000070",
+      new Date("2026-08-03T00:01:00.000Z"),
+      at,
+    )).resolves.toBe(true);
+
+    expect(writes[0]?.slice(0, 5).every((value) => Buffer.isBuffer(value))).toBe(true);
+    expect(writes[0]?.[5]).toBe("skymp-actor-17");
+    expect(writes[1]?.slice(0, 4).every((value) => Buffer.isBuffer(value))).toBe(true);
+    expect(writes[1]?.[6]).toBe("iron-sword:17");
+    expect(writes[1]?.[10]).toEqual(binaryUuid("01987056-0000-7000-8000-000000000065"));
+    expect(writes[2]?.slice(0, 2).every((value) => Buffer.isBuffer(value))).toBe(true);
+    expect(writes[3]?.[1]).toEqual(binaryUuid("01987056-0000-7000-8000-000000000070"));
   });
 });

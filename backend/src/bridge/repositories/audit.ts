@@ -1,5 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
-import { redactedConnection } from "./boundary.js";
+import { nullableUuidBuffer, redactedConnection, uuidBuffer } from "./boundary.js";
 
 export interface GameplayAuditRecord {
   id: string;
@@ -27,17 +27,17 @@ export async function recordGameplayAudit(
       before_version, after_version, outcome, correlation_id, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      audit.id,
-      audit.serverId,
-      audit.accountId,
-      audit.characterId,
+      uuidBuffer(audit.id),
+      nullableUuidBuffer(audit.serverId),
+      nullableUuidBuffer(audit.accountId),
+      nullableUuidBuffer(audit.characterId),
       audit.actionType,
       audit.aggregateType,
       audit.aggregateId,
       audit.beforeVersion?.toString() ?? null,
       audit.afterVersion?.toString() ?? null,
       audit.outcome,
-      audit.correlationId,
+      uuidBuffer(audit.correlationId),
       audit.createdAt,
     ],
   );

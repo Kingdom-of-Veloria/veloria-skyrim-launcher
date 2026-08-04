@@ -1,6 +1,13 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import type { VersionedPayload } from "./actions.js";
-import { BridgeRepositoryError, invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
+import {
+  BridgeRepositoryError,
+  invalidRecord,
+  redactedConnection,
+  requireVersionedPayload,
+  uuidBuffer,
+  uuidString,
+} from "./boundary.js";
 
 export interface CharacterEventStream {
   id: string;
@@ -53,8 +60,8 @@ export async function createCharacterEventStream(
     `INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
     [
-      stream.id,
-      stream.characterId,
+      uuidBuffer(stream.id),
+      uuidBuffer(stream.characterId),
       stream.streamKind,
       stream.nextSequence.toString(),
       stream.createdAt,
@@ -73,7 +80,7 @@ export async function reserveNextSequence(
   try {
     const [rows] = await connection.execute<RowDataPacket[]>(
       "SELECT next_sequence FROM character_event_streams WHERE id = ? FOR UPDATE",
-      [streamId],
+      [uuidBuffer(streamId)],
     );
     const row = rows[0] as Record<string, unknown> | undefined;
     if (!row) {
@@ -82,7 +89,7 @@ export async function reserveNextSequence(
     const sequence = asSequence(row.next_sequence);
     await connection.execute(
       "UPDATE character_event_streams SET next_sequence = ?, updated_at = ? WHERE id = ?",
-      [(sequence + 1n).toString(), updatedAt, streamId],
+      [(sequence + 1n).toString(), updatedAt, uuidBuffer(streamId)],
     );
     return sequence;
   } catch (error) {
@@ -108,8 +115,8 @@ export async function appendOutboxEvent(
       delivery_state, available_at, correlation_id, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      event.id,
-      event.streamId,
+      uuidBuffer(event.id),
+      uuidBuffer(event.streamId),
       event.sequenceNumber.toString(),
       event.eventType,
       event.schemaVersion,
@@ -117,7 +124,7 @@ export async function appendOutboxEvent(
       Buffer.from(event.payloadDigest),
       event.deliveryState,
       event.availableAt,
-      event.correlationId,
+      uuidBuffer(event.correlationId),
       event.createdAt,
     ],
   );
@@ -137,7 +144,7 @@ export async function acknowledgeEventSequence(
      VALUES (?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE acknowledged_sequence = GREATEST(acknowledged_sequence, VALUES(acknowledged_sequence)),
        updated_at = VALUES(updated_at)`,
-    [serverId, streamId, acknowledgedSequence.toString(), updatedAt],
+    [uuidBuffer(serverId), uuidBuffer(streamId), acknowledgedSequence.toString(), updatedAt],
   );
 }
 
@@ -151,8 +158,8 @@ export async function createBridgeSnapshot(
     `INSERT INTO bridge_snapshots (id, stream_id, snapshot_version, payload, payload_digest, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
     [
-      snapshot.id,
-      snapshot.streamId,
+      uuidBuffer(snapshot.id),
+      uuidBuffer(snapshot.streamId),
       snapshot.snapshotVersion.toString(),
       JSON.stringify(payload),
       Buffer.from(snapshot.payloadDigest),
@@ -177,15 +184,15 @@ export async function acquireWorkerLease(
        owner_id = IF(expires_at <= VALUES(updated_at) OR owner_id = VALUES(owner_id), VALUES(owner_id), owner_id),
        expires_at = IF(expires_at <= VALUES(updated_at) OR owner_id = VALUES(owner_id), VALUES(expires_at), expires_at),
        updated_at = IF(expires_at <= VALUES(updated_at) OR owner_id = VALUES(owner_id), VALUES(updated_at), updated_at)`,
-    [leaseName, ownerId, expiresAt, now],
+    [leaseName, uuidBuffer(ownerId), expiresAt, now],
   );
   const [rows] = await connection.execute<RowDataPacket[]>(
     "SELECT owner_id, expires_at FROM bridge_worker_leases WHERE lease_name = ?",
     [leaseName],
   );
   const row = rows[0] as Record<string, unknown> | undefined;
-  if (!row || !(row.expires_at instanceof Date) || typeof row.owner_id !== "string") {
+  if (!row || !(row.expires_at instanceof Date)) {
     return invalidRecord();
   }
-  return row.owner_id === ownerId;
+  return uuidString(row.owner_id) === ownerId;
 }

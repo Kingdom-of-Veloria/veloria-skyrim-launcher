@@ -1,5 +1,12 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
-import { BridgeRepositoryError, invalidRecord, redactedConnection, requireVersionedPayload } from "./boundary.js";
+import {
+  BridgeRepositoryError,
+  invalidRecord,
+  redactedConnection,
+  requireVersionedPayload,
+  uuidBuffer,
+  uuidString,
+} from "./boundary.js";
 
 export type ActionRequestState = "received" | "processing" | "completed" | "rejected" | "failed";
 export type VersionedPayload = { version: number; [key: string]: unknown };
@@ -96,10 +103,10 @@ function actionRequestFromRow(row: RowDataPacket): ActionRequest {
     return invalidRecord();
   }
   return {
-    id: stringField(record, "id") as string,
-    serverId: stringField(record, "server_id") as string,
-    characterId: stringField(record, "character_id") as string,
-    idempotencyKey: stringField(record, "idempotency_key") as string,
+    id: uuidString(record.id),
+    serverId: uuidString(record.server_id),
+    characterId: uuidString(record.character_id),
+    idempotencyKey: uuidString(record.idempotency_key),
     requestDigest: stringField(record, "request_digest") as string,
     actionType: stringField(record, "action_type") as string,
     actionVersion,
@@ -107,7 +114,7 @@ function actionRequestFromRow(row: RowDataPacket): ActionRequest {
     responseCode: stringField(record, "response_code", true),
     responsePayload: versionedPayload(record.response_payload),
     amountMinor: bigintField(record, "amount_minor"),
-    correlationId: stringField(record, "correlation_id") as string,
+    correlationId: uuidString(record.correlation_id),
     createdAt: dateField(record, "created_at"),
     updatedAt: dateField(record, "updated_at"),
   };
@@ -124,7 +131,7 @@ export async function findActionRequest(
         action_type, action_version, state, response_code, response_payload, amount_minor,
         correlation_id, created_at, updated_at
        FROM action_requests WHERE id = ?`,
-      [actionRequestId],
+      [uuidBuffer(actionRequestId)],
     );
     const row = rows[0];
     return row ? actionRequestFromRow(row) : null;
@@ -150,10 +157,10 @@ export async function createActionRequest(
       state, response_code, response_payload, amount_minor, correlation_id, created_at, updated_at
     ) VALUES (?, ?, ?, ?, UNHEX(?), ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      request.id,
-      request.serverId,
-      request.characterId,
-      request.idempotencyKey,
+      uuidBuffer(request.id),
+      uuidBuffer(request.serverId),
+      uuidBuffer(request.characterId),
+      uuidBuffer(request.idempotencyKey),
       request.requestDigest,
       request.actionType,
       request.actionVersion,
@@ -161,7 +168,7 @@ export async function createActionRequest(
       request.responseCode,
       request.responsePayload === null ? null : JSON.stringify(request.responsePayload),
       request.amountMinor?.toString() ?? null,
-      request.correlationId,
+      uuidBuffer(request.correlationId),
       request.createdAt,
       request.updatedAt,
     ],
@@ -182,6 +189,6 @@ export async function completeActionRequest(
     `UPDATE action_requests
      SET state = 'completed', response_code = ?, response_payload = ?, updated_at = ?
      WHERE id = ? AND state IN ('received', 'processing')`,
-    [responseCode, JSON.stringify(responsePayload), completedAt, actionRequestId],
+    [responseCode, JSON.stringify(responsePayload), completedAt, uuidBuffer(actionRequestId)],
   );
 }

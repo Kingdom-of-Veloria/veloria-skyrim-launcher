@@ -1,0 +1,241 @@
+import { createHash } from "node:crypto";
+import type { RowDataPacket } from "mysql2/promise";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runMigrations } from "../../src/db/migrate.js";
+import { withTransaction } from "../../src/db/transaction.js";
+import { MySqlAccountRepository } from "../../src/repositories/accounts.js";
+import { MySqlSessionRepository } from "../../src/repositories/sessions.js";
+import { MySqlTicketRepository } from "../../src/repositories/tickets.js";
+import { startMariaDb, type TestMariaDb } from "../helpers/mariadb.js";
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
+function binaryUuid(value: string): Buffer {
+  return Buffer.from(value.replaceAll("-", ""), "hex");
+}
+
+let database: TestMariaDb;
+let accounts: MySqlAccountRepository;
+let sessions: MySqlSessionRepository;
+let tickets: MySqlTicketRepository;
+const accountId = "01987056-0000-7000-8000-000000000401";
+const createdAt = new Date("2026-08-03T02:00:00.000Z");
+
+beforeAll(async () => {
+  database = await startMariaDb();
+  await runMigrations(database.pool);
+  accounts = new MySqlAccountRepository(database.pool);
+  sessions = new MySqlSessionRepository(database.pool);
+  tickets = new MySqlTicketRepository(database.pool);
+  await withTransaction(database.pool, (transaction) => accounts.create({
+    id: accountId,
+    emailDisplay: "Player@One.Example",
+    emailNormalized: "player@one.example",
+    characterNameDisplay: "Veloria Hero",
+    characterNameNormalized: "veloria hero",
+    passwordHash: "$argon2id$synthetic-original",
+    state: "active",
+    gameReady: true,
+    createdAt,
+  }, transaction));
+}, 180_000);
+
+afterAll(async () => {
+  await database?.stop();
+});
+
+describe("account repositories", () => {
+  it("returns domain accounts without credential digests and accepts a caller transaction", async () => {
+    const account = await accounts.findForLogin({ kind: "email", value: "player@one.example" });
+    expect(account).toMatchObject({
+      id: accountId,
+      emailDisplay: "Player@One.Example",
+      characterNameDisplay: "Veloria Hero",
+      passwordHash: "$argon2id$synthetic-original",
+      gameReady: true,
+    });
+    expect(account).not.toHaveProperty("emailNormalized");
+    expect(account).not.toHaveProperty("characterNameNormalized");
+    expect(Object.keys(account ?? {}).join(",")).not.toMatch(/digest/i);
+
+    await expect(accounts.findForLogin({ kind: "character_name", value: "veloria hero" }))
+      .resolves.toMatchObject({ id: accountId });
+    await expect(accounts.findForLogin({ kind: "email", value: "missing@example.test" }))
+      .resolves.toBeNull();
+  });
+
+  it("marks email verified with a strict 16-byte account identifier", async () => {
+    const verifiedAt = new Date("2026-08-03T02:01:00.000Z");
+    await expect(accounts.markEmailVerified(binaryUuid(accountId), verifiedAt)).resolves.toBe(true);
+    await expect(accounts.markEmailVerified(binaryUuid(accountId), verifiedAt)).resolves.toBe(false);
+    await expect(accounts.markEmailVerified(Buffer.alloc(15), verifiedAt))
+      .rejects.toMatchObject({ code: "repository_invalid" });
+  });
+
+  it("rolls back password and web-session changes when refresh revocation fails", async () => {
+    await sessions.createWebSession({
+      id: "01987056-0000-7000-8000-000000000402",
+      accountId,
+      sessionToken: "synthetic-web-session",
+      csrfToken: "synthetic-csrf-token",
+      expiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    });
+    await database.pool.execute(
+      `INSERT INTO refresh_sessions (
+        id, refresh_digest, account_id, family_id, access_digest, access_expires_at,
+        expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        binaryUuid("01987056-0000-7000-8000-000000000403"), digest("synthetic-refresh-for-password"),
+        binaryUuid(accountId), binaryUuid("01987056-0000-7000-8000-000000000404"), digest("synthetic-access-for-password"),
+        new Date("2026-08-03T03:00:00.000Z"), new Date("2026-08-04T02:00:00.000Z"), createdAt, createdAt,
+      ],
+    );
+    await database.pool.query(`
+      CREATE TRIGGER reject_refresh_revoke BEFORE UPDATE ON refresh_sessions
+      FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'private synthetic trigger detail'
+    `);
+    const changedAt = new Date("2026-08-03T02:02:00.000Z");
+    const failure = await accounts.updatePasswordAndRevoke(
+      binaryUuid(accountId),
+      "$argon2id$synthetic-new",
+      changedAt,
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "repository_unavailable" });
+    expect(JSON.stringify(failure)).not.toContain("private synthetic trigger detail");
+    await database.pool.query("DROP TRIGGER reject_refresh_revoke");
+
+    const [unchanged] = await database.pool.query<RowDataPacket[]>(
+      `SELECT password_hash,
+        (SELECT revoked_at FROM web_sessions WHERE account_id = accounts.id LIMIT 1) AS web_revoked_at
+       FROM accounts WHERE id = ?`,
+      [binaryUuid(accountId)],
+    );
+    expect(unchanged[0]?.password_hash).toBe("$argon2id$synthetic-original");
+    expect(unchanged[0]?.web_revoked_at).toBeNull();
+
+    await accounts.updatePasswordAndRevoke(binaryUuid(accountId), "$argon2id$synthetic-new", changedAt);
+    const [changed] = await database.pool.query<RowDataPacket[]>(
+      `SELECT password_hash,
+        (SELECT revoked_at FROM web_sessions WHERE account_id = accounts.id LIMIT 1) AS web_revoked_at,
+        (SELECT revoked_at FROM refresh_sessions WHERE account_id = accounts.id LIMIT 1) AS refresh_revoked_at
+       FROM accounts WHERE id = ?`,
+      [binaryUuid(accountId)],
+    );
+    expect(changed[0]?.password_hash).toBe("$argon2id$synthetic-new");
+    expect(changed[0]?.web_revoked_at).toEqual(changedAt);
+    expect(changed[0]?.refresh_revoked_at).toEqual(changedAt);
+  });
+});
+
+describe("session and ticket repositories", () => {
+  it("persists only web-session digests and returns the caller token", async () => {
+    const token = "synthetic-second-web-session";
+    await expect(sessions.createWebSession({
+      id: "01987056-0000-7000-8000-000000000410",
+      accountId,
+      sessionToken: token,
+      csrfToken: "synthetic-second-csrf",
+      expiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    })).resolves.toBe(token);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT session_digest, csrf_digest FROM web_sessions WHERE id = ?",
+      [binaryUuid("01987056-0000-7000-8000-000000000410")],
+    );
+    expect(rows[0]?.session_digest).toEqual(digest(token));
+    expect(rows[0]?.csrf_digest).toEqual(digest("synthetic-second-csrf"));
+    expect(JSON.stringify(rows[0])).not.toContain(token);
+  });
+
+  it("rotates refresh tokens once and treats the concurrent second use as replay", async () => {
+    const oldToken = "synthetic-refresh-old";
+    const familyId = "01987056-0000-7000-8000-000000000412";
+    await database.pool.execute(
+      `INSERT INTO refresh_sessions (
+        id, refresh_digest, account_id, family_id, access_digest, access_expires_at,
+        expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        binaryUuid("01987056-0000-7000-8000-000000000411"), digest(oldToken), binaryUuid(accountId),
+        binaryUuid(familyId), digest("synthetic-access-old"), new Date("2026-08-03T04:00:00.000Z"),
+        new Date("2026-08-04T02:00:00.000Z"), createdAt, createdAt,
+      ],
+    );
+    const rotation = {
+      refreshToken: oldToken,
+      replacement: {
+        id: "01987056-0000-7000-8000-000000000413",
+        refreshToken: "synthetic-refresh-new",
+        accessToken: "synthetic-access-new",
+        expiresAt: new Date("2026-08-04T02:05:00.000Z"),
+        accessExpiresAt: new Date("2026-08-03T02:20:00.000Z"),
+      },
+      now: new Date("2026-08-03T02:05:00.000Z"),
+    };
+    const results = await Promise.all([
+      sessions.rotateRefresh(rotation),
+      sessions.rotateRefresh(rotation),
+    ]);
+    expect(results.filter((result) => result === "replay")).toHaveLength(1);
+    expect(results.filter((result) => typeof result === "object")).toEqual([
+      {
+        accountId,
+        refreshToken: "synthetic-refresh-new",
+        accessToken: "synthetic-access-new",
+        expiresAt: rotation.replacement.expiresAt,
+        accessExpiresAt: rotation.replacement.accessExpiresAt,
+      },
+    ]);
+    await expect(sessions.rotateRefresh(rotation)).resolves.toBe("replay");
+    const [family] = await database.pool.query<RowDataPacket[]>(
+      "SELECT revoked_at FROM refresh_sessions WHERE family_id = ?",
+      [binaryUuid(familyId)],
+    );
+    expect(family).toHaveLength(2);
+    expect(family.every((row) => row.revoked_at instanceof Date)).toBe(true);
+    await expect(sessions.rotateRefresh({ ...rotation, refreshToken: "unknown-refresh" }))
+      .resolves.toBe("invalid");
+  });
+
+  it("consumes a game ticket exactly once under concurrency", async () => {
+    const ticket = "synthetic-game-ticket";
+    await expect(tickets.issue({
+      id: "01987056-0000-7000-8000-000000000420",
+      accountId,
+      ticket,
+      purpose: "admission",
+      audience: "skymp:test:veloria-one",
+      environment: "test",
+      expiresAt: new Date("2026-08-03T02:30:00.000Z"),
+      createdAt,
+    })).resolves.toBe(ticket);
+    await expect(tickets.consume(ticket, "wrong-audience", new Date("2026-08-03T02:10:00.000Z")))
+      .resolves.toBeNull();
+
+    const results = await Promise.all([
+      tickets.consume(ticket, "skymp:test:veloria-one", new Date("2026-08-03T02:10:00.000Z")),
+      tickets.consume(ticket, "skymp:test:veloria-one", new Date("2026-08-03T02:10:00.000Z")),
+    ]);
+    expect(results.filter((result) => result === null)).toHaveLength(1);
+    expect(results.filter((result) => result !== null)).toEqual([{
+      ticketId: "01987056-0000-7000-8000-000000000420",
+      accountId,
+      characterId: accountId,
+      purpose: "admission",
+      audience: "skymp:test:veloria-one",
+      environment: "test",
+      expiresAt: new Date("2026-08-03T02:30:00.000Z"),
+    }]);
+
+    const [stored] = await database.pool.query<RowDataPacket[]>(
+      "SELECT ticket_digest FROM game_tickets WHERE id = ?",
+      [binaryUuid("01987056-0000-7000-8000-000000000420")],
+    );
+    expect(stored[0]?.ticket_digest).toEqual(digest(ticket));
+    expect(JSON.stringify(stored[0])).not.toContain(ticket);
+  });
+});

@@ -1,5 +1,7 @@
 import type { Pool, PoolConnection } from "mysql2/promise";
 
+export type DbTransaction = PoolConnection;
+
 export async function withTransaction<T>(
   pool: Pool,
   operation: (connection: PoolConnection) => Promise<T>,

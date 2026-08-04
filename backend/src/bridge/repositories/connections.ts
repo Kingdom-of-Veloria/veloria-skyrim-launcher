@@ -1,5 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
-import { redactedConnection } from "./boundary.js";
+import { nullableUuidBuffer, redactedConnection, uuidBuffer } from "./boundary.js";
 
 export type GameConnectionState = "active" | "closed" | "expired";
 
@@ -28,11 +28,11 @@ export async function createGameConnection(
       created_at, expires_at, closed_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      gameConnection.id,
-      gameConnection.serverId,
-      gameConnection.accountId,
-      gameConnection.characterId,
-      gameConnection.gameTicketId,
+      uuidBuffer(gameConnection.id),
+      uuidBuffer(gameConnection.serverId),
+      uuidBuffer(gameConnection.accountId),
+      uuidBuffer(gameConnection.characterId),
+      nullableUuidBuffer(gameConnection.gameTicketId),
       gameConnection.actorReference,
       gameConnection.state,
       gameConnection.version.toString(),
@@ -52,6 +52,6 @@ export async function closeGameConnection(
   connection = redactedConnection(connection);
   await connection.execute(
     "UPDATE game_connections SET state = 'closed', closed_at = ?, version = version + 1 WHERE id = ? AND state = 'active'",
-    [closedAt, connectionId],
+    [closedAt, uuidBuffer(connectionId)],
   );
 }

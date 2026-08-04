@@ -423,7 +423,7 @@ describe("Fastify SkyMP authentication plugins", () => {
     let poolCloseCount = 0;
     const connection = {
       execute: async () => [[{
-        id: serverId,
+        id: Buffer.from(serverId.replaceAll("-", ""), "hex"),
         environment: "production",
         status: "active",
         public_name: "Synthetic production SkyMP",

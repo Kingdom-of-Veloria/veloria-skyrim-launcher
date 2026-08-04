@@ -1,5 +1,5 @@
 import type { PoolConnection } from "mysql2/promise";
-import { redactedConnection } from "./boundary.js";
+import { redactedConnection, uuidBuffer } from "./boundary.js";
 
 export interface SecurityNonce {
   id: string;
@@ -19,8 +19,8 @@ export async function createSecurityNonce(
       `INSERT INTO security_nonces (id, server_id, nonce_digest, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?)`,
       [
-        nonce.id,
-        nonce.serverId,
+        uuidBuffer(nonce.id),
+        uuidBuffer(nonce.serverId),
         Buffer.from(nonce.nonceDigest),
         nonce.expiresAt,
         nonce.createdAt,

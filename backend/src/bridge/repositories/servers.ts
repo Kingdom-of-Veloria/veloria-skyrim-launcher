@@ -1,5 +1,5 @@
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
-import { invalidRecord, redactedConnection, repositoryOperation } from "./boundary.js";
+import { invalidRecord, redactedConnection, repositoryOperation, uuidBuffer, uuidString } from "./boundary.js";
 
 export type SkyMpServerStatus = "active" | "disabled" | "draining";
 export type SkyMpEnvironment = "development" | "test" | "production";
@@ -16,7 +16,6 @@ export interface SkyMpServer {
   updatedAt: Date;
 }
 
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const versionPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const capabilityPattern = /^[a-z][a-z0-9._-]{0,63}$/;
 
@@ -51,7 +50,6 @@ function decodeServer(row: RowDataPacket): SkyMpServer {
   const status = row.status;
   const nextKeyVersion = row.next_key_version;
   if (
-    typeof row.id !== "string" || !uuidPattern.test(row.id) ||
     !["development", "test", "production"].includes(environment) ||
     !["active", "disabled", "draining"].includes(status) ||
     typeof row.public_name !== "string" || row.public_name.length < 1 || row.public_name.length > 128 ||
@@ -63,7 +61,7 @@ function decodeServer(row: RowDataPacket): SkyMpServer {
     return invalidRecord();
   }
   return {
-    id: row.id,
+    id: uuidString(row.id),
     environment: environment as SkyMpEnvironment,
     status: status as SkyMpServerStatus,
     publicName: row.public_name,
@@ -86,7 +84,7 @@ export async function createSkyMpServer(
       created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      server.id,
+      uuidBuffer(server.id),
       server.environment,
       server.status,
       server.publicName,
@@ -109,7 +107,7 @@ export async function findSkyMpServer(
     `SELECT id, environment, status, public_name, current_key_version, next_key_version,
             capabilities, created_at, updated_at
      FROM skymp_servers WHERE id = ? LIMIT 1`,
-    [serverId],
+    [uuidBuffer(serverId)],
   );
   const row = rows[0];
   return row ? decodeServer(row) : null;
@@ -137,6 +135,6 @@ export async function setSkyMpServerStatus(
   connection = redactedConnection(connection);
   await connection.execute(
     "UPDATE skymp_servers SET status = ?, updated_at = ? WHERE id = ?",
-    [status, updatedAt, serverId],
+    [status, updatedAt, uuidBuffer(serverId)],
   );
 }
