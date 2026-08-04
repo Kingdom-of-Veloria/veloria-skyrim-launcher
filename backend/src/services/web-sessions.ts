@@ -6,7 +6,7 @@ import type { AuthenticatedAccount, WebPublicAccount } from "./authenticate.js";
 const csrfDomain = "veloria:web-session-csrf:v1\0";
 
 export class WebSessionError extends Error {
-  constructor(readonly code: "authentication_required" | "csrf_invalid" | "session_unavailable") {
+  constructor(readonly code: "authentication_failed" | "authentication_required" | "csrf_invalid" | "session_unavailable") {
     super(code);
     this.name = "WebSessionError";
   }
@@ -60,16 +60,19 @@ export class WebSessionService {
     const csrfToken = csrfFor(sessionToken, this.#csrfKey);
     const expiresAt = new Date(now.getTime() + this.options.sessionLifetimeSeconds * 1_000);
     try {
-      await this.options.sessions.createWebSession({
+      const created = await this.options.sessions.createWebSession({
         id: this.options.random.uuidV7(),
         accountId: authenticated.accountId,
+        expectedAuthVersion: authenticated.authVersion,
         sessionToken,
         csrfToken,
         expiresAt,
         createdAt: now,
       });
+      if (created === null) throw new WebSessionError("authentication_failed");
       return { sessionToken, view: { account: authenticated.account, csrfToken } };
-    } catch {
+    } catch (error) {
+      if (error instanceof WebSessionError) throw error;
       throw new WebSessionError("session_unavailable");
     }
   }

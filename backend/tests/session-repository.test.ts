@@ -31,6 +31,7 @@ describe("web-session repository boundary", () => {
           state: "active",
           game_ready: 1,
           version: "1",
+          auth_version: "1",
           created_at: now,
           updated_at: now,
         }] as RowDataPacket[], []];
@@ -48,6 +49,7 @@ describe("web-session repository boundary", () => {
         state: "active",
         gameReady: true,
         version: 1n,
+        authVersion: 1n,
         createdAt: now,
         updatedAt: now,
       },
@@ -56,6 +58,30 @@ describe("web-session repository boundary", () => {
     });
     expect(calls[0]?.values).toEqual([sha256(token), now]);
     expect(JSON.stringify(calls)).not.toContain(token);
+  });
+
+  it("defensively rejects a session row whose account is no longer email verified", async () => {
+    const pool = {
+      async execute() {
+        return [[{
+          account_id: uuidToBuffer(accountId),
+          csrf_digest: sha256(csrf),
+          expires_at: expiresAt,
+          id: uuidToBuffer(accountId),
+          email_display: "Player@Example.com",
+          character_name_display: "Elara Snow",
+          email_verified_at: null,
+          state: "active",
+          game_ready: 1,
+          version: "1",
+          auth_version: "2",
+          created_at: now,
+          updated_at: now,
+        }] as RowDataPacket[], []];
+      },
+    } as unknown as Pool;
+
+    await expect(new MySqlSessionRepository(pool).findWebSession(token, now)).resolves.toBeNull();
   });
 
   it("revokes by digest idempotently without returning existence", async () => {

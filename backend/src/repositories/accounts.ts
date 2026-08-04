@@ -38,6 +38,7 @@ export interface PublicAccount {
   state: AccountState;
   gameReady: boolean;
   version: bigint;
+  authVersion: bigint;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -64,7 +65,8 @@ export function publicAccountFromRow(row: RowDataPacket): PublicAccount {
     typeof row.character_name_display !== "string" ||
     (row.email_verified_at !== null && !(row.email_verified_at instanceof Date)) ||
     (row.game_ready !== 0 && row.game_ready !== 1) ||
-    (typeof row.version !== "string" && typeof row.version !== "bigint" && typeof row.version !== "number")
+    (typeof row.version !== "string" && typeof row.version !== "bigint" && typeof row.version !== "number") ||
+    (typeof row.auth_version !== "string" && typeof row.auth_version !== "bigint" && typeof row.auth_version !== "number")
   ) return invalidRepositoryValue();
   return {
     id: uuidValue(row.id),
@@ -74,6 +76,7 @@ export function publicAccountFromRow(row: RowDataPacket): PublicAccount {
     state: accountState(row.state),
     gameReady: row.game_ready === 1,
     version: BigInt(row.version),
+    authVersion: BigInt(row.auth_version),
     createdAt: dateValue(row.created_at),
     updatedAt: dateValue(row.updated_at),
   };
@@ -122,6 +125,7 @@ export class MySqlAccountRepository implements AccountRepository {
         state: input.state,
         gameReady: input.gameReady,
         version: 1n,
+        authVersion: 1n,
         createdAt: input.createdAt,
         updatedAt: input.createdAt,
       };
@@ -133,7 +137,7 @@ export class MySqlAccountRepository implements AccountRepository {
       const column = identity.kind === "email" ? "email_normalized" : "character_name_normalized";
       const [rows] = await this.pool.execute<RowDataPacket[]>(
         `SELECT id, email_display, character_name_display, password_hash, email_verified_at,
-          state, game_ready, version, created_at, updated_at
+          state, game_ready, version, auth_version, created_at, updated_at
          FROM accounts WHERE ${column} = ? LIMIT 1`,
         [normalizedIdentityBytes(identity.value)],
       );
@@ -162,7 +166,8 @@ export class MySqlAccountRepository implements AccountRepository {
       );
       if (!accounts[0]) return invalidRepositoryValue();
       await transaction.execute(
-        "UPDATE accounts SET password_hash = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        `UPDATE accounts SET password_hash = ?, updated_at = ?, version = version + 1,
+          auth_version = auth_version + 1 WHERE id = ?`,
         [hash, now, id],
       );
       await transaction.execute(

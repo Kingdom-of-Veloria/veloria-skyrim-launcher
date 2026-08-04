@@ -17,6 +17,7 @@ export interface WebPublicAccount {
 
 export interface AuthenticatedAccount {
   accountId: string;
+  authVersion: bigint;
   account: WebPublicAccount;
 }
 
@@ -95,7 +96,7 @@ export async function createAuthenticate(options: {
       ) {
         throw new AuthenticationError("authentication_failed");
       }
-      return { accountId: account.id, account: safeAccount(account) };
+      return { accountId: account.id, authVersion: account.authVersion, account: safeAccount(account) };
     } catch (error) {
       if (error instanceof AuthenticationError) throw error;
       throw new AuthenticationError("authentication_unavailable");

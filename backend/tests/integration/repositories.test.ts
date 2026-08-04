@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../../src/db/migrate.js";
 import { withTransaction } from "../../src/db/transaction.js";
@@ -8,6 +8,9 @@ import { MySqlRegistrationRepository } from "../../src/repositories/registration
 import { MySqlEmailOutboxRepository, type NewEmailOutbox } from "../../src/repositories/email-outbox.js";
 import { MySqlSessionRepository } from "../../src/repositories/sessions.js";
 import { MySqlTicketRepository } from "../../src/repositories/tickets.js";
+import { createAuthenticate } from "../../src/services/authenticate.js";
+import { WebSessionService } from "../../src/services/web-sessions.js";
+import type { PasswordService } from "../../src/security/passwords.js";
 import { startMariaDb, type TestMariaDb } from "../helpers/mariadb.js";
 
 function digest(value: string): Buffer {
@@ -16,6 +19,20 @@ function digest(value: string): Buffer {
 
 function binaryUuid(value: string): Buffer {
   return Buffer.from(value.replaceAll("-", ""), "hex");
+}
+
+function signal() {
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { release = resolve; });
+  return { reached, release };
+}
+
+function deterministicRandom(seed: number) {
+  let uuidCounter = seed;
+  return {
+    bytes: (length: number) => Buffer.alloc(length, seed),
+    uuidV7: () => `01987056-0000-7000-8000-${String(uuidCounter++).padStart(12, "0")}`,
+  };
 }
 
 function outbox(id: string, label: string, at: Date): NewEmailOutbox {
@@ -244,6 +261,7 @@ describe("account repositories", () => {
     await sessions.createWebSession({
       id: "01987056-0000-7000-8000-000000000402",
       accountId,
+      expectedAuthVersion: 1n,
       sessionToken: "synthetic-web-session",
       csrfToken: "synthetic-csrf-token",
       expiresAt: new Date("2026-08-04T02:00:00.000Z"),
@@ -276,22 +294,26 @@ describe("account repositories", () => {
 
     const [unchanged] = await database.pool.query<RowDataPacket[]>(
       `SELECT password_hash,
+        auth_version,
         (SELECT revoked_at FROM web_sessions WHERE account_id = accounts.id LIMIT 1) AS web_revoked_at
        FROM accounts WHERE id = ?`,
       [binaryUuid(accountId)],
     );
     expect(unchanged[0]?.password_hash).toBe("$argon2id$synthetic-original");
+    expect(unchanged[0]?.auth_version).toBe("1");
     expect(unchanged[0]?.web_revoked_at).toBeNull();
 
     await accounts.updatePasswordAndRevoke(binaryUuid(accountId), "$argon2id$synthetic-new", changedAt);
     const [changed] = await database.pool.query<RowDataPacket[]>(
       `SELECT password_hash,
+        auth_version,
         (SELECT revoked_at FROM web_sessions WHERE account_id = accounts.id LIMIT 1) AS web_revoked_at,
         (SELECT revoked_at FROM refresh_sessions WHERE account_id = accounts.id LIMIT 1) AS refresh_revoked_at
        FROM accounts WHERE id = ?`,
       [binaryUuid(accountId)],
     );
     expect(changed[0]?.password_hash).toBe("$argon2id$synthetic-new");
+    expect(changed[0]?.auth_version).toBe("2");
     expect(changed[0]?.web_revoked_at).toEqual(changedAt);
     expect(changed[0]?.refresh_revoked_at).toEqual(changedAt);
   });
@@ -303,6 +325,7 @@ describe("session and ticket repositories", () => {
     await expect(sessions.createWebSession({
       id: "01987056-0000-7000-8000-000000000410",
       accountId,
+      expectedAuthVersion: 2n,
       sessionToken: token,
       csrfToken: "synthetic-second-csrf",
       expiresAt: new Date("2026-08-04T02:00:00.000Z"),
@@ -337,6 +360,188 @@ describe("session and ticket repositories", () => {
       .resolves.toBeUndefined();
     await expect(sessions.findWebSession(token, new Date("2026-08-03T02:20:00.000Z")))
       .resolves.toBeNull();
+  });
+
+  it("blocks stale old-password issuance behind a concurrent auth-revision update", async () => {
+    const raceAccountId = "01987056-0000-7000-8000-000000000450";
+    const oldHash = "$argon2id$synthetic-race-old";
+    const newHash = "$argon2id$synthetic-race-new";
+    const oldPassword = "synthetic race old password";
+    await withTransaction(database.pool, (transaction) => accounts.create({
+      id: raceAccountId,
+      emailDisplay: "Race@Example.test",
+      emailNormalized: "race@example.test",
+      characterNameDisplay: "Race Hero",
+      characterNameNormalized: "race hero",
+      passwordHash: oldHash,
+      state: "active",
+      gameReady: true,
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      createdAt,
+    }, transaction));
+    await accounts.markEmailVerified(binaryUuid(raceAccountId), createdAt);
+
+    const passwordService: PasswordService = {
+      validate: () => {},
+      needsRehash: () => false,
+      hash: async () => "$argon2id$synthetic-race-dummy",
+      verify: async (hash, candidate) => hash === oldHash && candidate === oldPassword,
+    };
+    const authenticate = await createAuthenticate({
+      accounts,
+      passwordService,
+      random: deterministicRandom(70),
+    });
+    const authenticated = await authenticate("race@example.test", oldPassword);
+    expect(authenticated.account).not.toHaveProperty("authVersion");
+
+    const mutation = await database.pool.getConnection();
+    const issuanceLock = signal();
+    let mutationCommitted = false;
+    try {
+      await mutation.beginTransaction();
+      await mutation.execute("SELECT id FROM accounts WHERE id = ? FOR UPDATE", [binaryUuid(raceAccountId)]);
+      await mutation.execute(
+        `UPDATE accounts SET password_hash = ?, auth_version = auth_version + 1,
+          version = version + 1, updated_at = ? WHERE id = ?`,
+        [newHash, new Date("2026-08-03T02:30:00.000Z"), binaryUuid(raceAccountId)],
+      );
+      await mutation.execute(
+        "UPDATE web_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?",
+        [new Date("2026-08-03T02:30:00.000Z"), binaryUuid(raceAccountId)],
+      );
+      await mutation.execute(
+        `UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, ?), updated_at = ?
+         WHERE account_id = ?`,
+        [
+          new Date("2026-08-03T02:30:00.000Z"),
+          new Date("2026-08-03T02:30:00.000Z"),
+          binaryUuid(raceAccountId),
+        ],
+      );
+
+      const lockAwarePool = {
+        async execute(sql: string, values: unknown[]) {
+          issuanceLock.release();
+          return database.pool.execute(sql, values);
+        },
+        async getConnection() {
+          const connection = await database.pool.getConnection();
+          const wrapped = {
+            beginTransaction: () => connection.beginTransaction(),
+            commit: () => connection.commit(),
+            rollback: () => connection.rollback(),
+            release: () => connection.release(),
+            execute(sql: string, values: unknown[]) {
+              if (sql.includes("FOR UPDATE")) issuanceLock.release();
+              return connection.execute(sql, values);
+            },
+          } as unknown as PoolConnection;
+          return wrapped;
+        },
+      } as unknown as Pool;
+      const raceSessions = new MySqlSessionRepository(lockAwarePool);
+      const webSessions = new WebSessionService({
+        sessions: raceSessions,
+        clock: { now: () => new Date("2026-08-03T02:31:00.000Z") },
+        random: deterministicRandom(80),
+        csrfKey: Buffer.alloc(32, 0x33),
+        sessionLifetimeSeconds: 28_800,
+      });
+
+      const issuance = webSessions.issue(authenticated).catch((error: unknown) => error);
+      await issuanceLock.reached;
+      await mutation.commit();
+      mutationCommitted = true;
+
+      await expect(issuance).resolves.toMatchObject({ code: "authentication_failed" });
+      const [created] = await database.pool.query<RowDataPacket[]>(
+        "SELECT id FROM web_sessions WHERE account_id = ?",
+        [binaryUuid(raceAccountId)],
+      );
+      expect(created).toEqual([]);
+    } finally {
+      if (!mutationCommitted) await mutation.rollback();
+      mutation.release();
+    }
+  });
+
+  it("stops accepting an issued session when email verification is removed", async () => {
+    const transitionAccountId = "01987056-0000-7000-8000-000000000460";
+    await withTransaction(database.pool, (transaction) => accounts.create({
+      id: transitionAccountId,
+      emailDisplay: "Transition@Example.test",
+      emailNormalized: "transition@example.test",
+      characterNameDisplay: "Transition Hero",
+      characterNameNormalized: "transition hero",
+      passwordHash: "$argon2id$synthetic-transition",
+      state: "active",
+      gameReady: true,
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      createdAt,
+    }, transaction));
+    await accounts.markEmailVerified(binaryUuid(transitionAccountId), createdAt);
+    const current = await accounts.findForLogin({ kind: "email", value: "transition@example.test" });
+    const transitionToken = "synthetic-transition-web-session";
+    await sessions.createWebSession({
+      id: "01987056-0000-7000-8000-000000000461",
+      accountId: transitionAccountId,
+      expectedAuthVersion: current!.authVersion,
+      sessionToken: transitionToken,
+      csrfToken: "synthetic-transition-csrf",
+      expiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    });
+
+    await database.pool.execute(
+      `UPDATE accounts SET email_verified_at = NULL, auth_version = auth_version + 1,
+       version = version + 1 WHERE id = ?`,
+      [binaryUuid(transitionAccountId)],
+    );
+
+    await expect(sessions.findWebSession(transitionToken, new Date("2026-08-03T02:40:00.000Z")))
+      .resolves.toBeNull();
+  });
+
+  it("advances the authentication revision during global session revocation", async () => {
+    const revokeAccountId = "01987056-0000-7000-8000-000000000470";
+    await withTransaction(database.pool, (transaction) => accounts.create({
+      id: revokeAccountId,
+      emailDisplay: "Revoke@Example.test",
+      emailNormalized: "revoke@example.test",
+      characterNameDisplay: "Revoke Hero",
+      characterNameNormalized: "revoke hero",
+      passwordHash: "$argon2id$synthetic-revoke",
+      state: "active",
+      gameReady: true,
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      createdAt,
+    }, transaction));
+    await accounts.markEmailVerified(binaryUuid(revokeAccountId), createdAt);
+    await sessions.createWebSession({
+      id: "01987056-0000-7000-8000-000000000471",
+      accountId: revokeAccountId,
+      expectedAuthVersion: 1n,
+      sessionToken: "synthetic-revoke-web-session",
+      csrfToken: "synthetic-revoke-csrf",
+      expiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    });
+
+    await sessions.revokeAllForAccount(
+      binaryUuid(revokeAccountId),
+      new Date("2026-08-03T02:45:00.000Z"),
+    );
+
+    await expect(accounts.findForLogin({ kind: "email", value: "revoke@example.test" }))
+      .resolves.toMatchObject({ authVersion: 2n });
+    await expect(sessions.findWebSession(
+      "synthetic-revoke-web-session",
+      new Date("2026-08-03T02:46:00.000Z"),
+    )).resolves.toBeNull();
   });
 
   it("rotates refresh tokens once and treats the concurrent second use as replay", async () => {

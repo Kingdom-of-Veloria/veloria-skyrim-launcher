@@ -1,4 +1,4 @@
-import { appendFile, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,7 +58,19 @@ describe("unified account migrations", () => {
       { version: 3, name: "003_account_registration.sql" },
       { version: 4, name: "004_email_outbox.sql" },
       { version: 5, name: "005_verification_outbox_eligibility.sql" },
+      { version: 6, name: "006_account_auth_version.sql" },
     ]);
+
+    const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name = 'auth_version'
+    `);
+    expect(authVersionColumns).toEqual([{
+      column_type: "bigint(20) unsigned",
+      is_nullable: "NO",
+      column_default: "1",
+    }]);
 
     const [foreignKeys] = await database.pool.query<RowDataPacket[]>(`
       SELECT table_name, column_name, referenced_table_name
@@ -75,6 +87,45 @@ describe("unified account migrations", () => {
       }),
     ]));
   });
+
+  it("adds auth_version safely when upgrading a populated version-5 schema", async () => {
+    const upgradeDatabase = await startMariaDb();
+    const sourceDirectory = fileURLToPath(new URL("../../src/db/migrations", import.meta.url));
+    const versionFiveDirectory = await mkdtemp(join(tmpdir(), "veloria-task-5-version-five-"));
+    try {
+      const migrationNames = await readdir(sourceDirectory);
+      for (let version = 1; version <= 5; version += 1) {
+        const prefix = String(version).padStart(3, "0");
+        const name = migrationNames.find((candidate) => candidate.startsWith(`${prefix}_`))!;
+        await cp(join(sourceDirectory, name), join(versionFiveDirectory, name));
+      }
+      await runMigrations(upgradeDatabase.pool, { migrationsDirectory: versionFiveDirectory });
+      const accountId = Buffer.from("01987056000070008000000000000130", "hex");
+      const now = new Date("2026-08-03T00:00:00.000Z");
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO accounts (
+          id, email_display, email_normalized, character_name_display, character_name_normalized,
+          password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+        [
+          accountId, "Upgrade@example.test", Buffer.from("upgrade@example.test"),
+          "Upgrade Hero", Buffer.from("upgrade hero"), "$argon2id$synthetic-upgrade",
+          now, now, now,
+        ],
+      );
+
+      await runMigrations(upgradeDatabase.pool);
+
+      const [rows] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT auth_version FROM accounts WHERE id = ?",
+        [accountId],
+      );
+      expect(rows).toEqual([{ auth_version: "1" }]);
+    } finally {
+      await upgradeDatabase.stop();
+      await rm(versionFiveDirectory, { recursive: true, force: true });
+    }
+  }, 180_000);
 
   it("uses BINARY(16) for every persistent UUID and never creates characters", async () => {
     const tableNames = await database.tableNames();
@@ -173,6 +224,7 @@ describe("unified account migrations", () => {
         { version: 3, name: "003_account_registration.sql", checksum_length: 32 },
         { version: 4, name: "004_email_outbox.sql", checksum_length: 32 },
         { version: 5, name: "005_verification_outbox_eligibility.sql", checksum_length: 32 },
+        { version: 6, name: "006_account_auth_version.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

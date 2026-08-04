@@ -31,6 +31,7 @@ function account(overrides: Partial<AccountWithPassword> = {}): AccountWithPassw
     state: "active",
     gameReady: true,
     version: 1n,
+    authVersion: 1n,
     passwordHash: "$argon2id$synthetic-player",
     createdAt: new Date("2026-08-01T12:00:00.000Z"),
     updatedAt: new Date("2026-08-01T12:00:00.000Z"),
@@ -70,6 +71,7 @@ class MemorySessions {
   readonly accounts = new Map<string, AccountWithPassword>();
   createCount = 0;
   revokeCount = 0;
+  beforeCreate: (() => void) | undefined;
 
   constructor(seed?: AccountWithPassword) {
     if (seed) this.accounts.set(seed.id, structuredClone(seed));
@@ -82,7 +84,20 @@ class MemorySessions {
     csrfToken: string;
     expiresAt: Date;
     createdAt: Date;
-  }): Promise<string> {
+    expectedAuthVersion?: bigint;
+  }): Promise<string | null> {
+    const beforeCreate = this.beforeCreate;
+    this.beforeCreate = undefined;
+    beforeCreate?.();
+    const current = this.accounts.get(input.accountId);
+    if (
+      beforeCreate && (
+        !current ||
+        input.expectedAuthVersion !== current.authVersion ||
+        current.state !== "active" ||
+        current.emailVerifiedAt === null
+      )
+    ) return null;
     this.createCount += 1;
     this.rows.push({
       id: input.id,
@@ -100,7 +115,7 @@ class MemorySessions {
     const row = this.rows.find((candidate) => candidate.sessionDigest.equals(digest(sessionToken)));
     if (!row || row.revokedAt || row.expiresAt.getTime() <= at.getTime()) return null;
     const found = this.accounts.get(row.accountId);
-    if (!found || found.state !== "active") return null;
+    if (!found || found.state !== "active" || found.emailVerifiedAt === null) return null;
     return {
       accountId: found.id,
       account: structuredClone(found),
@@ -227,6 +242,24 @@ describe("web authentication", () => {
     await app.close();
   });
 
+  it("denies a stale login when credentials change after verification but before session insertion", async () => {
+    const { app, sessions } = await webApp();
+    sessions.beforeCreate = () => {
+      const current = sessions.accounts.values().next().value as AccountWithPassword;
+      current.passwordHash = "$argon2id$synthetic-replaced";
+      current.authVersion += 1n;
+      for (const row of sessions.rows) row.revokedAt = now;
+    };
+
+    const response = await login(app);
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "authentication_failed" });
+    expect(sessions.createCount).toBe(0);
+    expect(response.headers["set-cookie"]).toBeUndefined();
+    await app.close();
+  });
+
   it("does startup Argon2 work and a real dummy verification for a missing identity", async () => {
     const { app, passwords, sessions } = await webApp({ account: null });
     const response = await login(app, "missing@example.com");
@@ -315,6 +348,21 @@ describe("web authentication", () => {
     });
     expect(response.body).not.toContain(cookie.split("=")[1]);
     expect(response.headers["cache-control"]).toBe("no-store");
+    await app.close();
+  });
+
+  it("rejects a session after its account loses email verification", async () => {
+    const { app, sessions } = await webApp();
+    const created = await login(app);
+    const cookie = cookieFrom(created).split(";")[0]!;
+    const current = sessions.accounts.values().next().value as AccountWithPassword;
+    current.emailVerifiedAt = null;
+
+    const response = await app.inject({ method: "GET", url: "/auth/web/session", headers: { cookie } });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ error: "authentication_required" });
+    expect(cookieFrom(response)).toContain("Max-Age=0");
     await app.close();
   });
 

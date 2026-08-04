@@ -14,6 +14,7 @@ import {
 export interface NewWebSession {
   id: string;
   accountId: string;
+  expectedAuthVersion: bigint;
   sessionToken: string;
   csrfToken: string;
   expiresAt: Date;
@@ -48,7 +49,7 @@ export interface ActiveWebSession {
 }
 
 export interface SessionRepository {
-  createWebSession(input: NewWebSession): Promise<string>;
+  createWebSession(input: NewWebSession): Promise<string | null>;
   findWebSession(sessionToken: string, now: Date): Promise<ActiveWebSession | null>;
   revokeWebSession(sessionToken: string, now: Date): Promise<void>;
   rotateRefresh(input: RefreshRotation): Promise<RotatedSession | "replay" | "invalid">;
@@ -58,19 +59,35 @@ export interface SessionRepository {
 export class MySqlSessionRepository implements SessionRepository {
   constructor(private readonly pool: Pool) {}
 
-  async createWebSession(input: NewWebSession): Promise<string> {
-    return repositoryOperation(async () => {
-      await this.pool.execute(
+  async createWebSession(input: NewWebSession): Promise<string | null> {
+    if (typeof input.expectedAuthVersion !== "bigint" || input.expectedAuthVersion < 1n) {
+      return invalidRepositoryValue();
+    }
+    const accountId = uuidBytes(input.accountId);
+    return repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
+      const [accounts] = await transaction.execute<RowDataPacket[]>(
+        `SELECT auth_version, state, email_verified_at
+         FROM accounts WHERE id = ? FOR UPDATE`,
+        [accountId],
+      );
+      const account = accounts[0];
+      if (
+        !account ||
+        BigInt(account.auth_version) !== input.expectedAuthVersion ||
+        account.state !== "active" ||
+        !(account.email_verified_at instanceof Date)
+      ) return null;
+      await transaction.execute(
         `INSERT INTO web_sessions (
           id, session_digest, account_id, csrf_digest, expires_at, last_used_at, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
-          uuidBytes(input.id), tokenDigest(input.sessionToken), uuidBytes(input.accountId),
+          uuidBytes(input.id), tokenDigest(input.sessionToken), accountId,
           tokenDigest(input.csrfToken), input.expiresAt, input.createdAt, input.createdAt,
         ],
       );
       return input.sessionToken;
-    });
+    }));
   }
 
   async findWebSession(sessionToken: string, now: Date): Promise<ActiveWebSession | null> {
@@ -78,16 +95,17 @@ export class MySqlSessionRepository implements SessionRepository {
       const [rows] = await this.pool.execute<RowDataPacket[]>(
         `SELECT ws.account_id, ws.csrf_digest, ws.expires_at,
           a.id, a.email_display, a.character_name_display, a.email_verified_at,
-          a.state, a.game_ready, a.version, a.created_at, a.updated_at
+          a.state, a.game_ready, a.version, a.auth_version, a.created_at, a.updated_at
          FROM web_sessions ws
          JOIN accounts a ON a.id = ws.account_id
          WHERE ws.session_digest = ? AND ws.revoked_at IS NULL AND ws.expires_at > ?
-           AND a.state = 'active'
+           AND a.state = 'active' AND a.email_verified_at IS NOT NULL
          LIMIT 1`,
         [tokenDigest(sessionToken), now],
       );
       const row = rows[0];
       if (!row) return null;
+      if (row.email_verified_at === null) return null;
       if (!(row.csrf_digest instanceof Uint8Array) || row.csrf_digest.byteLength !== 32) {
         return invalidRepositoryValue();
       }
@@ -181,6 +199,10 @@ export class MySqlSessionRepository implements SessionRepository {
       await transaction.execute(
         "UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE account_id = ?",
         [now, now, id],
+      );
+      await transaction.execute(
+        "UPDATE accounts SET auth_version = auth_version + 1, version = version + 1, updated_at = ? WHERE id = ?",
+        [now, id],
       );
     }));
   }

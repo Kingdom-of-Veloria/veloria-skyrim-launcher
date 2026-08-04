@@ -93,6 +93,9 @@ export async function registerWebAuthRoutes(app: FastifyInstance, options: {
         if (error instanceof AuthenticationError && error.code === "authentication_failed") {
           return reply.code(401).send({ error: "authentication_failed" });
         }
+        if (error instanceof WebSessionError && error.code === "authentication_failed") {
+          return reply.code(401).send({ error: "authentication_failed" });
+        }
         return reply.code(503).send({ error: "authentication_unavailable" });
       }
     });
