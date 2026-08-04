@@ -136,6 +136,11 @@ async function composeConfiguredApp(
         serverKeysFile: config.bridge.serverKeysFile,
         redisUrl: config.bridge.redisUrl,
       },
+      authoritativeSkyMpAdmission: {
+        databasePool: pool,
+        ticketDigestKey: keys.gameTicketDigestKey,
+        audience: config.gameTickets.audience,
+      },
     });
   } catch {
     if (pool) {

@@ -95,6 +95,11 @@ describe("production server bootstrap", () => {
           audience: "skymp:production:veloria-one",
           lifetimeSeconds: 60,
         }));
+        expect(options.authoritativeSkyMpAdmission).toEqual(expect.objectContaining({
+          databasePool: pool,
+          ticketDigestKey: expect.any(Uint8Array),
+          audience: "skymp:production:veloria-one",
+        }));
         expect(options.recoveryApi).toEqual(expect.objectContaining({
           repository: expect.any(Object),
           accounts: expect.any(Object),

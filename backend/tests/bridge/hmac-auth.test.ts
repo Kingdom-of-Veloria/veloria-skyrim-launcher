@@ -382,19 +382,29 @@ describe("Fastify SkyMP authentication plugins", () => {
       getConnection: async () => { throw new Error("not queried during registration"); },
       end: async () => { poolClosed = true; },
     };
+    const authority = {
+      databasePool: databasePool as never,
+      serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+      redisUrl: "rediss://synthetic.invalid:6380",
+      redisClientFactory: () => ({
+        set: async () => "OK" as const,
+        get: async () => null,
+        del: async () => 0,
+        ping: async () => "PONG" as const,
+        quit: async () => { redisClosed = true; return "OK"; },
+      }),
+    };
+    await expect(buildApp({
+      mode: "production",
+      authoritativeSkyMpAuthentication: authority,
+    })).rejects.toThrow("bridge_dependencies_required");
     const app = await buildApp({
       mode: "production",
-      authoritativeSkyMpAuthentication: {
+      authoritativeSkyMpAuthentication: authority,
+      authoritativeSkyMpAdmission: {
         databasePool: databasePool as never,
-        serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
-        redisUrl: "rediss://synthetic.invalid:6380",
-        redisClientFactory: () => ({
-          set: async () => "OK",
-          get: async () => null,
-          del: async () => 0,
-          ping: async () => "PONG",
-          quit: async () => { redisClosed = true; return "OK"; },
-        }),
+        ticketDigestKey: Buffer.alloc(32, 0x61),
+        audience: "skymp:production:veloria-one",
       },
     });
     expect(app.hasPlugin("kov-skymp-auth")).toBe(true);
@@ -458,6 +468,11 @@ describe("Fastify SkyMP authentication plugins", () => {
           ping: async () => "PONG",
           quit: async () => { redisCloseCount += 1; return "OK"; },
         }),
+      },
+      authoritativeSkyMpAdmission: {
+        databasePool: databasePool as never,
+        ticketDigestKey: Buffer.alloc(32, 0x62),
+        audience: "skymp:production:veloria-one",
       },
       registerRoutes: async (instance) => {
         instance.post(target, { config: { skyMpAuthenticated: true } }, async (request) => ({

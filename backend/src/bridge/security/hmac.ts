@@ -27,6 +27,10 @@ export interface AuthenticatedSkyMpServer {
   readonly publicName: string;
   readonly capabilities: readonly string[];
   readonly keyVersion: string;
+  readonly requestDigest: Uint8Array;
+  readonly requestTimestamp: Date;
+  readonly nonceDigest: Uint8Array;
+  readonly nonceExpiresAt: Date;
 }
 
 export type SkyMpAuthenticationErrorCode =
@@ -208,19 +212,35 @@ export async function verifySkyMpRequest(
   if (!secret) return reject("key_version_rejected");
   if (!signatureMatches(canonical, secret, headers.signature)) return reject("signature_rejected");
 
+  let nonceReservation;
   try {
-    await new NonceGuard(context.redis, context.clock).reserve(server.id, headers.nonce);
+    nonceReservation = await new NonceGuard(context.redis, context.clock).reserve(server.id, headers.nonce);
   } catch (error) {
     if (error instanceof NonceGuardError && error.code === "nonce_reused") return reject("nonce_reused");
     return reject("authentication_unavailable");
   }
 
   const capabilities = Object.freeze([...server.capabilities]);
-  return Object.freeze({
+  const authenticated: AuthenticatedSkyMpServer = {
     id: server.id,
     environment: server.environment,
     publicName: server.publicName,
     capabilities,
     keyVersion: headers.keyVersion,
+  } as AuthenticatedSkyMpServer;
+  Object.defineProperties(authenticated, {
+    requestDigest: {
+      value: Buffer.from(bodySha256, "hex"), enumerable: false, writable: false, configurable: false,
+    },
+    requestTimestamp: {
+      value: new Date(requestSeconds * 1_000), enumerable: false, writable: false, configurable: false,
+    },
+    nonceDigest: {
+      value: Buffer.from(nonceReservation.nonceDigest), enumerable: false, writable: false, configurable: false,
+    },
+    nonceExpiresAt: {
+      value: new Date(nonceReservation.expiresAt), enumerable: false, writable: false, configurable: false,
+    },
   });
+  return Object.freeze(authenticated);
 }
