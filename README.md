@@ -47,7 +47,7 @@ Production deployment remains intentionally disabled. The public SkyMP listener,
 
 The TypeScript account API lives in `backend/`. Its only production public origin is `https://api.kingdomsofveloria.com`; it is intended to sit behind a TLS-terminating reverse proxy while the Fastify process listens on loopback. Runtime configuration is supplied only through environment variables and is rejected when required production values are missing.
 
-Character-name compatibility is intentionally narrow in V1: Latin-script letters (including Latin diacritics), decimal digits, collapsed ordinary spaces, ASCII hyphens, and ASCII apostrophes. Other scripts and non-Latin combining marks are rejected to keep account identity comparisons auditable and resistant to cross-script spoofing.
+Character-name compatibility is intentionally narrow in V1: Latin-script letters whose compatibility-decomposed base (after removing diacritics) case-folds entirely to ASCII letters, decimal digits, collapsed ordinary spaces, ASCII hyphens, and ASCII apostrophes. Common accented letters such as `É`, `ñ`, and `ü` remain valid; Latin homoglyph bases such as dotless `ı` and Latin alpha `ɑ`, other scripts, and non-Latin combining marks are rejected to keep account identity comparisons auditable and resistant to spoofing.
 
 The password hashing policy is selected once at process startup with `ARGON2_MEMORY_COST_KIB` (19,456–131,072; default 65,536), `ARGON2_TIME_COST` (2–5; default 3), and `ARGON2_PARALLELISM` (1–4; default 1). Invalid values stop configuration loading, and request handling cannot override the bound Argon2id costs.
 

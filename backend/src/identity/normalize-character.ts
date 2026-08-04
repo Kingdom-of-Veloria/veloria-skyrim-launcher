@@ -53,11 +53,19 @@ function reservedKey(value: string): string {
     .replace(/[ '\-]/gu, "");
 }
 
+function hasAsciiCompatibilityBase(character: string): boolean {
+  const foldedBase = localeIndependentFold(
+    character.normalize("NFKD").replace(/\p{M}/gu, ""),
+  );
+  return /^[a-z]+$/u.test(foldedBase);
+}
+
 /**
  * V1 character identities intentionally use a narrow, auditable repertoire:
- * Latin-script letters, decimal digits, ordinary spaces, ASCII apostrophes,
- * and ASCII hyphens. A combining mark is accepted only as part of an NFC
- * Latin-letter sequence and only when Unicode assigns it to the Latin script.
+ * Latin-script letters whose compatibility base folds to ASCII, decimal
+ * digits, ordinary spaces, ASCII apostrophes, and ASCII hyphens. A combining
+ * mark is accepted only as part of an NFC Latin-letter sequence and only when
+ * Unicode assigns it to the Latin script.
  */
 function hasValidLatinSequence(value: string): boolean {
   let hasBase = false;
@@ -65,7 +73,7 @@ function hasValidLatinSequence(value: string): boolean {
 
   for (const character of value) {
     if (letter.test(character)) {
-      if (!latinScript.test(character)) return false;
+      if (!latinScript.test(character) || !hasAsciiCompatibilityBase(character)) return false;
       hasBase = true;
       hasLatinMarkBase = true;
     } else if (decimalDigit.test(character)) {

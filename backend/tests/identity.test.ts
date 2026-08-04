@@ -91,7 +91,7 @@ describe("character identity normalization", () => {
       expect(() => normalizeCharacterName(value)).toThrow("character_name_invalid");
     });
 
-  it.each(["admin", "Ad-M'in", "SYSTEM", "Game Master", "Аdmin"])
+  it.each(["admin", "Ad-M'in", "SYSTEM", "Game Master", "Аdmin", "admın", "ɑdmin"])
     ("rejects reserved or confusable staff identity %j", (value) => {
       expect(() => normalizeCharacterName(value)).toThrow("character_name_invalid");
     });
@@ -99,6 +99,7 @@ describe("character identity normalization", () => {
   it("accepts Latin-script letters with legitimate diacritics", () => {
     expect(normalizeCharacterName("Zoë d'Árcy").display).toBe("Zoë d'Árcy");
     expect(normalizeCharacterName("  E\u0301lara Snow  ").display).toBe("Élara Snow");
+    expect(normalizeCharacterName("Élise Peña Müller").display).toBe("Élise Peña Müller");
   });
 
   it.each([
