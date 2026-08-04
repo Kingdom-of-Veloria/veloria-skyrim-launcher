@@ -1,0 +1,174 @@
+import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { withTransaction } from "../db/transaction.js";
+import { MySqlAccountRepository } from "./accounts.js";
+import {
+  dateValue,
+  invalidRepositoryValue,
+  normalizedIdentityBytes,
+  repositoryOperation,
+  uuidBytes,
+} from "./boundary.js";
+
+export interface VerificationIssue {
+  readonly id: string;
+  readonly tokenDigest: Uint8Array;
+  readonly expiresAt: Date;
+  readonly createdAt: Date;
+}
+
+export interface PendingRegistration {
+  readonly accountId: string;
+  readonly emailDisplay: string;
+  readonly emailNormalized: string;
+  readonly characterNameDisplay: string;
+  readonly characterNameNormalized: string;
+  readonly passwordHash: string;
+  readonly termsVersion: string;
+  readonly termsAcceptedAt: Date;
+  readonly verificationId: string;
+  readonly tokenDigest: Uint8Array;
+  readonly verificationExpiresAt: Date;
+  readonly createdAt: Date;
+}
+
+export interface RegistrationRepository {
+  createPending(input: PendingRegistration, deliver: () => Promise<void>): Promise<void>;
+  replaceForUnverifiedEmail(
+    emailNormalized: string,
+    issue: VerificationIssue,
+    deliver: (emailDisplay: string) => Promise<void>,
+  ): Promise<"sent" | "ineligible">;
+  consume(tokenDigest: Uint8Array, consumedAt: Date): Promise<boolean>;
+}
+
+function verificationDigest(value: Uint8Array): Buffer {
+  if (!(value instanceof Uint8Array) || value.byteLength !== 32) return invalidRepositoryValue();
+  return Buffer.from(value);
+}
+
+function termsVersion(value: string): string {
+  if (typeof value !== "string" || value.length < 1 || value.length > 64) return invalidRepositoryValue();
+  return value;
+}
+
+export class MySqlRegistrationRepository implements RegistrationRepository {
+  readonly #accounts: MySqlAccountRepository;
+
+  constructor(private readonly pool: Pool) {
+    this.#accounts = new MySqlAccountRepository(pool);
+  }
+
+  async createPending(input: PendingRegistration, deliver: () => Promise<void>): Promise<void> {
+    await repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
+      await this.#accounts.create({
+        id: input.accountId,
+        emailDisplay: input.emailDisplay,
+        emailNormalized: input.emailNormalized,
+        characterNameDisplay: input.characterNameDisplay,
+        characterNameNormalized: input.characterNameNormalized,
+        passwordHash: input.passwordHash,
+        state: "active",
+        gameReady: false,
+        termsVersion: termsVersion(input.termsVersion),
+        termsAcceptedAt: input.termsAcceptedAt,
+        createdAt: input.createdAt,
+      }, transaction);
+      await transaction.execute(
+        `INSERT INTO email_verifications (
+          id, token_digest, account_id, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?)`,
+        [
+          uuidBytes(input.verificationId),
+          verificationDigest(input.tokenDigest),
+          uuidBytes(input.accountId),
+          input.verificationExpiresAt,
+          input.createdAt,
+        ],
+      );
+      // Delivery participates in the transaction: failure rolls back both rows,
+      // so a failed response cannot leave a usable undisclosed account or token.
+      await deliver();
+    }));
+  }
+
+  async replaceForUnverifiedEmail(
+    emailNormalized: string,
+    issue: VerificationIssue,
+    deliver: (emailDisplay: string) => Promise<void>,
+  ): Promise<"sent" | "ineligible"> {
+    return repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
+      const [accounts] = await transaction.execute<RowDataPacket[]>(
+        `SELECT id, email_display, email_verified_at
+         FROM accounts WHERE email_normalized = ? LIMIT 1 FOR UPDATE`,
+        [normalizedIdentityBytes(emailNormalized)],
+      );
+      const account = accounts[0];
+      if (!account || account.email_verified_at !== null || typeof account.email_display !== "string") {
+        return "ineligible";
+      }
+      await transaction.execute(
+        `UPDATE email_verifications SET consumed_at = ?
+         WHERE account_id = ? AND consumed_at IS NULL`,
+        [issue.createdAt, account.id],
+      );
+      await transaction.execute(
+        `INSERT INTO email_verifications (
+          id, token_digest, account_id, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?)`,
+        [
+          uuidBytes(issue.id),
+          verificationDigest(issue.tokenDigest),
+          account.id,
+          issue.expiresAt,
+          issue.createdAt,
+        ],
+      );
+      // A failed resend rolls back replacement, preserving the prior valid token.
+      await deliver(account.email_display);
+      return "sent";
+    }));
+  }
+
+  async consume(tokenDigest: Uint8Array, consumedAt: Date): Promise<boolean> {
+    const digest = verificationDigest(tokenDigest);
+    return repositoryOperation(() => withTransaction(this.pool, async (transaction) => {
+      const [matches] = await transaction.execute<RowDataPacket[]>(
+        "SELECT account_id FROM email_verifications WHERE token_digest = ? LIMIT 1",
+        [digest],
+      );
+      const match = matches[0];
+      if (!match || !(match.account_id instanceof Uint8Array)) return false;
+
+      // Account-first locking matches resend and prevents a token/account deadlock.
+      const [accounts] = await transaction.execute<RowDataPacket[]>(
+        "SELECT id, email_verified_at FROM accounts WHERE id = ? FOR UPDATE",
+        [match.account_id],
+      );
+      const account = accounts[0];
+      if (!account || account.email_verified_at !== null) return false;
+
+      const [verifications] = await transaction.execute<RowDataPacket[]>(
+        `SELECT id, expires_at, consumed_at FROM email_verifications
+         WHERE token_digest = ? AND account_id = ? FOR UPDATE`,
+        [digest, match.account_id],
+      );
+      const verification = verifications[0];
+      if (!verification || verification.consumed_at !== null) return false;
+      const expiresAt = dateValue(verification.expires_at);
+      if (expiresAt.getTime() <= consumedAt.getTime()) return false;
+
+      const [tokenResult] = await transaction.execute<ResultSetHeader>(
+        "UPDATE email_verifications SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+        [consumedAt, verification.id],
+      );
+      if (tokenResult.affectedRows !== 1) return false;
+      const [accountResult] = await transaction.execute<ResultSetHeader>(
+        `UPDATE accounts SET email_verified_at = ?, updated_at = ?, version = version + 1
+         WHERE id = ? AND email_verified_at IS NULL`,
+        [consumedAt, consumedAt, match.account_id],
+      );
+      if (accountResult.affectedRows !== 1) return invalidRepositoryValue();
+      return true;
+    }));
+  }
+}

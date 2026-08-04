@@ -25,6 +25,8 @@ export interface NewAccount {
   passwordHash: string;
   state: AccountState;
   gameReady: boolean;
+  termsVersion: string;
+  termsAcceptedAt: Date;
   createdAt: Date;
 }
 
@@ -92,8 +94,8 @@ export class MySqlAccountRepository implements AccountRepository {
       await tx.execute(
         `INSERT INTO accounts (
           id, email_display, email_normalized, character_name_display, character_name_normalized,
-          password_hash, state, game_ready, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           uuidBytes(input.id),
           input.emailDisplay,
@@ -101,6 +103,8 @@ export class MySqlAccountRepository implements AccountRepository {
           input.characterNameDisplay,
           normalizedIdentityBytes(input.characterNameNormalized),
           validPasswordHash(input.passwordHash),
+          input.termsVersion,
+          input.termsAcceptedAt,
           accountState(input.state),
           input.gameReady ? 1 : 0,
           input.createdAt,

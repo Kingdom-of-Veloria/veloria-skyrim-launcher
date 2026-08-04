@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../../src/db/migrate.js";
 import { withTransaction } from "../../src/db/transaction.js";
 import { MySqlAccountRepository } from "../../src/repositories/accounts.js";
+import { MySqlRegistrationRepository } from "../../src/repositories/registration.js";
 import { MySqlSessionRepository } from "../../src/repositories/sessions.js";
 import { MySqlTicketRepository } from "../../src/repositories/tickets.js";
 import { startMariaDb, type TestMariaDb } from "../helpers/mariadb.js";
@@ -20,6 +21,7 @@ let database: TestMariaDb;
 let accounts: MySqlAccountRepository;
 let sessions: MySqlSessionRepository;
 let tickets: MySqlTicketRepository;
+let registrations: MySqlRegistrationRepository;
 const accountId = "01987056-0000-7000-8000-000000000401";
 const createdAt = new Date("2026-08-03T02:00:00.000Z");
 
@@ -29,6 +31,7 @@ beforeAll(async () => {
   accounts = new MySqlAccountRepository(database.pool);
   sessions = new MySqlSessionRepository(database.pool);
   tickets = new MySqlTicketRepository(database.pool);
+  registrations = new MySqlRegistrationRepository(database.pool);
   await withTransaction(database.pool, (transaction) => accounts.create({
     id: accountId,
     emailDisplay: "Player@One.Example",
@@ -38,12 +41,116 @@ beforeAll(async () => {
     passwordHash: "$argon2id$synthetic-original",
     state: "active",
     gameReady: true,
+    termsVersion: "seven-edicts-v1",
+    termsAcceptedAt: createdAt,
     createdAt,
   }, transaction));
 }, 180_000);
 
 afterAll(async () => {
   await database?.stop();
+});
+
+describe("registration repository", () => {
+  it("commits the pending account and only the verification digest after delivery succeeds", async () => {
+    const token = "repository-registration-token";
+    const registrationId = "01987056-0000-7000-8000-000000000430";
+    let delivered = false;
+    await registrations.createPending({
+      accountId: registrationId,
+      emailDisplay: "Pending@example.test",
+      emailNormalized: "pending@example.test",
+      characterNameDisplay: "Pending Hero",
+      characterNameNormalized: "pending hero",
+      passwordHash: "$argon2id$synthetic-pending",
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      verificationId: "01987056-0000-7000-8000-000000000431",
+      tokenDigest: digest(token),
+      verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    }, async () => { delivered = true; });
+    expect(delivered).toBe(true);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT a.terms_version, a.terms_accepted_at, v.token_digest
+       FROM accounts a JOIN email_verifications v ON v.account_id = a.id
+       WHERE a.id = ?`,
+      [binaryUuid(registrationId)],
+    );
+    expect(rows).toEqual([{
+      terms_version: "seven-edicts-v1",
+      terms_accepted_at: createdAt,
+      token_digest: digest(token),
+    }]);
+    expect(JSON.stringify(rows)).not.toContain(token);
+  });
+
+  it("rolls back both account and token when delivery fails", async () => {
+    const registrationId = "01987056-0000-7000-8000-000000000432";
+    const failure = await registrations.createPending({
+      accountId: registrationId,
+      emailDisplay: "Rollback@example.test",
+      emailNormalized: "rollback@example.test",
+      characterNameDisplay: "Rollback Hero",
+      characterNameNormalized: "rollback hero",
+      passwordHash: "$argon2id$synthetic-rollback",
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      verificationId: "01987056-0000-7000-8000-000000000433",
+      tokenDigest: digest("mail-failure-token"),
+      verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    }, async () => { throw new Error("private mail failure detail"); }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "repository_unavailable" });
+    expect(JSON.stringify(failure)).not.toContain("private mail failure detail");
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT id FROM accounts WHERE id = ?",
+      [binaryUuid(registrationId)],
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("replaces prior tokens transactionally and consumes only the current token once", async () => {
+    const registrationId = "01987056-0000-7000-8000-000000000434";
+    const oldToken = "old-verification-token";
+    const currentToken = "current-verification-token";
+    await registrations.createPending({
+      accountId: registrationId,
+      emailDisplay: "Replace@example.test",
+      emailNormalized: "replace@example.test",
+      characterNameDisplay: "Replace Hero",
+      characterNameNormalized: "replace hero",
+      passwordHash: "$argon2id$synthetic-replace",
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      verificationId: "01987056-0000-7000-8000-000000000435",
+      tokenDigest: digest(oldToken),
+      verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+    }, async () => {});
+    await expect(registrations.replaceForUnverifiedEmail(
+      "replace@example.test",
+      {
+        id: "01987056-0000-7000-8000-000000000436",
+        tokenDigest: digest(currentToken),
+        expiresAt: new Date("2026-08-04T02:05:00.000Z"),
+        createdAt: new Date("2026-08-03T02:05:00.000Z"),
+      },
+      async (email) => { expect(email).toBe("Replace@example.test"); },
+    )).resolves.toBe("sent");
+    await expect(registrations.consume(digest(oldToken), new Date("2026-08-03T02:10:00.000Z")))
+      .resolves.toBe(false);
+    const results = await Promise.all([
+      registrations.consume(digest(currentToken), new Date("2026-08-03T02:10:00.000Z")),
+      registrations.consume(digest(currentToken), new Date("2026-08-03T02:10:00.000Z")),
+    ]);
+    expect(results.sort()).toEqual([false, true]);
+    const [account] = await database.pool.query<RowDataPacket[]>(
+      "SELECT email_verified_at FROM accounts WHERE id = ?",
+      [binaryUuid(registrationId)],
+    );
+    expect(account[0]?.email_verified_at).toEqual(new Date("2026-08-03T02:10:00.000Z"));
+  });
 });
 
 describe("account repositories", () => {

@@ -19,9 +19,9 @@ async function insertAccount(id: string, suffix: string): Promise<void> {
   await connection.execute(
     `INSERT INTO accounts (
       id, email_display, email_normalized, character_name_display, character_name_normalized,
-      password_hash, state, game_ready, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', 'active', 1, ?, ?)`,
-    [binaryUuid(id), `${suffix}@example.test`, Buffer.from(`${suffix}@example.test`), suffix, Buffer.from(suffix), at, at],
+      password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+    [binaryUuid(id), `${suffix}@example.test`, Buffer.from(`${suffix}@example.test`), suffix, Buffer.from(suffix), at, at, at],
   );
 }
 

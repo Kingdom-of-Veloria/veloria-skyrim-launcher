@@ -54,6 +54,7 @@ describe("unified account migrations", () => {
     expect(migrations).toEqual([
       { version: 1, name: "001_unified_accounts.sql" },
       { version: 2, name: "002_skymp_authority_bridge.sql" },
+      { version: 3, name: "003_account_registration.sql" },
     ]);
 
     const [foreignKeys] = await database.pool.query<RowDataPacket[]>(`
@@ -119,25 +120,25 @@ describe("unified account migrations", () => {
     await database.pool.execute(
       `INSERT INTO accounts (
         id, email_display, email_normalized, character_name_display, character_name_normalized,
-        password_hash, state, game_ready, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
-      [accountId, "One@example.test", Buffer.from("one@example.test"), "Hero One", Buffer.from("hero one"), "$argon2id$synthetic", now, now],
+        password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+      [accountId, "One@example.test", Buffer.from("one@example.test"), "Hero One", Buffer.from("hero one"), "$argon2id$synthetic", now, now, now],
     );
 
     await expect(database.pool.execute(
       `INSERT INTO accounts (
         id, email_display, email_normalized, character_name_display, character_name_normalized,
-        password_hash, state, game_ready, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
-      [Buffer.from("01987056000070008000000000000102", "hex"), "ONE@example.test", Buffer.from("one@example.test"), "Hero Two", Buffer.from("hero two"), "$argon2id$synthetic", now, now],
+        password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+      [Buffer.from("01987056000070008000000000000102", "hex"), "ONE@example.test", Buffer.from("one@example.test"), "Hero Two", Buffer.from("hero two"), "$argon2id$synthetic", now, now, now],
     )).rejects.toThrow();
 
     await expect(database.pool.execute(
       `INSERT INTO accounts (
         id, email_display, email_normalized, character_name_display, character_name_normalized,
-        password_hash, state, game_ready, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
-      [Buffer.from("01987056000070008000000000000103", "hex"), "two@example.test", Buffer.from("two@example.test"), "HERO ONE", Buffer.from("hero one"), "$argon2id$synthetic", now, now],
+        password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+      [Buffer.from("01987056000070008000000000000103", "hex"), "two@example.test", Buffer.from("two@example.test"), "HERO ONE", Buffer.from("hero one"), "$argon2id$synthetic", now, now, now],
     )).rejects.toThrow();
 
     await expect(database.pool.execute(
@@ -165,6 +166,7 @@ describe("unified account migrations", () => {
       expect(rows).toEqual([
         { version: 1, name: "001_unified_accounts.sql", checksum_length: 32 },
         { version: 2, name: "002_skymp_authority_bridge.sql", checksum_length: 32 },
+        { version: 3, name: "003_account_registration.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

@@ -13,6 +13,15 @@ import { MySqlSkyMpServerMetadataProvider } from "./bridge/repositories/servers.
 import { FileServerKeyProvider } from "./bridge/security/server-keys.js";
 import { IoredisStore, type IoredisClientFactory } from "./redis/ioredis-store.js";
 import { createPasswordService, type PasswordService } from "./security/passwords.js";
+import type { Mailer } from "./mail/mailer.js";
+import type { RegistrationRepository } from "./repositories/registration.js";
+import type { BreachedPasswordClient } from "./security/breached-passwords.js";
+import {
+  RegistrationService,
+  type RegistrationRateLimiter,
+} from "./services/registration.js";
+import { registerRegistrationRoute } from "./routes/registration.js";
+import { registerVerificationRoutes } from "./routes/verification.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -42,6 +51,14 @@ export interface BuildAppOptions {
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
   passwordService?: PasswordService;
+  accountApi?: {
+    repository: RegistrationRepository;
+    mailer: Mailer;
+    breachedPasswordClient: BreachedPasswordClient;
+    rateLimiter: RegistrationRateLimiter;
+    rateLimitSecret: string;
+    termsVersion: string;
+  };
 }
 
 class InMemoryRedisStore implements RedisStore {
@@ -159,8 +176,19 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(productionRedis ? { redis: productionRedis } : {}),
   });
   const passwordService = options.passwordService ?? createPasswordService();
+  const registrationService = options.accountApi
+    ? new RegistrationService({
+      ...options.accountApi,
+      passwordService,
+      clock: dependencies.clock,
+      random: dependencies.random,
+    })
+    : undefined;
 
-  const app = Fastify({ logger: options.mode !== "test" });
+  const app = Fastify({
+    logger: options.mode !== "test",
+    ajv: { customOptions: { removeAdditional: false } },
+  });
   app.decorate("bridgeDependencies", dependencies);
   app.decorate("passwordService", passwordService);
   app.addHook("onClose", async () => {
@@ -188,6 +216,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       app.addHook("onClose", async () => { await databasePool.end(); });
     }
     await app.register(healthRoute);
+    if (registrationService) {
+      await registerRegistrationRoute(app, registrationService);
+      await registerVerificationRoutes(app, registrationService);
+    }
     await options.registerRoutes?.(app);
     await app.ready();
     return app;
