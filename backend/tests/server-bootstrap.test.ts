@@ -36,6 +36,8 @@ function productionConfig() {
     WEB_SESSION_TTL_SECONDS: "28800",
     LAUNCHER_ACCESS_TTL_SECONDS: "900",
     LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
+    GAME_TICKET_AUDIENCE: "skymp:production:veloria-one",
+    GAME_TICKET_TTL_SECONDS: "60",
     PASSWORD_RECOVERY_QUEUE_CAPACITY: "1000",
     PASSWORD_RECOVERY_REQUEST_TTL_SECONDS: "900",
     PASSWORD_RECOVERY_GLOBAL_LIMIT: "200",
@@ -85,6 +87,14 @@ describe("production server bootstrap", () => {
           accessLifetimeSeconds: 900,
           refreshLifetimeSeconds: 2_592_000,
         }));
+        expect(options.gameTickets).toEqual(expect.objectContaining({
+          repository: expect.any(Object),
+          accessDigestKey: expect.any(Uint8Array),
+          ticketDigestKey: expect.any(Uint8Array),
+          auditSourceDigestKey: expect.any(Uint8Array),
+          audience: "skymp:production:veloria-one",
+          lifetimeSeconds: 60,
+        }));
         expect(options.recoveryApi).toEqual(expect.objectContaining({
           repository: expect.any(Object),
           accounts: expect.any(Object),
@@ -115,6 +125,7 @@ describe("production server bootstrap", () => {
           },
           webAuth: options.webAuth,
           launcherAuth: options.launcherAuth,
+          gameTickets: { ...options.gameTickets!, audience: "skymp:test:veloria-one" },
           recoveryApi: { ...options.recoveryApi!, rateLimiter: { consume: async () => "allowed" },
             admission: { admit: async () => "allowed" as const }, requestDispatchIntervalMs: undefined },
         });
@@ -148,6 +159,9 @@ describe("production server bootstrap", () => {
     });
     expect(launcherRefresh.statusCode).toBe(400);
     expect(launcherRefresh.json()).toEqual({ error: "request_invalid" });
+    const gameTicket = await app.inject({ method: "POST", url: "/auth/game-ticket" });
+    expect(gameTicket.statusCode).toBe(401);
+    expect(gameTicket.json()).toEqual({ error: "authentication_failed" });
     for (const url of [
       "/auth/password/request", "/auth/password/reset",
       "/auth/account/email/request", "/auth/account/email/verify",

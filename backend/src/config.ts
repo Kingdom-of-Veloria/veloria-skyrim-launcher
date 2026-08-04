@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "./bridge/types.js";
 import type { Argon2Parameters } from "./security/passwords.js";
+import { approvedGameTicketAudience } from "./security/game-ticket-policy.js";
 import { isIP } from "node:net";
 
 export interface AppConfig {
@@ -20,6 +21,10 @@ export interface AppConfig {
   webSessionLifetimeSeconds: number;
   launcherAccessLifetimeSeconds: number;
   launcherRefreshLifetimeSeconds: number;
+  gameTickets: Readonly<{
+    audience: string;
+    lifetimeSeconds: number;
+  }>;
   accountRecovery: Readonly<{
     queueCapacity: number;
     requestLifetimeSeconds: number;
@@ -101,6 +106,26 @@ function loadLauncherLifetime(
 ): number {
   if (required && !env[key]?.trim()) throw new Error("configuration_invalid");
   return loadBoundedInteger(env[key], fallback, 1, maximum);
+}
+
+function loadGameTickets(
+  env: NodeJS.ProcessEnv,
+  nodeEnv: string,
+  required: boolean,
+): AppConfig["gameTickets"] {
+  const approvedAudience = approvedGameTicketAudience(nodeEnv);
+  if (!approvedAudience) throw new Error("configuration_invalid");
+  const audience = required
+    ? requiredValue(env, "GAME_TICKET_AUDIENCE")
+    : (env.GAME_TICKET_AUDIENCE?.trim() ?? approvedAudience);
+  if (audience !== approvedAudience) {
+    throw new Error("configuration_invalid");
+  }
+  if (required && !env.GAME_TICKET_TTL_SECONDS?.trim()) throw new Error("configuration_invalid");
+  return Object.freeze({
+    audience,
+    lifetimeSeconds: loadBoundedInteger(env.GAME_TICKET_TTL_SECONDS, 60, 1, 60),
+  });
 }
 
 function loadAccountRecovery(env: NodeJS.ProcessEnv, required: boolean): AppConfig["accountRecovery"] {
@@ -327,6 +352,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     launcherRefreshLifetimeSeconds: loadLauncherLifetime(
       env, "LAUNCHER_REFRESH_TTL_SECONDS", 2_592_000, 2_592_000, isProduction,
     ),
+    gameTickets: loadGameTickets(env, nodeEnv, isProduction),
     accountRecovery: loadAccountRecovery(env, isProduction),
     trustedProxyCidrs: loadTrustedProxyCidrs(env, isProduction),
     passwordHashing: loadPasswordHashing(env),

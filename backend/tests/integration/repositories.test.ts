@@ -670,22 +670,59 @@ describe("session and ticket repositories", () => {
 
   it("consumes a game ticket exactly once under concurrency", async () => {
     const ticket = "synthetic-game-ticket";
+    const access = "synthetic-game-ticket-access";
+    const currentAccount = await accounts.findForLogin({ kind: "email", value: "player@one.example" });
+    await expect(sessions.createLauncherSession({
+      id: "01987056-0000-7000-8000-000000000422",
+      familyId: "01987056-0000-7000-8000-000000000423",
+      accountId,
+      expectedAuthVersion: currentAccount!.authVersion,
+      refreshDigest: digest("synthetic-game-ticket-refresh"),
+      accessDigest: digest(access),
+      expiresAt: new Date("2026-09-02T02:00:00.000Z"),
+      accessExpiresAt: new Date("2026-08-03T02:15:00.000Z"),
+      createdAt,
+    })).resolves.toBe(true);
     await expect(tickets.issue({
       id: "01987056-0000-7000-8000-000000000420",
-      accountId,
-      ticket,
+      accessDigest: digest(access),
+      ticketDigest: digest(ticket),
       purpose: "admission",
       audience: "skymp:test:veloria-one",
       environment: "test",
-      expiresAt: new Date("2026-08-03T02:30:00.000Z"),
+      expiresAt: new Date("2026-08-03T02:01:00.000Z"),
       createdAt,
-    })).resolves.toBe(ticket);
-    await expect(tickets.consume(ticket, "wrong-audience", new Date("2026-08-03T02:10:00.000Z")))
+      audit: {
+        id: "01987056-0000-7000-8000-000000000424",
+        correlationId: "01987056-0000-7000-8000-000000000425",
+        sourceHash: digest("synthetic-ticket-source"),
+      },
+    })).resolves.toBe("issued");
+    await expect(tickets.consume({
+      ticketDigest: digest(ticket),
+      audience: "wrong-audience",
+      now: new Date("2026-08-03T02:00:30.000Z"),
+      audit: {
+        id: "01987056-0000-7000-8000-000000000426",
+        correlationId: "01987056-0000-7000-8000-000000000427",
+        sourceHash: null,
+      },
+    }))
       .resolves.toBeNull();
 
     const results = await Promise.all([
-      tickets.consume(ticket, "skymp:test:veloria-one", new Date("2026-08-03T02:10:00.000Z")),
-      tickets.consume(ticket, "skymp:test:veloria-one", new Date("2026-08-03T02:10:00.000Z")),
+      tickets.consume({
+        ticketDigest: digest(ticket), audience: "skymp:test:veloria-one",
+        now: new Date("2026-08-03T02:00:30.000Z"),
+        audit: { id: "01987056-0000-7000-8000-000000000428",
+          correlationId: "01987056-0000-7000-8000-000000000429", sourceHash: null },
+      }),
+      tickets.consume({
+        ticketDigest: digest(ticket), audience: "skymp:test:veloria-one",
+        now: new Date("2026-08-03T02:00:30.000Z"),
+        audit: { id: "01987056-0000-7000-8000-000000000430",
+          correlationId: "01987056-0000-7000-8000-000000000431", sourceHash: null },
+      }),
     ]);
     expect(results.filter((result) => result === null)).toHaveLength(1);
     expect(results.filter((result) => result !== null)).toEqual([{
@@ -695,7 +732,7 @@ describe("session and ticket repositories", () => {
       purpose: "admission",
       audience: "skymp:test:veloria-one",
       environment: "test",
-      expiresAt: new Date("2026-08-03T02:30:00.000Z"),
+      expiresAt: new Date("2026-08-03T02:01:00.000Z"),
     }]);
 
     const [stored] = await database.pool.query<RowDataPacket[]>(

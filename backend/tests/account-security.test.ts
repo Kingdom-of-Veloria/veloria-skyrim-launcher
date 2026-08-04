@@ -26,6 +26,8 @@ describe("account security keys", () => {
     expect(keys.webSessionCsrfKey).toHaveLength(32);
     expect(keys.launcherAccessDigestKey).toHaveLength(32);
     expect(keys.launcherRefreshDigestKey).toHaveLength(32);
+    expect(keys.gameTicketDigestKey).toHaveLength(32);
+    expect(keys.auditSourceDigestKey).toHaveLength(32);
     expect(new Set([
       keys.verificationDigestKey.toString("hex"),
       keys.passwordResetDigestKey.toString("hex"),
@@ -37,7 +39,9 @@ describe("account security keys", () => {
       keys.webSessionCsrfKey.toString("hex"),
       keys.launcherAccessDigestKey.toString("hex"),
       keys.launcherRefreshDigestKey.toString("hex"),
-    ])).toHaveProperty("size", 10);
+      keys.gameTicketDigestKey.toString("hex"),
+      keys.auditSourceDigestKey.toString("hex"),
+    ])).toHaveProperty("size", 12);
   });
 
   it("separates password-reset and email-change token domains", () => {

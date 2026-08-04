@@ -66,6 +66,7 @@ describe("unified account migrations", () => {
       { version: 8, name: "008_account_recovery.sql" },
       { version: 9, name: "009_password_recovery_requests.sql" },
       { version: 10, name: "010_password_recovery_queue_bounds.sql" },
+      { version: 11, name: "011_game_ticket_auth_version.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -84,6 +85,16 @@ describe("unified account migrations", () => {
       WHERE table_schema = DATABASE() AND table_name = 'refresh_sessions' AND column_name = 'auth_version'
     `);
     expect(refreshAuthVersionColumns).toEqual([{
+      column_type: "bigint(20) unsigned",
+      is_nullable: "NO",
+      column_default: "1",
+    }]);
+    const [ticketAuthVersionColumns] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name = 'game_tickets' AND column_name = 'auth_version'
+    `);
+    expect(ticketAuthVersionColumns).toEqual([{
       column_type: "bigint(20) unsigned",
       is_nullable: "NO",
       column_default: "1",
@@ -157,6 +168,80 @@ describe("unified account migrations", () => {
     } finally {
       await upgradeDatabase.stop();
       await rm(versionFiveDirectory, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("upgrades populated version-10 tickets without changing binary identities or ticket data", async () => {
+    const upgradeDatabase = await startMariaDb();
+    const sourceDirectory = fileURLToPath(new URL("../../src/db/migrations", import.meta.url));
+    const versionTenDirectory = await mkdtemp(join(tmpdir(), "veloria-task-8-version-ten-"));
+    try {
+      const migrationNames = await readdir(sourceDirectory);
+      for (let version = 1; version <= 10; version += 1) {
+        const prefix = String(version).padStart(3, "0");
+        const name = migrationNames.find((candidate) => candidate.startsWith(`${prefix}_`))!;
+        await cp(join(sourceDirectory, name), join(versionTenDirectory, name));
+      }
+      await runMigrations(upgradeDatabase.pool, { migrationsDirectory: versionTenDirectory });
+      const accountId = Buffer.from("01987056000070008000000000000830", "hex");
+      const ticketId = Buffer.from("01987056000070008000000000000831", "hex");
+      const sessionId = Buffer.from("01987056000070008000000000000832", "hex");
+      const familyId = Buffer.from("01987056000070008000000000000833", "hex");
+      const at = new Date("2026-08-04T12:00:00.000Z");
+      const ticketDigest = Buffer.alloc(32, 0x61);
+      const accessDigest = Buffer.alloc(32, 0x62);
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO accounts (
+          id, email_display, email_normalized, character_name_display, character_name_normalized,
+          password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+          auth_version, created_at, updated_at
+        ) VALUES (?, 'Upgrade@example.test', ?, 'Upgrade Hero', ?, '$argon2id$synthetic', ?,
+          'seven-edicts-v1', ?, 'active', 1, 7, ?, ?)`,
+        [accountId, Buffer.from("upgrade@example.test"), Buffer.from("upgrade hero"), at, at, at, at],
+      );
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO refresh_sessions (
+          id, refresh_digest, account_id, family_id, auth_version, access_digest,
+          access_expires_at, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 7, ?, ?, ?, ?, ?)`,
+        [sessionId, Buffer.alloc(32, 0x63), accountId, familyId, accessDigest,
+          new Date("2026-08-04T12:15:00.000Z"), new Date("2026-09-03T12:00:00.000Z"), at, at],
+      );
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO game_tickets (
+          id, ticket_digest, account_id, purpose, audience, environment, expires_at, created_at
+        ) VALUES (?, ?, ?, 'admission', ?, 'test', ?, ?)`,
+        [ticketId, ticketDigest, accountId, Buffer.from("skymp:test:veloria-one"),
+          new Date("2026-08-04T12:01:00.000Z"), at],
+      );
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO refresh_sessions (
+          id, refresh_digest, account_id, family_id, auth_version, access_digest,
+          access_expires_at, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 7, ?, ?, ?, ?, ?)`,
+        [Buffer.from("01987056000070008000000000000834", "hex"), Buffer.alloc(32, 0x64), accountId,
+          Buffer.from("01987056000070008000000000000835", "hex"), accessDigest,
+          new Date("2026-08-04T12:15:00.000Z"), new Date("2026-09-03T12:00:00.000Z"), at, at],
+      );
+
+      await runMigrations(upgradeDatabase.pool);
+
+      const [rows] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        `SELECT id, account_id, ticket_digest, auth_version FROM game_tickets WHERE id = ?`,
+        [ticketId],
+      );
+      expect(rows).toEqual([{ id: ticketId, account_id: accountId, ticket_digest: ticketDigest, auth_version: "1" }]);
+      const [sessions] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT id, access_digest FROM refresh_sessions WHERE access_digest = ? ORDER BY id",
+        [accessDigest],
+      );
+      expect(sessions).toEqual([
+        { id: sessionId, access_digest: accessDigest },
+        { id: Buffer.from("01987056000070008000000000000834", "hex"), access_digest: accessDigest },
+      ]);
+    } finally {
+      await upgradeDatabase.stop();
+      await rm(versionTenDirectory, { recursive: true, force: true });
     }
   }, 180_000);
 
@@ -265,6 +350,7 @@ describe("unified account migrations", () => {
         { version: 8, name: "008_account_recovery.sql", checksum_length: 32 },
         { version: 9, name: "009_password_recovery_requests.sql", checksum_length: 32 },
         { version: 10, name: "010_password_recovery_queue_bounds.sql", checksum_length: 32 },
+        { version: 11, name: "011_game_ticket_auth_version.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

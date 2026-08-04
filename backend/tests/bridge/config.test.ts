@@ -31,6 +31,8 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     WEB_SESSION_TTL_SECONDS: "28800",
     LAUNCHER_ACCESS_TTL_SECONDS: "900",
     LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
+    GAME_TICKET_AUDIENCE: "skymp:production:veloria-one",
+    GAME_TICKET_TTL_SECONDS: "60",
     PASSWORD_RECOVERY_QUEUE_CAPACITY: "1000",
     PASSWORD_RECOVERY_REQUEST_TTL_SECONDS: "900",
     PASSWORD_RECOVERY_GLOBAL_LIMIT: "200",
@@ -43,6 +45,24 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 describe("SkyMP bridge configuration", () => {
+  it("loads one exact game-ticket audience and a bounded lifetime", () => {
+    expect(loadConfig(productionEnv()).gameTickets).toEqual({
+      audience: "skymp:production:veloria-one",
+      lifetimeSeconds: 60,
+    });
+    for (const [key, value] of [
+      ["GAME_TICKET_AUDIENCE", ""],
+      ["GAME_TICKET_AUDIENCE", "skymp:production:one,skymp:production:two"],
+      ["GAME_TICKET_AUDIENCE", "SKYMP:production:one"],
+      ["GAME_TICKET_AUDIENCE", "skymp:production:other-server"],
+      ["GAME_TICKET_TTL_SECONDS", ""],
+      ["GAME_TICKET_TTL_SECONDS", "61"],
+      ["GAME_TICKET_TTL_SECONDS", "0"],
+    ]) {
+      expect(() => loadConfig(productionEnv({ [key]: value }))).toThrow("configuration_invalid");
+    }
+  });
+
   it("loads bounded password recovery queue policy and requires it in production", () => {
     expect(loadConfig(productionEnv()).accountRecovery).toEqual({
       queueCapacity: 1_000, requestLifetimeSeconds: 900,

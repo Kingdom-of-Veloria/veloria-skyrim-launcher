@@ -45,6 +45,9 @@ import {
   RedisRecoveryAdmissionController,
   type RecoveryAdmissionController,
 } from "./services/recovery-admission.js";
+import type { TicketRepository } from "./repositories/tickets.js";
+import { GameTicketService } from "./services/game-tickets.js";
+import { registerGameTicketRoute } from "./routes/game-tickets.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -101,6 +104,14 @@ export interface BuildAppOptions {
     refreshDigestKey: Uint8Array;
     accessLifetimeSeconds: number;
     refreshLifetimeSeconds: number;
+  };
+  gameTickets?: {
+    repository: TicketRepository;
+    accessDigestKey: Uint8Array;
+    ticketDigestKey: Uint8Array;
+    auditSourceDigestKey: Uint8Array;
+    audience: string;
+    lifetimeSeconds: number;
   };
   recoveryApi?: {
     repository: RecoveryRepository;
@@ -257,6 +268,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.launcherAuth) {
     throw new Error("launcher_auth_dependencies_required");
   }
+  if (options.mode === "production" && options.launcherAuth && !options.gameTickets) {
+    throw new Error("game_ticket_dependencies_required");
+  }
   if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.recoveryApi) {
     throw new Error("recovery_dependencies_required");
   }
@@ -302,6 +316,25 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     } catch {
       await productionRedis?.close().catch(() => {});
       throw new Error("launcher_auth_dependencies_required");
+    }
+  }
+  let gameTicketService: GameTicketService | undefined;
+  if (options.gameTickets) {
+    try {
+      gameTicketService = new GameTicketService({
+        tickets: options.gameTickets.repository,
+        clock: dependencies.clock,
+        random: dependencies.random,
+        accessDigestKey: options.gameTickets.accessDigestKey,
+        ticketDigestKey: options.gameTickets.ticketDigestKey,
+        auditSourceDigestKey: options.gameTickets.auditSourceDigestKey,
+        audience: options.gameTickets.audience,
+        environment: options.mode,
+        lifetimeSeconds: options.gameTickets.lifetimeSeconds,
+      });
+    } catch {
+      await productionRedis?.close().catch(() => {});
+      throw new Error("game_ticket_dependencies_required");
     }
   }
   let recoveryService: RecoveryService | undefined;
@@ -406,6 +439,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         authenticate: launcherAuthenticate,
         sessions: launcherSessionService,
       });
+    }
+    if (gameTicketService) {
+      await registerGameTicketRoute(app, gameTicketService);
     }
     if (recoveryService && allowedOrigins) {
       await registerRecoveryRoutes(app, recoveryService);

@@ -15,6 +15,7 @@ import { MySqlEmailOutboxRepository } from "./repositories/email-outbox.js";
 import { MySqlAccountRepository } from "./repositories/accounts.js";
 import { MySqlSessionRepository } from "./repositories/sessions.js";
 import { MySqlRecoveryRepository } from "./repositories/recovery.js";
+import { MySqlTicketRepository } from "./repositories/tickets.js";
 
 export class ServerBootstrapError extends Error {
   constructor() {
@@ -103,6 +104,14 @@ async function composeConfiguredApp(
         refreshDigestKey: keys.launcherRefreshDigestKey,
         accessLifetimeSeconds: config.launcherAccessLifetimeSeconds,
         refreshLifetimeSeconds: config.launcherRefreshLifetimeSeconds,
+      },
+      gameTickets: {
+        repository: new MySqlTicketRepository(pool),
+        accessDigestKey: keys.launcherAccessDigestKey,
+        ticketDigestKey: keys.gameTicketDigestKey,
+        auditSourceDigestKey: keys.auditSourceDigestKey,
+        audience: config.gameTickets.audience,
+        lifetimeSeconds: config.gameTickets.lifetimeSeconds,
       },
       recoveryApi: {
         repository: new MySqlRecoveryRepository(pool),

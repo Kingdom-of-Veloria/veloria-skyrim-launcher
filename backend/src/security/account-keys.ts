@@ -11,6 +11,8 @@ export interface AccountSecurityKeys {
   readonly webSessionCsrfKey: Buffer;
   readonly launcherAccessDigestKey: Buffer;
   readonly launcherRefreshDigestKey: Buffer;
+  readonly gameTicketDigestKey: Buffer;
+  readonly auditSourceDigestKey: Buffer;
 }
 
 const derivationPrefix = "veloria:account-key:v1\0";
@@ -41,6 +43,8 @@ export function deriveAccountSecurityKeys(tokenPepper: string): AccountSecurityK
       webSessionCsrfKey: derive(pepper, "web-session-csrf"),
       launcherAccessDigestKey: derive(pepper, "launcher-access-digest"),
       launcherRefreshDigestKey: derive(pepper, "launcher-refresh-digest"),
+      gameTicketDigestKey: derive(pepper, "game-ticket-digest"),
+      auditSourceDigestKey: derive(pepper, "audit-source-digest"),
     };
   } finally {
     pepper.fill(0);
