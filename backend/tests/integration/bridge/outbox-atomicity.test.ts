@@ -1,0 +1,550 @@
+import { createHash } from "node:crypto";
+import { copyFile, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
+import {
+  appendEvent,
+  AuthoritativeEventPersistenceError,
+} from "../../../src/bridge/events/append-event.js";
+import {
+  claimEvents,
+  completeEventLease,
+  releaseEventLease,
+} from "../../../src/bridge/events/claim-events.js";
+import { verifyAuthoritativeEventV1, type ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
+import type { ActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
+import type { ActionRateLimitStore } from "../../../src/bridge/security/action-rate-limit.js";
+import type { AuthenticatedSkyMpServer } from "../../../src/bridge/security/hmac.js";
+import { runMigrations } from "../../../src/db/migrate.js";
+import { withTransaction } from "../../../src/db/transaction.js";
+import { bufferToUuid, uuidToBuffer } from "../../../src/db/uuid.js";
+import type { RedisStore } from "../../../src/redis/redis-store.js";
+import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
+
+const now = new Date("2026-08-04T12:00:00.000Z");
+const serverId = "01989c50-0000-7000-8000-000000000301";
+const channelKeys: ChannelKeyProvider = {
+  getChannelKeys: async () => ({ current: { version: "task6-v1", secret: Buffer.alloc(32, 0x61) } }),
+};
+let database: TestMariaDb;
+let counter = 10_000;
+
+function uuid(): string {
+  return `01989c50-0000-7000-8000-${String(counter++).padStart(12, "0")}`;
+}
+
+function eventDependencies(createdAt = now) {
+  return {
+    clock: { now: () => new Date(createdAt) },
+    random: { bytes: (length: number) => Buffer.alloc(length, 0x51), uuidV7: uuid },
+    channelKeys,
+  };
+}
+
+async function createStream() {
+  const accountId = uuid();
+  const streamId = uuid();
+  const suffix = String(counter);
+  await database.pool.execute(
+    `INSERT INTO accounts (
+      id, email_display, email_normalized, character_name_display, character_name_normalized,
+      password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+      whitelist_state, version, auth_version, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
+    [uuidToBuffer(accountId), `task6-${suffix}@example.test`, Buffer.from(`task6-${suffix}@example.test`),
+      `Task Six ${suffix}`, Buffer.from(`task six ${suffix}`), now, now, now, now],
+  );
+  await database.pool.execute(
+    `INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at)
+     VALUES (?, ?, 'character', 1, ?, ?)`,
+    [uuidToBuffer(streamId), uuidToBuffer(accountId), now, now],
+  );
+  return { accountId, streamId };
+}
+
+function eventInput(streamId: string, characterId: string, correlationId = uuid()) {
+  return {
+    streamId,
+    eventType: "bridge.observation.accepted.v1" as const,
+    payload: {
+      version: 1 as const,
+      actionType: "bridge.observation.v1" as const,
+      bindingId: uuid(),
+      characterId,
+      observationKind: "presence" as const,
+    },
+    correlationId,
+  };
+}
+
+async function append(connection: PoolConnection, streamId: string, characterId: string) {
+  return appendEvent(connection, eventInput(streamId, characterId), eventDependencies());
+}
+
+class HintRedis implements RedisStore {
+  readonly values = new Map<string, string>();
+  async setIfAbsent(key: string, value: string) { if (this.values.has(key)) return false; this.values.set(key, value); return true; }
+  async get(key: string) { return this.values.get(key) ?? null; }
+  async delete(key: string) { this.values.delete(key); }
+  async ping() { return true; }
+  async close() {}
+}
+
+const rateLimitStore: ActionRateLimitStore = {
+  consume: async () => ({ allowed: true, retryAfterSeconds: 0 }),
+};
+
+async function createBinding() {
+  const stream = await createStream();
+  const bindingId = uuid();
+  const actorReference = `actor:task-six-${counter}`;
+  await database.pool.execute(
+    `INSERT INTO game_connections (
+      id, server_id, account_id, character_id, game_ticket_id, actor_reference, state, version,
+      created_at, expires_at, closed_at
+    ) VALUES (?, ?, ?, ?, NULL, ?, 'active', 1, ?, ?, NULL)`,
+    [uuidToBuffer(bindingId), uuidToBuffer(serverId), uuidToBuffer(stream.accountId),
+      uuidToBuffer(stream.accountId), actorReference, now, new Date("2026-08-04T12:05:00.000Z")],
+  );
+  return { ...stream, bindingId, actorReference };
+}
+
+function envelope(bindingId: string, actorReference: string): ActionEnvelopeV1 {
+  return {
+    contractVersion: 1,
+    actionVersion: 1,
+    bindingId,
+    idempotencyKey: uuid(),
+    correlationId: uuid(),
+    actionType: "bridge.observation.v1",
+    targets: [{ type: "actor", reference: actorReference }],
+    observation: { actorReference, worldInstance: "world:synthetic", observedAt: now.toISOString() },
+    intent: { observationKind: "presence" },
+  };
+}
+
+function authenticated(body: ActionEnvelopeV1, nonce: string): AuthenticatedSkyMpServer {
+  const server = {
+    id: serverId,
+    environment: "test",
+    publicName: "Task Six",
+    capabilities: ["actions"],
+    keyVersion: "request-v1",
+  } as AuthenticatedSkyMpServer;
+  Object.defineProperties(server, {
+    requestDigest: { value: createHash("sha256").update(JSON.stringify(body)).digest() },
+    requestTimestamp: { value: now },
+    nonceDigest: { value: createHash("sha256").update(nonce).digest() },
+    nonceExpiresAt: { value: new Date("2026-08-04T12:02:00.000Z") },
+  });
+  return Object.freeze(server);
+}
+
+beforeAll(async () => {
+  database = await startMariaDb();
+  await runMigrations(database.pool);
+  await database.pool.execute(
+    `INSERT INTO skymp_servers (
+      id, environment, status, public_name, current_key_version, next_key_version,
+      capabilities, created_at, updated_at
+    ) VALUES (?, 'test', 'active', 'Task Six', 'request-v1', NULL,
+      '{"version":1,"allowed":["actions"]}', ?, ?)`,
+    [uuidToBuffer(serverId), now, now],
+  );
+}, 180_000);
+
+afterAll(async () => { await database?.stop(); });
+
+beforeEach(async () => {
+  await database.pool.execute(
+    `UPDATE outbox_events
+     SET delivery_state = 'delivered', delivery_lease_owner = NULL, delivery_lease_expires_at = NULL
+     WHERE delivery_state <> 'delivered'`,
+  );
+});
+
+describe("transactional authoritative outbox", () => {
+  it("allocates gap-free monotonic sequences under real concurrent appends", async () => {
+    const stream = await createStream();
+    const events = await Promise.all(Array.from({ length: 6 }, () => withTransaction(
+      database.pool,
+      (connection) => append(connection, stream.streamId, stream.accountId),
+    )));
+    expect(events.map((event) => BigInt(event.sequence)).sort((a, b) => a < b ? -1 : 1))
+      .toEqual([1n, 2n, 3n, 4n, 5n, 6n]);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT sequence_number FROM outbox_events WHERE stream_id = ? ORDER BY sequence_number",
+      [uuidToBuffer(stream.streamId)],
+    );
+    expect(rows.map((row) => BigInt(String(row.sequence_number)))).toEqual([1n, 2n, 3n, 4n, 5n, 6n]);
+  });
+
+  it("keeps different streams independent while one stream lock is held", async () => {
+    const first = await createStream();
+    const second = await createStream();
+    const blocker = await database.pool.getConnection();
+    await blocker.beginTransaction();
+    await blocker.execute("SELECT id FROM character_event_streams WHERE id = ? FOR UPDATE", [uuidToBuffer(first.streamId)]);
+    const waiting = withTransaction(database.pool, (connection) => append(connection, first.streamId, first.accountId));
+    try {
+      await expect(withTransaction(database.pool, (connection) => append(connection, second.streamId, second.accountId)))
+        .resolves.toMatchObject({ streamId: second.streamId, sequence: "1" });
+      await blocker.commit();
+      await expect(waiting).resolves.toMatchObject({ streamId: first.streamId, sequence: "1" });
+    } finally {
+      await blocker.rollback().catch(() => {});
+      blocker.release();
+    }
+  }, 30_000);
+
+  it("rolls back event and sequence together and rejects uint64 overflow", async () => {
+    const stream = await createStream();
+    await expect(withTransaction(database.pool, async (connection) => {
+      await append(connection, stream.streamId, stream.accountId);
+      throw new Error("synthetic_rollback");
+    })).rejects.toThrow("synthetic_rollback");
+    await expect(withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId)))
+      .resolves.toMatchObject({ sequence: "1" });
+
+    await database.pool.execute(
+      "UPDATE character_event_streams SET next_sequence = 18446744073709551615 WHERE id = ?",
+      [uuidToBuffer(stream.streamId)],
+    );
+    await expect(withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId)))
+      .rejects.toBeInstanceOf(AuthoritativeEventPersistenceError);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT next_sequence FROM character_event_streams WHERE id = ?",
+      [uuidToBuffer(stream.streamId)],
+    );
+    expect(String(rows[0]?.next_sequence)).toBe("18446744073709551615");
+  });
+
+  it("does not claim an uncommitted event", async () => {
+    const stream = await createStream();
+    const writer = await database.pool.getConnection();
+    await writer.beginTransaction();
+    await append(writer, stream.streamId, stream.accountId);
+    try {
+      await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+        leaseOwner: uuid(), now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      }))).resolves.toEqual([]);
+    } finally {
+      await writer.rollback();
+      writer.release();
+    }
+  });
+
+  it("rejects unsigned undelivered rows after the Task 6 migration", async () => {
+    const stream = await createStream();
+    await expect(database.pool.execute(
+      `INSERT INTO outbox_events (
+        id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
+        event_key_version, event_mac, delivery_state, available_at, correlation_id, created_at
+      ) VALUES (?, ?, 1, 'bridge.observation.accepted.v1', 1,
+        ?, UNHEX(REPEAT('0', 64)), NULL, NULL, 'pending', ?, ?, ?)`,
+      [uuidToBuffer(uuid()), uuidToBuffer(stream.streamId), JSON.stringify({
+        version: 1,
+        actionType: "bridge.observation.v1",
+        aggregateVersion: "1",
+        bindingId: uuid(),
+        characterId: stream.accountId,
+        observationKind: "presence",
+      }), now, uuidToBuffer(uuid()), now],
+    )).rejects.toThrow();
+  });
+
+  it("claims signed sequence two after an inspected legacy predecessor is delivered", async () => {
+    const stream = await createStream();
+    await database.pool.execute(
+      `INSERT INTO outbox_events (
+        id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
+        event_key_version, event_mac, delivery_state, available_at, correlation_id, created_at
+      ) VALUES (?, ?, 1, 'bridge.observation.accepted.v1', 1,
+        ?, UNHEX(REPEAT('0', 64)), NULL, NULL, 'delivered', ?, ?, ?)`,
+      [uuidToBuffer(uuid()), uuidToBuffer(stream.streamId), JSON.stringify({
+        version: 1,
+        actionType: "bridge.observation.v1",
+        aggregateVersion: "1",
+        bindingId: uuid(),
+        characterId: stream.accountId,
+        observationKind: "presence",
+      }), now, uuidToBuffer(uuid()), now],
+    );
+    await database.pool.execute(
+      "UPDATE character_event_streams SET next_sequence = 2 WHERE id = ?",
+      [uuidToBuffer(stream.streamId)],
+    );
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: uuid(), now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+    }))).resolves.toEqual([
+      expect.objectContaining({ event: expect.objectContaining({ streamId: stream.streamId, sequence: "2" }) }),
+    ]);
+  });
+
+  it("refuses migration while a legacy undelivered event needs inspected remediation", async () => {
+    const legacy = await startMariaDb();
+    const migrations = fileURLToPath(new URL("../../../src/db/migrations", import.meta.url));
+    const firstThirteen = await mkdtemp(join(tmpdir(), "veloria-task6-legacy-migrations-"));
+    try {
+      for (const name of await readdir(migrations)) {
+        if (/^(00[1-9]|01[0-3])_/u.test(name)) {
+          await copyFile(join(migrations, name), join(firstThirteen, name));
+        }
+      }
+      await runMigrations(legacy.pool, { migrationsDirectory: firstThirteen });
+      const accountId = uuid();
+      const streamId = uuid();
+      const legacyServerId = uuid();
+      await legacy.pool.execute(
+        `INSERT INTO accounts (
+          id, email_display, email_normalized, character_name_display, character_name_normalized,
+          password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+          whitelist_state, version, auth_version, created_at, updated_at
+        ) VALUES (?, 'legacy@example.test', ?, 'Legacy Task Six', ?, '$argon2id$synthetic', ?,
+          'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
+        [uuidToBuffer(accountId), Buffer.from("legacy@example.test"), Buffer.from("legacy task six"), now, now, now, now],
+      );
+      await legacy.pool.execute(
+        `INSERT INTO skymp_servers (
+          id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at
+        ) VALUES (?, 'test', 'active', 'Legacy Task Six', 'v1', '{"version":1,"allowed":[]}', ?, ?)`,
+        [uuidToBuffer(legacyServerId), now, now],
+      );
+      await legacy.pool.execute(
+        `INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at)
+         VALUES (?, ?, 'character', 2, ?, ?)`,
+        [uuidToBuffer(streamId), uuidToBuffer(accountId), now, now],
+      );
+      await legacy.pool.execute(
+        `INSERT INTO outbox_events (
+          id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
+          delivery_state, available_at, correlation_id, created_at
+        ) VALUES (?, ?, 1, 'bridge.observation.accepted.v1', 1, ?, UNHEX(REPEAT('0', 64)),
+          'pending', ?, ?, ?)`,
+        [uuidToBuffer(uuid()), uuidToBuffer(streamId), JSON.stringify({
+          version: 1,
+          actionType: "bridge.observation.v1",
+          aggregateVersion: "1",
+          bindingId: uuid(),
+          characterId: accountId,
+          observationKind: "presence",
+        }), now, uuidToBuffer(uuid()), now],
+      );
+      await expect(runMigrations(legacy.pool)).rejects.toMatchObject({ code: "migration_database_unavailable" });
+      const [ledger] = await legacy.pool.query<RowDataPacket[]>(
+        "SELECT version, state, applied_at FROM schema_migrations WHERE version = 14",
+      );
+      expect(ledger).toEqual([{ version: 14, state: "applying", applied_at: null }]);
+    } finally {
+      await legacy.stop();
+      await rm(firstThirteen, { recursive: true, force: true });
+    }
+  });
+
+  it("uses SKIP LOCKED leases, reclaims expiry, enforces owners, and terminalizes completion", async () => {
+    const firstStream = await createStream();
+    const secondStream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, firstStream.streamId, firstStream.accountId));
+    await withTransaction(database.pool, (connection) => append(connection, secondStream.streamId, secondStream.accountId));
+    const ownerOne = uuid();
+    const ownerTwo = uuid();
+    const firstConnection = await database.pool.getConnection();
+    await firstConnection.beginTransaction();
+    let firstClaim;
+    let secondClaim;
+    try {
+      firstClaim = await claimEvents(firstConnection, {
+        leaseOwner: ownerOne, now, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+      });
+      secondClaim = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+        leaseOwner: ownerTwo, now, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 3,
+      }));
+      expect(firstClaim).toHaveLength(1);
+      expect(secondClaim).toHaveLength(1);
+      expect(secondClaim[0]?.event.eventId).not.toBe(firstClaim[0]?.event.eventId);
+      await firstConnection.commit();
+    } finally {
+      await firstConnection.rollback().catch(() => {});
+      firstConnection.release();
+    }
+
+    const wrongOwner = uuid();
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner, transitionAt: now, availableAt: now,
+    }))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner, completedAt: now,
+    }))).resolves.toBe(false);
+
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: secondClaim[0]!.event.eventId, leaseOwner: ownerTwo, completedAt: now,
+    }))).resolves.toBe(true);
+    const reclaimedAt = new Date(now.getTime() + 31_000);
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne,
+      transitionAt: reclaimedAt, availableAt: new Date(reclaimedAt.getTime() + 300_000),
+    }))).resolves.toBe(false);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne, completedAt: reclaimedAt,
+    }))).resolves.toBe(false);
+    const reclaimed = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: wrongOwner, now: reclaimedAt, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+    }));
+    expect(reclaimed).toHaveLength(1);
+    expect(reclaimed[0]).toMatchObject({ deliveryAttempts: 2, leaseOwner: wrongOwner });
+    expect(reclaimed[0]?.event.eventId).toBe(firstClaim[0]?.event.eventId);
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: reclaimed[0]!.event.eventId, leaseOwner: wrongOwner,
+      transitionAt: reclaimedAt, availableAt: reclaimedAt,
+    }))).resolves.toBe(true);
+  });
+
+  it("never leases a later sequence while the stream head is pending or live-leased", async () => {
+    const stream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    const headOwner = uuid();
+    const otherOwner = uuid();
+    const headConnection = await database.pool.getConnection();
+    await headConnection.beginTransaction();
+    let headClaim;
+    try {
+      headClaim = await claimEvents(headConnection, {
+        leaseOwner: headOwner, now, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 3,
+      });
+      expect(headClaim).toHaveLength(1);
+      expect(headClaim[0]?.event.sequence).toBe("1");
+      await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+        leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+      }))).resolves.toEqual([]);
+      await headConnection.commit();
+    } finally {
+      await headConnection.rollback().catch(() => {});
+      headConnection.release();
+    }
+
+    await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+    }))).resolves.toEqual([]);
+    await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
+      eventId: headClaim![0]!.event.eventId, leaseOwner: headOwner, completedAt: now,
+    }))).resolves.toBe(true);
+    await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: otherOwner, now, leaseDurationSeconds: 30, limit: 4, maximumAttempts: 3,
+    }))).resolves.toEqual([
+      expect.objectContaining({ event: expect.objectContaining({ streamId: stream.streamId, sequence: "2" }) }),
+    ]);
+  });
+
+  it.each([
+    { leaseDurationSeconds: 0, limit: 1, maximumAttempts: 3 },
+    { leaseDurationSeconds: 301, limit: 1, maximumAttempts: 3 },
+    { leaseDurationSeconds: 30, limit: 0, maximumAttempts: 3 },
+    { leaseDurationSeconds: 30, limit: 101, maximumAttempts: 3 },
+    { leaseDurationSeconds: 30, limit: 1, maximumAttempts: 0 },
+    { leaseDurationSeconds: 30, limit: 1, maximumAttempts: 101 },
+  ])("rejects invalid bounded lease input %# before SQL", async (bounds) => {
+    const connection = { execute: async () => { throw new Error("sql_must_not_run"); } };
+    await expect(claimEvents(connection as never, { leaseOwner: uuid(), now, ...bounds }))
+      .rejects.toMatchObject({ code: "event_lease_invalid" });
+  });
+
+  it.each([
+    new Date(now.getTime() - 1),
+    new Date(now.getTime() + 300_001),
+  ])("rejects release retry times outside the trusted five-minute window %# before SQL", async (availableAt) => {
+    const connection = { execute: async () => { throw new Error("sql_must_not_run"); } };
+    await expect(releaseEventLease(connection as never, {
+      eventId: uuid(), leaseOwner: uuid(), transitionAt: now, availableAt,
+    })).rejects.toMatchObject({ code: "event_lease_invalid" });
+  });
+
+  it("commits Task 5 mutation, idempotency, scalar audit, signed event, and stream version together", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const executor = new MySqlSkyMpActionService({
+      pool: database.pool,
+      redis: new HintRedis(),
+      rateLimitStore,
+      clock: { now: () => new Date(now) },
+      random: { bytes: (length) => Buffer.alloc(length, 0x51), uuidV7: uuid },
+      channelKeys,
+    });
+    await expect(executor.execute({ envelope: request, server: authenticated(request, "task6-action-nonce-0000001") }))
+      .resolves.toMatchObject({ replayed: false });
+
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT ar.state AS action_state, ga.account_id, ga.outcome, ga.before_version, ga.after_version,
+          ces.next_sequence, oe.id, oe.stream_id, oe.sequence_number, oe.event_type, oe.schema_version,
+          oe.payload, HEX(oe.payload_digest) AS payload_digest, oe.event_key_version,
+          oe.event_mac, oe.created_at
+       FROM action_requests ar
+       JOIN gameplay_audit ga ON ga.correlation_id = ar.correlation_id
+       JOIN character_event_streams ces ON ces.character_id = ar.character_id
+       JOIN outbox_events oe ON oe.stream_id = ces.id AND oe.correlation_id = ar.correlation_id
+       WHERE ar.idempotency_key = ?`,
+      [uuidToBuffer(request.idempotencyKey)],
+    );
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row).toMatchObject({ action_state: "completed", account_id: null, outcome: "accepted", before_version: "0", after_version: "1", next_sequence: "2", event_key_version: "task6-v1" });
+    const storedPayload = typeof row.payload === "string" ? JSON.parse(row.payload) as object : row.payload as object;
+    await expect(verifyAuthoritativeEventV1({
+      eventId: bufferToUuid(row.id as Uint8Array),
+      streamId: bufferToUuid(row.stream_id as Uint8Array),
+      sequence: String(row.sequence_number),
+      schemaVersion: Number(row.schema_version) as 1,
+      eventType: row.event_type as "bridge.observation.accepted.v1",
+      createdAt: (row.created_at as Date).toISOString(),
+      payload: storedPayload as never,
+      payloadSha256: String(row.payload_digest).toLowerCase(),
+      keyVersion: String(row.event_key_version),
+      mac: Buffer.from(row.event_mac as Uint8Array).toString("base64url"),
+    }, channelKeys)).resolves.toBe(true);
+  });
+
+  it("rolls back Task 5 mutation, idempotency, audit, nonce, signed event, and sequence when audit fails", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    await database.pool.query(
+      `CREATE TRIGGER task6_fail_audit BEFORE INSERT ON gameplay_audit
+       FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic task6 audit failure'`,
+    );
+    try {
+      const executor = new MySqlSkyMpActionService({
+        pool: database.pool,
+        redis: new HintRedis(),
+        rateLimitStore,
+        clock: { now: () => new Date(now) },
+        random: { bytes: (length) => Buffer.alloc(length, 0x51), uuidV7: uuid },
+        channelKeys,
+      });
+      await expect(executor.execute({ envelope: request, server: authenticated(request, "task6-rollback-nonce-00001") }))
+        .rejects.toMatchObject({ code: "temporarily_unavailable" });
+    } finally {
+      await database.pool.query("DROP TRIGGER task6_fail_audit");
+    }
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT
+        (SELECT COUNT(*) FROM action_requests WHERE character_id = ?) AS actions,
+        (SELECT COUNT(*) FROM gameplay_audit WHERE character_id = ?) AS audits,
+        (SELECT COUNT(*) FROM outbox_events WHERE stream_id = ?) AS events,
+        (SELECT COUNT(*) FROM security_nonces WHERE nonce_digest = ?) AS nonces,
+        (SELECT next_sequence FROM character_event_streams WHERE id = ?) AS next_sequence`,
+      [uuidToBuffer(binding.accountId), uuidToBuffer(binding.accountId), uuidToBuffer(binding.streamId),
+        createHash("sha256").update("task6-rollback-nonce-00001").digest(), uuidToBuffer(binding.streamId)],
+    );
+    expect({
+      actions: Number(rows[0]?.actions),
+      audits: Number(rows[0]?.audits),
+      events: Number(rows[0]?.events),
+      nonces: Number(rows[0]?.nonces),
+      nextSequence: String(rows[0]?.next_sequence),
+    }).toEqual({ actions: 0, audits: 0, events: 0, nonces: 0, nextSequence: "1" });
+  });
+});

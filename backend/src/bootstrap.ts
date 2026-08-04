@@ -61,7 +61,7 @@ async function composeConfiguredApp(
 
   let pool: Pool | undefined;
   try {
-    if (!config.databaseCaCertPath || !config.bridge.serverKeysFile || !config.bridge.redisUrl) {
+    if (!config.databaseCaCertPath || !config.bridge.serverKeysFile || !config.bridge.channelKeysFile || !config.bridge.redisUrl) {
       throw new ServerBootstrapError();
     }
     const ca = await dependencies.readUtf8File(config.databaseCaCertPath);
@@ -134,6 +134,7 @@ async function composeConfiguredApp(
       authoritativeSkyMpAuthentication: {
         databasePool: pool,
         serverKeysFile: config.bridge.serverKeysFile,
+        channelKeysFile: config.bridge.channelKeysFile,
         redisUrl: config.bridge.redisUrl,
       },
       authoritativeSkyMpAdmission: {

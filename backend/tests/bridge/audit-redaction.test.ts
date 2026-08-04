@@ -1,0 +1,127 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  GameplayAuditError,
+  writeGameplayAudit,
+  type GameplayAuditInput,
+} from "../../src/bridge/audit/write-gameplay-audit.js";
+
+const serverId = "01989c50-0000-7000-8000-000000000101";
+const characterId = "01989c50-0000-7000-8000-000000000102";
+const correlationId = "01989c50-0000-7000-8000-000000000103";
+const auditId = "01989c50-0000-7000-8000-000000000104";
+const createdAt = new Date("2026-08-04T12:00:00.000Z");
+
+function validInput(): GameplayAuditInput {
+  return {
+    serverId,
+    characterId,
+    actionType: "bridge.observation.v1",
+    aggregateType: "bridge-observation",
+    aggregateId: characterId,
+    beforeVersion: 0n,
+    afterVersion: 1n,
+    outcomeCode: "accepted",
+    correlationId,
+  };
+}
+
+function compileFixture(name: string) {
+  const tsc = fileURLToPath(new URL("../../node_modules/typescript/lib/tsc.js", import.meta.url));
+  const fixture = fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url));
+  return spawnSync(process.execPath, [
+    tsc,
+    "--ignoreConfig",
+    "--noEmit",
+    "--strict",
+    "--skipLibCheck",
+    "--types", "node",
+    "--target", "ES2024",
+    "--module", "NodeNext",
+    "--moduleResolution", "NodeNext",
+    fixture,
+  ], { encoding: "utf8" });
+}
+
+describe("allow-listed gameplay audit", () => {
+  it("accepts the scalar contract at compile time and rejects secret-bearing fields", () => {
+    const accepted = compileFixture("audit-input-valid.ts");
+    expect(accepted.status, accepted.stdout + accepted.stderr).toBe(0);
+
+    const rejected = compileFixture("audit-input-invalid.ts");
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stdout + rejected.stderr).toMatch(/password.*does not exist/isu);
+  }, 30_000);
+
+  it("writes only explicit scalar fields through the caller-owned connection", async () => {
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        calls.push({ sql, values });
+        return [{ affectedRows: 1 }];
+      },
+    };
+
+    await expect(writeGameplayAudit(connection as never, validInput(), { id: auditId, createdAt }))
+      .resolves.toEqual({ ...validInput(), id: auditId, createdAt });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.sql).toContain("INSERT INTO gameplay_audit");
+    expect(calls[0]?.values).toEqual([
+      Buffer.from(auditId.replaceAll("-", ""), "hex"),
+      Buffer.from(serverId.replaceAll("-", ""), "hex"),
+      null,
+      Buffer.from(characterId.replaceAll("-", ""), "hex"),
+      "bridge.observation.v1",
+      "bridge-observation",
+      characterId,
+      "0",
+      "1",
+      "accepted",
+      Buffer.from(correlationId.replaceAll("-", ""), "hex"),
+      createdAt,
+    ]);
+  });
+
+  it.each([
+    "request", "response", "error", "headers", "account", "intent", "payload", "ticket",
+    "password", "cookie", "authorization", "hmac", "databaseUrl", "redisUrl", "email", "ip",
+    "nonce", "idempotencyDigest", "inventory",
+  ])("rejects the forbidden runtime field %s before SQL", async (forbiddenField) => {
+    let sqlCalled = false;
+    const connection = { execute: async () => { sqlCalled = true; return [{ affectedRows: 1 }]; } };
+    const input = { ...validInput(), [forbiddenField]: `private-${forbiddenField}` } as GameplayAuditInput;
+
+    await expect(writeGameplayAudit(connection as never, input, { id: auditId, createdAt }))
+      .rejects.toBeInstanceOf(GameplayAuditError);
+    expect(sqlCalled).toBe(false);
+  });
+
+  it("rejects symbol-keyed runtime data before SQL", async () => {
+    let sqlCalled = false;
+    const connection = { execute: async () => { sqlCalled = true; return [{ affectedRows: 1 }]; } };
+    const input = validInput() as GameplayAuditInput & { [key: symbol]: unknown };
+    input[Symbol("secret")] = "private-symbol-value";
+
+    await expect(writeGameplayAudit(connection as never, input, { id: auditId, createdAt }))
+      .rejects.toBeInstanceOf(GameplayAuditError);
+    expect(sqlCalled).toBe(false);
+  });
+
+  it.each([
+    ["unregistered action", { actionType: "inventory.move.v1" }],
+    ["unregistered aggregate", { aggregateType: "inventory" }],
+    ["unstable outcome", { outcomeCode: "password=private" }],
+    ["negative before version", { beforeVersion: -1n }],
+    ["overflow after version", { afterVersion: 18_446_744_073_709_551_616n }],
+    ["reverse versions", { beforeVersion: 2n, afterVersion: 1n }],
+    ["invalid timestamp", { createdAt: new Date(Number.NaN) }],
+  ])("fails closed for %s", async (_label, mutation) => {
+    const connection = { execute: async () => [{ affectedRows: 1 }] };
+    const trusted = { id: auditId, createdAt, ...("createdAt" in mutation ? mutation : {}) };
+    const input = { ...validInput(), ...("createdAt" in mutation ? {} : mutation) } as GameplayAuditInput;
+    await expect(writeGameplayAudit(connection as never, input, trusted))
+      .rejects.toMatchObject({ code: "gameplay_audit_invalid" });
+  });
+});

@@ -26,6 +26,8 @@ export interface OutboxEvent {
   schemaVersion: number;
   payload: VersionedPayload;
   payloadDigest: Uint8Array;
+  eventKeyVersion: string;
+  eventMac: Uint8Array;
   deliveryState: "pending" | "leased" | "delivered" | "quarantined";
   availableAt: Date;
   correlationId: string;
@@ -106,14 +108,20 @@ export async function appendOutboxEvent(
 ): Promise<OutboxEvent> {
   connection = redactedConnection(connection);
   const payload = requireVersionedPayload(event.payload);
-  if (!Number.isSafeInteger(event.schemaVersion) || event.schemaVersion < 1 || payload.version !== event.schemaVersion) {
+  if (
+    !Number.isSafeInteger(event.schemaVersion) || event.schemaVersion < 1 || payload.version !== event.schemaVersion ||
+    !(event.payloadDigest instanceof Uint8Array) || event.payloadDigest.byteLength !== 32 ||
+    !(event.eventMac instanceof Uint8Array) || event.eventMac.byteLength !== 32 ||
+    typeof event.eventKeyVersion !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(event.eventKeyVersion)
+  ) {
     return invalidRecord();
   }
   await connection.execute(
     `INSERT INTO outbox_events (
       id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
-      delivery_state, available_at, correlation_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      event_key_version, event_mac, delivery_state, available_at, correlation_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       uuidBuffer(event.id),
       uuidBuffer(event.streamId),
@@ -122,6 +130,8 @@ export async function appendOutboxEvent(
       event.schemaVersion,
       JSON.stringify(payload),
       Buffer.from(event.payloadDigest),
+      event.eventKeyVersion,
+      Buffer.from(event.eventMac),
       event.deliveryState,
       event.availableAt,
       uuidBuffer(event.correlationId),

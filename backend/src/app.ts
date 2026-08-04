@@ -56,6 +56,7 @@ import { registerSkyMpAdmissionRoutes } from "./routes/internal/skymp-admission.
 import type { SkyMpActionService } from "./bridge/actions/execute-action.js";
 import { MySqlSkyMpActionService } from "./bridge/actions/execute-action.js";
 import { registerSkyMpActionRoutes } from "./routes/internal/skymp-actions.js";
+import { FileChannelKeyProvider } from "./bridge/events/event-mac.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -80,6 +81,7 @@ export interface BuildAppOptions {
   authoritativeSkyMpAuthentication?: {
     databasePool: Pool;
     serverKeysFile: string;
+    channelKeysFile: string;
     redisUrl?: string;
     redisClientFactory?: IoredisClientFactory;
   };
@@ -309,13 +311,15 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
   if (options.mode === "production") {
     const pool = options.authoritativeSkyMpAuthentication?.databasePool;
-    if (!pool || !productionRedis) throw new Error("bridge_dependencies_required");
+    const channelKeysFile = options.authoritativeSkyMpAuthentication?.channelKeysFile;
+    if (!pool || !productionRedis || !channelKeysFile) throw new Error("bridge_dependencies_required");
     skyMpActions = new MySqlSkyMpActionService({
       pool,
       redis: productionRedis,
       rateLimitStore: productionRedis,
       clock: dependencies.clock,
       random: dependencies.random,
+      channelKeys: new FileChannelKeyProvider(channelKeysFile),
     });
   }
   const registrationRateLimiter = options.accountApi?.rateLimiter

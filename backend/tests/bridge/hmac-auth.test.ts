@@ -385,6 +385,7 @@ describe("Fastify SkyMP authentication plugins", () => {
     const authority = {
       databasePool: databasePool as never,
       serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+      channelKeysFile: path.join(tmpdir(), "synthetic-skymp-channel-keys.json"),
       redisUrl: "rediss://synthetic.invalid:6380",
       redisClientFactory: () => ({
         set: async () => "OK" as const,
@@ -456,6 +457,7 @@ describe("Fastify SkyMP authentication plugins", () => {
       authoritativeSkyMpAuthentication: {
         databasePool: databasePool as never,
         serverKeysFile: keyFile,
+        channelKeysFile: path.join(directory, "channel-keys.json"),
         redisUrl: "rediss://synthetic.invalid:6380",
         redisClientFactory: () => ({
           set: async (...args: unknown[]) => {
@@ -536,6 +538,7 @@ describe("Fastify SkyMP authentication plugins", () => {
     const authority = {
       databasePool: { getConnection: async () => { throw new Error("unused"); }, end: async () => {} } as never,
       serverKeysFile: path.join(tmpdir(), "synthetic-skymp-server-keys.json"),
+      channelKeysFile: path.join(tmpdir(), "synthetic-skymp-channel-keys.json"),
     };
     await expect(buildApp({
       mode: "production",

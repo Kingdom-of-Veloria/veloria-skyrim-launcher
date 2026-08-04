@@ -10,12 +10,16 @@ import type { ActionRateLimitStore } from "../../../src/bridge/security/action-r
 import { runMigrations } from "../../../src/db/migrate.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
 import type { RedisStore } from "../../../src/redis/redis-store.js";
+import type { ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
 import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
 
 const now = new Date("2026-08-04T12:00:00.000Z");
 const serverId = "01989c50-0000-7000-8000-000000000101";
 let database: TestMariaDb;
 let counter = 1_000;
+const channelKeys: ChannelKeyProvider = {
+  getChannelKeys: async () => ({ current: { version: "task5-test-v1", secret: Buffer.alloc(32, 0x65) } }),
+};
 
 function uuid(): string {
   return `01989c50-0000-7000-8000-${String(counter++).padStart(12, "0")}`;
@@ -122,6 +126,7 @@ function service(redis = new HintRedis(), registry?: ActionRegistry) {
   return new MySqlSkyMpActionService({
     pool: database.pool, redis, rateLimitStore: distinctIntentRateStore,
     clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
+    channelKeys,
     registry,
   });
 }
@@ -130,6 +135,7 @@ function registryReturning(transform: (valid: BridgeObservationResultV1) => unkn
   const registration = createNoopObservationRegistration({
     clock: { now: () => new Date(now) },
     random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
+    channelKeys,
   });
   const handler = {
     type: registration.type,
@@ -353,6 +359,7 @@ describe("MariaDB SkyMP action idempotency", () => {
     const executor = new MySqlSkyMpActionService({
       pool: wrappedPool, redis: new HintRedis(), rateLimitStore: distinctIntentRateStore,
       clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length), uuidV7: uuid },
+      channelKeys,
     });
     const pending = executor.execute({ envelope: request, server: authenticated(request, "task5-lock-order-nonce-0001") });
     try {
@@ -396,6 +403,7 @@ describe("MariaDB SkyMP action idempotency", () => {
     const executor = new MySqlSkyMpActionService({
       pool: wrappedPool, redis: new HintRedis(), rateLimitStore: distinctIntentRateStore,
       clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length), uuidV7: uuid },
+      channelKeys,
     });
     const pending = executor.execute({ envelope: request, server: authenticated(request, nonce) });
     try {

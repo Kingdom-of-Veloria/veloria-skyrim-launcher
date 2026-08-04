@@ -4,7 +4,8 @@ import { withTransaction } from "../../db/transaction.js";
 import { bufferToUuid, uuidToBuffer } from "../../db/uuid.js";
 import type { RedisStore } from "../../redis/redis-store.js";
 import { createActionRequest, completeActionRequest } from "../repositories/actions.js";
-import { recordGameplayAudit } from "../repositories/audit.js";
+import { writeGameplayAudit } from "../audit/write-gameplay-audit.js";
+import type { ChannelKeyProvider } from "../events/event-mac.js";
 import { BridgeRepositoryError } from "../repositories/boundary.js";
 import { createSecurityNonce } from "../repositories/nonces.js";
 import type { AuthenticatedSkyMpServer } from "../security/hmac.js";
@@ -74,6 +75,7 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     rateLimitStore: ActionRateLimitStore;
     clock: BridgeClock;
     random: BridgeRandom;
+    channelKeys: ChannelKeyProvider;
     maximumEmergencyScopes?: number;
     registry?: ActionRegistry;
   }) {
@@ -197,13 +199,13 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
       const canonical = this.canonicalResponse(registration, response, input.envelope.correlationId);
       const validatedResult = canonical.response.result as BridgeObservationResultV1;
       const afterVersion = BigInt(validatedResult.aggregateVersion);
-      await recordGameplayAudit(connection, {
-        id: this.options.random.uuidV7(), serverId: input.server.id,
-        accountId: identity.accountId, characterId: identity.characterId,
+      await writeGameplayAudit(connection, {
+        serverId: input.server.id,
+        characterId: identity.characterId,
         actionType: registration.type, aggregateType: "bridge-observation", aggregateId: identity.characterId,
-        beforeVersion: afterVersion - 1n, afterVersion, outcome: "accepted",
-        correlationId: input.envelope.correlationId, createdAt: transactionNow,
-      });
+        beforeVersion: afterVersion - 1n, afterVersion, outcomeCode: "accepted",
+        correlationId: input.envelope.correlationId,
+      }, { id: this.options.random.uuidV7(), createdAt: transactionNow });
       await completeActionRequest(connection, actionRequestId, "accepted", canonical.response, transactionNow);
       return { body: canonical.body, replayed: false as const };
     });
@@ -245,13 +247,13 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     const row = rows[0];
     if (!row) return null;
     if (String(row.request_digest).toLowerCase() !== digest) {
-      await recordGameplayAudit(connection, {
-        id: this.options.random.uuidV7(), serverId: input.server.id,
-        accountId: identity.accountId, characterId: identity.characterId,
+      await writeGameplayAudit(connection, {
+        serverId: input.server.id,
+        characterId: identity.characterId,
         actionType: input.envelope.actionType, aggregateType: "bridge-observation",
         aggregateId: identity.characterId, beforeVersion: null, afterVersion: null,
-        outcome: "rejected", correlationId: input.envelope.correlationId, createdAt: transactionNow,
-      });
+        outcomeCode: "rejected", correlationId: input.envelope.correlationId,
+      }, { id: this.options.random.uuidV7(), createdAt: transactionNow });
       return { conflict: true };
     }
     let correlationId: string;
