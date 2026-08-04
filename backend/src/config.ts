@@ -8,6 +8,7 @@ export interface AppConfig {
   publicOrigin: string;
   websiteOrigin: string;
   databaseUrl: string;
+  databaseCaCertPath?: string;
   tokenPepper: string;
   cookieSecret: string;
   smtpUrl: string;
@@ -166,6 +167,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       ? requiredValue(env, "WEBSITE_ORIGIN")
       : (env.WEBSITE_ORIGIN ?? "http://localhost:5173"),
     databaseUrl: isProduction ? requiredValue(env, "DATABASE_URL") : (env.DATABASE_URL ?? ""),
+    databaseCaCertPath: loadKeyFile(env, "DATABASE_CA_CERT_PATH", isProduction),
     tokenPepper: isProduction ? requiredValue(env, "TOKEN_PEPPER") : (env.TOKEN_PEPPER ?? ""),
     cookieSecret: isProduction ? requiredValue(env, "COOKIE_SECRET") : (env.COOKIE_SECRET ?? ""),
     smtpUrl: isProduction ? requiredValue(env, "SMTP_URL") : (env.SMTP_URL ?? ""),

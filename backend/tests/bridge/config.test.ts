@@ -15,6 +15,7 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     PUBLIC_ORIGIN: "https://api.kingdomsofveloria.com",
     WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
     DATABASE_URL: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+    DATABASE_CA_CERT_PATH: path.join(externalKeyDirectory, "database-ca.pem"),
     TOKEN_PEPPER: secretValue,
     COOKIE_SECRET: secretValue,
     SMTP_URL: "smtps://smtp.example.test",
@@ -34,7 +35,8 @@ describe("SkyMP bridge configuration", () => {
     "SKYMP_CHANNEL_KEYS_FILE",
     "SKYMP_SERVER_KEYS_FILE",
     "SKYMP_HMAC_CLOCK_SKEW_SECONDS",
-  "SKYMP_NONCE_TTL_SECONDS",
+    "SKYMP_NONCE_TTL_SECONDS",
+    "DATABASE_CA_CERT_PATH",
   ])("rejects production when %s is missing without echoing secrets", (key) => {
     expect(() => loadConfig(productionEnv({ [key]: "" }))).toThrow(
       "configuration_invalid",
@@ -72,6 +74,9 @@ describe("SkyMP bridge configuration", () => {
         }),
       ),
     ).toThrow("configuration_invalid");
+    expect(() => loadConfig(productionEnv({
+      DATABASE_CA_CERT_PATH: path.join(repositoryRoot, "database-ca.pem"),
+    }))).toThrow("configuration_invalid");
   });
 
   it("rejects repository and backend key paths regardless of the launch directory", () => {

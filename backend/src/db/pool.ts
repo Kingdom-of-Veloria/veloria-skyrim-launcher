@@ -1,4 +1,4 @@
-import mysql, { type Pool } from "mysql2/promise";
+import mysql, { type Pool, type PoolOptions } from "mysql2/promise";
 
 export type DatabaseEnvironment = "development" | "test" | "production";
 
@@ -45,7 +45,9 @@ function parseDatabaseUrl(value: string) {
   }
 }
 
-export function createDatabasePool(config: DatabasePoolConfig): Pool {
+type PoolFactory = (options: PoolOptions) => Pool;
+
+function buildDatabasePool(config: DatabasePoolConfig, factory: PoolFactory): Pool {
   const location = parseDatabaseUrl(config.url);
   if (config.environment === "production" && config.ca === undefined) {
     throw new DatabaseConfigurationError();
@@ -59,26 +61,40 @@ export function createDatabasePool(config: DatabasePoolConfig): Pool {
     throw new DatabaseConfigurationError();
   }
 
-  const pool = mysql.createPool({
-    ...location,
-    ssl: config.environment === "production"
-      ? { ca: config.ca, rejectUnauthorized: true, verifyIdentity: true }
-      : undefined,
-    connectionLimit,
-    maxIdle: connectionLimit,
-    idleTimeout: 60_000,
-    queueLimit: 64,
-    waitForConnections: true,
-    connectTimeout,
-    timezone: "Z",
-    dateStrings: false,
-    supportBigNumbers: true,
-    bigNumberStrings: true,
-    decimalNumbers: false,
-    enableKeepAlive: true,
-  });
+  let pool: Pool;
+  try {
+    pool = factory({
+      ...location,
+      ssl: config.environment === "production"
+        ? { ca: config.ca, rejectUnauthorized: true, verifyIdentity: true }
+        : undefined,
+      connectionLimit,
+      maxIdle: connectionLimit,
+      idleTimeout: 60_000,
+      queueLimit: 64,
+      waitForConnections: true,
+      connectTimeout,
+      timezone: "Z",
+      dateStrings: false,
+      supportBigNumbers: true,
+      bigNumberStrings: true,
+      decimalNumbers: false,
+      enableKeepAlive: true,
+    });
+  } catch {
+    throw new DatabaseConfigurationError();
+  }
   pool.on("connection", (connection) => {
     connection.query("SET time_zone = '+00:00', max_statement_time = 10");
   });
   return pool;
+}
+
+export function createDatabasePool(config: DatabasePoolConfig): Pool {
+  return buildDatabasePool(config, (options) => mysql.createPool(options));
+}
+
+/** Explicit construction seam for unit tests; production composition never accepts a factory. */
+export function createDatabasePoolForTest(config: DatabasePoolConfig, factory: PoolFactory): Pool {
+  return buildDatabasePool(config, factory);
 }

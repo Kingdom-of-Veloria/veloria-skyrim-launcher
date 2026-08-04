@@ -1,4 +1,4 @@
-import { appendFile, cp, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,9 +12,19 @@ let runMigrations: (
   pool: Pool,
   options?: { migrationsDirectory?: string; lockTimeoutSeconds?: number },
 ) => Promise<void>;
+let recoverMigrationAfterInspection: (
+  pool: Pool,
+  options: {
+    version: number;
+    migrationsDirectory?: string;
+    action: "reset" | "mark_applied";
+    confirmation: "schema_inspected_and_rolled_back" | "schema_inspected_and_repaired";
+    lockTimeoutSeconds?: number;
+  },
+) => Promise<void>;
 
 beforeAll(async () => {
-  ({ runMigrations } = await import("../../src/db/migrate.js"));
+  ({ runMigrations, recoverMigrationAfterInspection } = await import("../../src/db/migrate.js"));
   database = await startMariaDb();
   await runMigrations(database.pool);
   await runMigrations(database.pool);
@@ -171,11 +181,104 @@ describe("unified account migrations", () => {
         .rejects.toMatchObject({ code: "migration_checksum_mismatch" });
 
       await database.pool.execute(
-        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (999, '999_unknown.sql', ?, ?)",
-        [Buffer.alloc(32), new Date("2026-08-03T00:00:00.000Z")],
+        `INSERT INTO schema_migrations (version, name, checksum, state, started_at, applied_at)
+         VALUES (999, '999_unknown.sql', ?, 'applied', ?, ?)`,
+        [Buffer.alloc(32), new Date("2026-08-03T00:00:00.000Z"), new Date("2026-08-03T00:00:00.000Z")],
       );
       await expect(runMigrations(database.pool)).rejects.toMatchObject({ code: "migration_unknown_version" });
       await database.pool.execute("DELETE FROM schema_migrations WHERE version = 999");
+    } finally {
+      await rm(temporaryDirectory, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a durable applying marker after partial DDL and requires inspected recovery", async () => {
+    const partialDatabase = await startMariaDb();
+    const temporaryDirectory = await mkdtemp(join(tmpdir(), "veloria-task-2-partial-ddl-"));
+    const migrationPath = join(temporaryDirectory, "001_partial_failure.sql");
+    const failingSource = [
+      "CREATE TABLE partial_ddl_evidence (id INT NOT NULL PRIMARY KEY);",
+      "CREATE TABL deliberately_invalid (id INT NOT NULL);",
+      "",
+    ].join("\n");
+    try {
+      await writeFile(migrationPath, failingSource, "utf8");
+      await expect(runMigrations(partialDatabase.pool, { migrationsDirectory: temporaryDirectory }))
+        .rejects.toMatchObject({ code: "migration_database_unavailable" });
+
+      const [dirtyRows] = await partialDatabase.pool.query<RowDataPacket[]>(
+        "SELECT version, name, state, applied_at FROM schema_migrations",
+      );
+      expect(dirtyRows).toEqual([{
+        version: 1,
+        name: "001_partial_failure.sql",
+        state: "applying",
+        applied_at: null,
+      }]);
+      await expect(partialDatabase.tableNames()).resolves.toContain("partial_ddl_evidence");
+
+      await expect(runMigrations(partialDatabase.pool, { migrationsDirectory: temporaryDirectory }))
+        .rejects.toMatchObject({ code: "migration_recovery_required" });
+      await appendFile(migrationPath, "-- changed while dirty\n", "utf8");
+      await expect(runMigrations(partialDatabase.pool, { migrationsDirectory: temporaryDirectory }))
+        .rejects.toMatchObject({ code: "migration_checksum_mismatch" });
+      await writeFile(migrationPath, failingSource, "utf8");
+
+      await expect(recoverMigrationAfterInspection(partialDatabase.pool, {
+        version: 1,
+        migrationsDirectory: temporaryDirectory,
+        action: "reset",
+        confirmation: "wrong_confirmation" as never,
+      })).rejects.toMatchObject({ code: "migration_recovery_confirmation_required" });
+
+      await partialDatabase.pool.execute("DROP TABLE partial_ddl_evidence");
+      await recoverMigrationAfterInspection(partialDatabase.pool, {
+        version: 1,
+        migrationsDirectory: temporaryDirectory,
+        action: "reset",
+        confirmation: "schema_inspected_and_rolled_back",
+      });
+      await writeFile(migrationPath, "CREATE TABLE recovered_after_inspection (id INT NOT NULL PRIMARY KEY);\n", "utf8");
+      await runMigrations(partialDatabase.pool, { migrationsDirectory: temporaryDirectory });
+
+      const [recoveredRows] = await partialDatabase.pool.query<RowDataPacket[]>(
+        "SELECT version, name, state, applied_at IS NOT NULL AS was_applied FROM schema_migrations",
+      );
+      expect(recoveredRows).toEqual([{
+        version: 1,
+        name: "001_partial_failure.sql",
+        state: "applied",
+        was_applied: 1,
+      }]);
+      await expect(partialDatabase.tableNames()).resolves.toContain("recovered_after_inspection");
+    } finally {
+      await partialDatabase.stop();
+      await rm(temporaryDirectory, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("wraps migration source and decoding failures without disclosing private paths", async () => {
+    const privateDirectory = join(tmpdir(), "veloria-private-secret-path-do-not-leak");
+    const missingFailure = await runMigrations({} as Pool, { migrationsDirectory: privateDirectory })
+      .catch((error: unknown) => error);
+    expect(missingFailure).toMatchObject({ code: "migration_source_unavailable" });
+    expect(JSON.stringify(missingFailure)).not.toContain(privateDirectory);
+
+    const temporaryDirectory = await mkdtemp(join(tmpdir(), "veloria-private-source-"));
+    try {
+      await writeFile(join(temporaryDirectory, "001_private_secret_name.sql"), Buffer.from([0xff, 0xfe]));
+      const decodeFailure = await runMigrations({} as Pool, { migrationsDirectory: temporaryDirectory })
+        .catch((error: unknown) => error);
+      expect(decodeFailure).toMatchObject({ code: "migration_source_unavailable" });
+      expect(JSON.stringify(decodeFailure)).not.toContain(temporaryDirectory);
+      expect(JSON.stringify(decodeFailure)).not.toContain("private_secret_name");
+
+      await writeFile(join(temporaryDirectory, "001_private_secret_name.sql"), "SELECT 1;\n", "utf8");
+      await writeFile(join(temporaryDirectory, "private-secret-filename.sql"), "SELECT 1;\n", "utf8");
+      const nameFailure = await runMigrations({} as Pool, { migrationsDirectory: temporaryDirectory })
+        .catch((error: unknown) => error);
+      expect(nameFailure).toMatchObject({ code: "migration_missing_earlier" });
+      expect(JSON.stringify(nameFailure)).not.toContain("private-secret-filename");
     } finally {
       await rm(temporaryDirectory, { recursive: true, force: true });
     }

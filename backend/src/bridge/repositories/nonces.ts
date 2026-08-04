@@ -9,10 +9,12 @@ export interface SecurityNonce {
   createdAt: Date;
 }
 
+export type StoredSecurityNonce = Omit<SecurityNonce, "nonceDigest">;
+
 export async function createSecurityNonce(
   connection: PoolConnection,
   nonce: SecurityNonce,
-): Promise<SecurityNonce> {
+): Promise<StoredSecurityNonce> {
   connection = redactedConnection(connection);
   try {
     await connection.execute(
@@ -26,7 +28,12 @@ export async function createSecurityNonce(
         nonce.createdAt,
       ],
     );
-    return nonce;
+    return {
+      id: nonce.id,
+      serverId: nonce.serverId,
+      expiresAt: nonce.expiresAt,
+      createdAt: nonce.createdAt,
+    };
   } catch (error) { throw error; }
 }
 

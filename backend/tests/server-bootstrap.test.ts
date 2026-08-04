@@ -1,0 +1,151 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Pool, PoolOptions } from "mysql2/promise";
+import { describe, expect, it } from "vitest";
+import { buildConfiguredAppForTest } from "../src/bootstrap.js";
+import { loadConfig } from "../src/config.js";
+import { createDatabasePoolForTest, DatabaseConfigurationError } from "../src/db/pool.js";
+
+const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const externalDirectory = path.resolve(backendRoot, "..", "..", "task-2-external-secrets");
+
+function productionConfig() {
+  return loadConfig({
+    NODE_ENV: "production",
+    PORT: "3000",
+    PUBLIC_ORIGIN: "https://api.kingdomsofveloria.com",
+    WEBSITE_ORIGIN: "https://kingdomsofveloria.com",
+    DATABASE_URL: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+    DATABASE_CA_CERT_PATH: path.join(externalDirectory, "database-ca.pem"),
+    TOKEN_PEPPER: "synthetic-token-pepper",
+    COOKIE_SECRET: "synthetic-cookie-secret",
+    SMTP_URL: "smtps://smtp.example.test",
+    BREACHED_PASSWORD_API: "https://api.pwnedpasswords.com",
+    REDIS_URL: "rediss://cache.example.test:6380",
+    SKYMP_SERVER_KEYS_FILE: path.join(externalDirectory, "server-keys.json"),
+    SKYMP_CHANNEL_KEYS_FILE: path.join(externalDirectory, "channel-keys.json"),
+    SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
+    SKYMP_NONCE_TTL_SECONDS: "120",
+  });
+}
+
+describe("production server bootstrap", () => {
+  it("loads the external CA and constructs only the hardened production pool", async () => {
+    const config = productionConfig();
+    const syntheticCa = "-----BEGIN CERTIFICATE-----\nsynthetic-ca\n-----END CERTIFICATE-----";
+    const pool = { end: async () => {} } as Pool;
+    const reads: string[] = [];
+    const poolConfigs: unknown[] = [];
+    const appOptions: unknown[] = [];
+    const app = { listen: async () => {} };
+
+    await expect(buildConfiguredAppForTest(config, {
+      readUtf8File: async (filePath) => {
+        reads.push(filePath);
+        return syntheticCa;
+      },
+      createDatabasePool: (poolConfig) => {
+        poolConfigs.push(poolConfig);
+        return pool;
+      },
+      buildApp: async (options) => {
+        appOptions.push(options);
+        return app as never;
+      },
+    })).resolves.toBe(app);
+
+    expect(reads).toEqual([config.databaseCaCertPath]);
+    expect(poolConfigs).toEqual([{
+      url: config.databaseUrl,
+      environment: "production",
+      ca: syntheticCa,
+    }]);
+    expect(appOptions).toEqual([expect.objectContaining({
+      mode: "production",
+      authoritativeSkyMpAuthentication: expect.objectContaining({
+        databasePool: pool,
+        serverKeysFile: config.bridge.serverKeysFile,
+        redisUrl: config.bridge.redisUrl,
+      }),
+    })]);
+  });
+
+  it("closes an owned pool and returns only a generic startup failure", async () => {
+    const config = productionConfig();
+    let closeCount = 0;
+    const privateMessage = `${config.databaseCaCertPath} PRIVATE-CA-CONTENT mysql://private:secret@db/veloria`;
+    const pool = { end: async () => { closeCount += 1; } } as Pool;
+    const failure = await buildConfiguredAppForTest(config, {
+      readUtf8File: async () => "synthetic-ca",
+      createDatabasePool: () => pool,
+      buildApp: async () => { throw new Error(privateMessage); },
+    }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: "server_bootstrap_failed" });
+    expect(JSON.stringify(failure)).not.toContain(privateMessage);
+    expect(JSON.stringify(failure)).not.toContain(config.databaseCaCertPath);
+    expect(closeCount).toBe(1);
+  });
+
+  it("redacts CA read failures before a pool can be created", async () => {
+    const config = productionConfig();
+    let poolCreated = false;
+    const failure = await buildConfiguredAppForTest(config, {
+      readUtf8File: async () => { throw new Error(`private path: ${config.databaseCaCertPath}`); },
+      createDatabasePool: () => { poolCreated = true; throw new Error("must not run"); },
+      buildApp: async () => { throw new Error("must not run"); },
+    }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: "server_bootstrap_failed" });
+    expect(JSON.stringify(failure)).not.toContain(config.databaseCaCertPath);
+    expect(poolCreated).toBe(false);
+  });
+});
+
+describe("hardened database pool construction", () => {
+  it("passes verified TLS and bounded settings and initializes every connection", () => {
+    let options: PoolOptions | undefined;
+    let connectionInitializer: ((connection: { query(sql: string): void }) => void) | undefined;
+    const pool = {
+      on(event: string, callback: (connection: { query(sql: string): void }) => void) {
+        expect(event).toBe("connection");
+        connectionInitializer = callback;
+      },
+    } as unknown as Pool;
+    const result = createDatabasePoolForTest({
+      url: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+      environment: "production",
+      ca: "synthetic-ca",
+    }, (poolOptions) => {
+      options = poolOptions;
+      return pool;
+    });
+    expect(result).toBe(pool);
+    expect(options).toEqual(expect.objectContaining({
+      host: "db.example.test",
+      port: 3306,
+      user: "synthetic-user",
+      database: "account_api",
+      connectionLimit: 10,
+      maxIdle: 10,
+      queueLimit: 64,
+      connectTimeout: 10_000,
+      ssl: { ca: "synthetic-ca", rejectUnauthorized: true, verifyIdentity: true },
+    }));
+    const queries: string[] = [];
+    connectionInitializer?.({ query: (sql) => { queries.push(sql); } });
+    expect(queries).toEqual(["SET time_zone = '+00:00', max_statement_time = 10"]);
+  });
+
+  it("redacts pool factory failures", () => {
+    const privateMessage = "mysql://private-user:private-password@db.example.test/veloria";
+    expect(() => createDatabasePoolForTest({
+      url: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+      environment: "production",
+      ca: "synthetic-ca",
+    }, () => { throw new Error(privateMessage); })).toThrow(DatabaseConfigurationError);
+    expect(() => createDatabasePoolForTest({
+      url: "mysql://synthetic-user:synthetic-password@db.example.test/account_api",
+      environment: "production",
+      ca: "synthetic-ca",
+    }, () => { throw new Error(privateMessage); })).not.toThrow(privateMessage);
+  });
+});

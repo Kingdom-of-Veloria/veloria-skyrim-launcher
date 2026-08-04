@@ -439,13 +439,20 @@ describe("SkyMP bridge repository boundary", () => {
       correlationId: "01987056-0000-7000-8000-000000000065",
       createdAt: at,
     });
-    await createSecurityNonce(connection as never, {
+    const storedNonce = await createSecurityNonce(connection as never, {
       id: "01987056-0000-7000-8000-000000000066",
       serverId: "01987056-0000-7000-8000-000000000061",
       nonceDigest: new Uint8Array(32),
       expiresAt: new Date("2026-08-03T00:01:00.000Z"),
       createdAt: at,
     });
+    expect(storedNonce).toEqual({
+      id: "01987056-0000-7000-8000-000000000066",
+      serverId: "01987056-0000-7000-8000-000000000061",
+      expiresAt: new Date("2026-08-03T00:01:00.000Z"),
+      createdAt: at,
+    });
+    expect(storedNonce).not.toHaveProperty("nonceDigest");
     await expect(acquireWorkerLease(
       connection as never,
       "delivery",
