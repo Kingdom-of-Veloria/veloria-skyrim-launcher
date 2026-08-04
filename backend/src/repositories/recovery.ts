@@ -85,6 +85,7 @@ export interface RecoveryRepository {
     errorCode: "processing_failed",
     retryAt: Date,
   ): Promise<void>;
+  terminalizeExpiredPasswordRecoveryRequests(now: Date, limit: number): Promise<number>;
   deleteExpiredPasswordRecoveryRequests(before: Date, limit: number): Promise<number>;
   replacePasswordReset(
     identity: NormalizedIdentity,
@@ -137,9 +138,16 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
       return invalidRepositoryValue();
     }
     return repositoryOperation(() => withTransaction(this.pool, async (tx) => {
-      await tx.execute("SELECT id FROM password_recovery_queue_guard WHERE id = 1 FOR UPDATE");
+      const [guardRows] = await tx.execute<RowDataPacket[]>(
+        "SELECT id FROM password_recovery_queue_guard ORDER BY id FOR UPDATE",
+      );
+      if (guardRows.length !== 1 || Number(guardRows[0]?.id) !== 1) {
+        throw new Error("recovery_queue_guard_unavailable");
+      }
       const [rows] = await tx.execute<RowDataPacket[]>(
-        "SELECT COUNT(*) AS queue_depth FROM password_recovery_requests WHERE status IN ('pending', 'leased')",
+        `SELECT COUNT(*) AS queue_depth FROM password_recovery_requests
+         WHERE status IN ('pending', 'leased') AND expires_at > ?`,
+        [dateValue(request.createdAt)],
       );
       if (Number(rows[0]?.queue_depth) >= capacity) return "full";
       await tx.execute(
@@ -161,14 +169,6 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
   ): Promise<ClaimedPasswordRecoveryRequest | null> {
     if (leaseExpiresAt.getTime() <= now.getTime()) return invalidRepositoryValue();
     return repositoryOperation(() => withTransaction(this.pool, async (tx) => {
-      await tx.execute(
-        `UPDATE password_recovery_requests
-         SET status = 'dead', completed_at = ?, last_error_code = 'request_expired',
-             lease_owner = NULL, lease_expires_at = NULL
-         WHERE status IN ('pending', 'leased') AND expires_at <= ?
-         ORDER BY expires_at LIMIT 100`,
-        [dateValue(now), dateValue(now)],
-      );
       const [rows] = await tx.execute<RowDataPacket[]>(
         `SELECT id, identity_nonce, identity_ciphertext, identity_auth_tag, attempt_count, expires_at
          FROM password_recovery_requests
@@ -271,6 +271,30 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
           dateValue(retryAt), errorCode, uuidBytes(id), uuidBytes(leaseOwner)],
       );
     });
+  }
+
+  async terminalizeExpiredPasswordRecoveryRequests(now: Date, limit: number): Promise<number> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return invalidRepositoryValue();
+    return repositoryOperation(() => withTransaction(this.pool, async (tx) => {
+      const [rows] = await tx.execute<RowDataPacket[]>(
+        `SELECT id FROM password_recovery_requests
+         WHERE status IN ('pending', 'leased') AND expires_at <= ?
+         ORDER BY expires_at, created_at LIMIT ${limit} FOR UPDATE SKIP LOCKED`,
+        [dateValue(now)],
+      );
+      if (rows.length === 0) return 0;
+      const ids = rows.map((row) => row.id);
+      const placeholders = ids.map(() => "?").join(", ");
+      const [result] = await tx.execute<ResultSetHeader>(
+        `UPDATE password_recovery_requests
+         SET status = 'dead', completed_at = ?, last_error_code = 'request_expired',
+             lease_owner = NULL, lease_expires_at = NULL
+         WHERE id IN (${placeholders})`,
+        [dateValue(now), ...ids],
+      );
+      if (result.affectedRows !== ids.length) return invalidRepositoryValue();
+      return result.affectedRows;
+    }));
   }
 
   async deleteExpiredPasswordRecoveryRequests(before: Date, limit: number): Promise<number> {

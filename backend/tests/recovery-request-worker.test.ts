@@ -11,6 +11,7 @@ class MemoryRecoveryQueue {
   issues: PasswordRecoveryRequestIssue[] = [];
   failures: Array<{ code: string; retryAt: Date }> = [];
   cleanupCalls: Array<{ before: Date; limit: number }> = [];
+  expiryCleanupCalls: Array<{ now: Date; limit: number }> = [];
   privateFailure?: Error;
   cleanupFailure?: Error;
   completionGate?: Promise<void>;
@@ -47,6 +48,11 @@ class MemoryRecoveryQueue {
     this.cleanupCalls.push({ before, limit });
     return 0;
   }
+  async terminalizeExpiredPasswordRecoveryRequests(now: Date, limit: number) {
+    if (this.cleanupFailure) throw this.cleanupFailure;
+    this.expiryCleanupCalls.push({ now, limit });
+    return 0;
+  }
 }
 
 function dispatcher(repository: MemoryRecoveryQueue, batchSize = 4, concurrency = 2) {
@@ -79,6 +85,7 @@ describe("password recovery request worker", () => {
     expect(repository.issues).toHaveLength(1);
     expect(repository.requests).toHaveLength(0);
     expect(repository.cleanupCalls).toEqual([{ before: new Date(now.getTime() - 7 * 86_400_000), limit: 100 }]);
+    expect(repository.expiryCleanupCalls).toEqual([{ now, limit: 100 }]);
     expect(JSON.stringify(repository.issues)).not.toContain("player@example.com");
   });
 

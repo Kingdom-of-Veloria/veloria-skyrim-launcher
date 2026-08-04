@@ -71,6 +71,13 @@ export class PasswordRecoveryRequestDispatcher {
     });
     await Promise.all(runners);
     try {
+      await this.dependencies.repository.terminalizeExpiredPasswordRecoveryRequests(
+        this.dependencies.clock.now(), 100,
+      );
+    } catch {
+      // Expiry cleanup is best-effort and cannot starve live queue processing.
+    }
+    try {
       await this.dependencies.repository.deleteExpiredPasswordRecoveryRequests(
         new Date(this.dependencies.clock.now().getTime() - retentionMs), 100,
       );

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../../src/db/migrate.js";
@@ -401,6 +402,146 @@ describe("durable password recovery request queue", () => {
     );
   });
 
+  it("fails closed under concurrent admission when the singleton guard row is missing", async () => {
+    const requests = [0, 1].map((index) => ({
+      id: uuid(940 + index),
+      ...encryptRecoveryIdentity({ kind: "email", value: `missing-guard-${index}@example.com` },
+        identityKey, Buffer.alloc(12, 0x78 + index)),
+      availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at,
+    }));
+    await database.pool.execute("DELETE FROM password_recovery_queue_guard");
+    try {
+      const outcomes = await Promise.allSettled(requests.map((request) =>
+        recovery.enqueuePasswordRecoveryRequest(request, 1)));
+      expect(outcomes.map((outcome) => outcome.status === "rejected"
+        ? (outcome.reason as { code?: unknown }).code : outcome.value))
+        .toEqual(["repository_unavailable", "repository_unavailable"]);
+      const [rows] = await database.pool.query<RowDataPacket[]>(
+        "SELECT COUNT(*) AS count FROM password_recovery_requests WHERE id IN (?, ?)",
+        requests.map((request) => bytes(request.id)),
+      );
+      expect(rows).toEqual([{ count: "0" }]);
+    } finally {
+      await database.pool.execute("INSERT INTO password_recovery_queue_guard (id) VALUES (1)");
+      await database.pool.execute(
+        "DELETE FROM password_recovery_requests WHERE id IN (?, ?)",
+        requests.map((request) => bytes(request.id)),
+      );
+    }
+  });
+
+  it("fails closed when the queue guard is corrupt or contains extra rows", async () => {
+    const replaceGuard = async (ids: readonly number[]) => {
+      const connection = await database.pool.getConnection();
+      try {
+        await connection.execute("SET SESSION check_constraint_checks = OFF");
+        await connection.execute("DELETE FROM password_recovery_queue_guard");
+        for (const id of ids) {
+          await connection.execute("INSERT INTO password_recovery_queue_guard (id) VALUES (?)", [id]);
+        }
+      } finally {
+        connection.release();
+      }
+    };
+    const requests = [0, 1].map((index) => ({
+      id: uuid(945 + index),
+      ...encryptRecoveryIdentity({ kind: "email", value: `corrupt-guard-${index}@example.com` },
+        identityKey, Buffer.alloc(12, 0x7e + index)),
+      availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at,
+    }));
+    try {
+      await replaceGuard([2]);
+      await expect(recovery.enqueuePasswordRecoveryRequest(requests[0]!, 100))
+        .rejects.toMatchObject({ code: "repository_unavailable" });
+      await replaceGuard([1, 2]);
+      await expect(recovery.enqueuePasswordRecoveryRequest(requests[1]!, 100))
+        .rejects.toMatchObject({ code: "repository_unavailable" });
+      const [rows] = await database.pool.query<RowDataPacket[]>(
+        "SELECT COUNT(*) AS count FROM password_recovery_requests WHERE id IN (?, ?)",
+        requests.map((request) => bytes(request.id)),
+      );
+      expect(rows).toEqual([{ count: "0" }]);
+    } finally {
+      await replaceGuard([1]);
+      await database.pool.execute(
+        "DELETE FROM password_recovery_requests WHERE id IN (?, ?)",
+        requests.map((request) => bytes(request.id)),
+      );
+    }
+  });
+
+  it("keeps capacity available while an expired row is locked", async () => {
+    const expiredId = uuid(950);
+    const liveId = uuid(951);
+    await recovery.enqueuePasswordRecoveryRequest({ id: expiredId,
+      ...encryptRecoveryIdentity({ kind: "email", value: "expired-lock@example.com" },
+        identityKey, Buffer.alloc(12, 0x7a)),
+      availableAt: at, expiresAt: new Date(at.getTime() - 1), createdAt: at }, 1);
+    const lock = await database.pool.getConnection();
+    await lock.beginTransaction();
+    await lock.execute("SELECT id FROM password_recovery_requests WHERE id = ? FOR UPDATE", [bytes(expiredId)]);
+    let admitted: "queued" | "full" | undefined;
+    try {
+      admitted = await recovery.enqueuePasswordRecoveryRequest({ id: liveId,
+        ...encryptRecoveryIdentity({ kind: "email", value: "live-lock@example.com" },
+          identityKey, Buffer.alloc(12, 0x7b)),
+        availableAt: at, expiresAt: new Date(at.getTime() + 900_000), createdAt: at }, 1);
+    } finally {
+      await lock.rollback();
+      lock.release();
+    }
+    expect(admitted).toBe("queued");
+    await expect(recovery.terminalizeExpiredPasswordRecoveryRequests(at, 100)).resolves.toBe(1);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT status, last_error_code FROM password_recovery_requests WHERE id = ?", [bytes(expiredId)],
+    );
+    expect(rows).toEqual([{ status: "dead", last_error_code: "request_expired" }]);
+    await database.pool.execute(
+      "DELETE FROM password_recovery_requests WHERE id IN (?, ?)", [bytes(expiredId), bytes(liveId)],
+    );
+  });
+
+  it("claims and processes live work while a different expired row is locked", async () => {
+    const expiredId = uuid(960);
+    const liveId = uuid(961);
+    for (const [id, email, nonce, expiresAt] of [
+      [expiredId, "expired-claim-lock@example.com", 0x7c, new Date(at.getTime() - 1)],
+      [liveId, "live-claim-lock@example.com", 0x7d, new Date(at.getTime() + 900_000)],
+    ] as const) {
+      await recovery.enqueuePasswordRecoveryRequest({ id,
+        ...encryptRecoveryIdentity({ kind: "email", value: email }, identityKey, Buffer.alloc(12, nonce)),
+        availableAt: at, expiresAt, createdAt: at }, 100);
+    }
+    const lock = await database.pool.getConnection();
+    await lock.beginTransaction();
+    await lock.execute("SELECT id FROM password_recovery_requests WHERE id = ? FOR UPDATE", [bytes(expiredId)]);
+    const claimPromise = recovery.claimPasswordRecoveryRequest(uuid(962), at, new Date(at.getTime() + 60_000));
+    let claim: Awaited<typeof claimPromise> | "blocked" = "blocked";
+    try {
+      claim = await Promise.race([claimPromise, delay(500, "blocked" as const)]);
+      if (claim !== "blocked" && claim) {
+        await expect(recovery.completePasswordRecoveryRequest(
+          claim.id, claim.leaseOwner, { kind: "email", value: "live-claim-lock@example.com" },
+          new Date(at.getTime() + 1_000), () => { throw new Error("unknown identity must not issue"); },
+        )).resolves.toBe("completed");
+      }
+    } finally {
+      await lock.rollback();
+      lock.release();
+      await claimPromise.catch(() => undefined);
+    }
+    expect(claim).not.toBe("blocked");
+    expect(claim !== "blocked" ? claim?.id : null).toBe(liveId);
+    await expect(recovery.terminalizeExpiredPasswordRecoveryRequests(at, 100)).resolves.toBe(1);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT status, last_error_code FROM password_recovery_requests WHERE id = ?", [bytes(expiredId)],
+    );
+    expect(rows).toEqual([{ status: "dead", last_error_code: "request_expired" }]);
+    await database.pool.execute(
+      "DELETE FROM password_recovery_requests WHERE id IN (?, ?)", [bytes(expiredId), bytes(liveId)],
+    );
+  });
+
   it("terminalizes expired pending and leased requests without creating reset tokens or mail", async () => {
     const ownerId = await createAccount(930, "expiry-known@example.com", "active", true);
     const pendingId = uuid(931);
@@ -410,6 +551,7 @@ describe("durable password recovery request queue", () => {
       availableAt: at, expiresAt: new Date(at.getTime() - 1), createdAt: at }, 100);
     await expect(recovery.claimPasswordRecoveryRequest(uuid(932), at, new Date(at.getTime() + 60_000)))
       .resolves.toBeNull();
+    await expect(recovery.terminalizeExpiredPasswordRecoveryRequests(at, 100)).resolves.toBe(1);
 
     const leasedId = uuid(933);
     await recovery.enqueuePasswordRecoveryRequest({ id: leasedId,

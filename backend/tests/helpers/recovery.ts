@@ -106,6 +106,12 @@ export class TestRecoveryRepository implements RecoveryRepository {
   async retryPasswordRecoveryRequest(id: string, owner: string) {
     if (this.#requestLeases.get(id) === owner) this.#requestLeases.delete(id);
   }
+  async terminalizeExpiredPasswordRecoveryRequests(at: Date, limit: number) {
+    const expired = this.requestEnqueues.filter((request) => request.expiresAt <= at).slice(0, limit);
+    const ids = new Set(expired.map((request) => request.id));
+    this.requestEnqueues = this.requestEnqueues.filter((request) => !ids.has(request.id));
+    return expired.length;
+  }
   async deleteExpiredPasswordRecoveryRequests() { return 0; }
 
   async replacePasswordReset(identity: NormalizedIdentity, create: (id: string, email: string) => PasswordResetIssue) {
