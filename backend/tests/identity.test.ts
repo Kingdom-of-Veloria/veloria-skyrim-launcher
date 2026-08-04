@@ -96,10 +96,20 @@ describe("character identity normalization", () => {
       expect(() => normalizeCharacterName(value)).toThrow("character_name_invalid");
     });
 
-  it("rejects mixed-script spoofing but permits ordinary single-script names", () => {
-    expect(() => normalizeCharacterName("Еlara"))
-      .toThrow("character_name_invalid");
-    expect(normalizeCharacterName("Элара Снег").display).toBe("Элара Снег");
+  it("accepts Latin-script letters with legitimate diacritics", () => {
+    expect(normalizeCharacterName("Zoë d'Árcy").display).toBe("Zoë d'Árcy");
+    expect(normalizeCharacterName("  E\u0301lara Snow  ").display).toBe("Élara Snow");
+  });
+
+  it.each([
+    "Еlara",
+    "Элара Снег",
+    "界",
+    "ԁеѵ",
+    "Elara\u0483",
+    "Elara\u0651",
+  ])("rejects non-Latin scripts and non-Latin combining marks %j", (value) => {
+    expect(() => normalizeCharacterName(value)).toThrow("character_name_invalid");
   });
 
   it.each([
@@ -113,8 +123,8 @@ describe("character identity normalization", () => {
   it("enforces independent code-point and UTF-8 byte maximums", () => {
     expect(normalizeCharacterName("A".repeat(64)).display).toHaveLength(64);
     expect(() => normalizeCharacterName("A".repeat(65))).toThrow("character_name_invalid");
-    expect(normalizeCharacterName("界".repeat(42)).normalized.byteLength).toBe(126);
-    expect(() => normalizeCharacterName("界".repeat(43))).toThrow("character_name_invalid");
+    expect(normalizeCharacterName("Ḁ".repeat(42)).normalized.byteLength).toBe(126);
+    expect(() => normalizeCharacterName("Ḁ".repeat(43))).toThrow("character_name_invalid");
   });
 
   it("enforces the persisted VARBINARY(320) limit after compatibility folding", () => {

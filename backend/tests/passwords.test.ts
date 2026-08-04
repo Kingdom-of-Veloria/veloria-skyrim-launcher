@@ -2,6 +2,7 @@ import argon2 from "argon2";
 import { describe, expect, it } from "vitest";
 import * as passwordSecurity from "../src/security/passwords.js";
 import {
+  createPasswordService,
   hashPassword,
   validatePassword,
   verifyPassword,
@@ -35,14 +36,17 @@ describe("password policy", () => {
 });
 
 describe("Argon2id password hashing", () => {
-  it("hashes with an injected cost policy at the approved minimum", async () => {
-    const hash = await hashPassword("configured synthetic password", {
+  it("binds an injected cost policy once when the service is constructed", async () => {
+    const service = createPasswordService({
       memoryCost: 19_456,
       timeCost: 2,
       parallelism: 1,
     });
+    const hash = await service.hash("configured synthetic password");
 
     expect(hash.split("$")[3]?.split(",").sort()).toEqual(["m=19456", "p=1", "t=2"]);
+    expect(service.needsRehash(hash)).toBe(false);
+    await expect(service.verify(hash, "configured synthetic password")).resolves.toBe(true);
   });
 
   it("allow-lists configurable fields so an extra type cannot override Argon2id", async () => {
@@ -52,17 +56,31 @@ describe("Argon2id password hashing", () => {
       parallelism: 1,
       type: argon2.argon2i,
     };
-    const hash = await hashPassword("allow list synthetic password", parameters);
+    const service = createPasswordService(parameters);
+    const hash = await service.hash("allow list synthetic password");
 
     expect(hash).toMatch(/^\$argon2id\$/);
   });
 
-  it("reports whether a bounded encoded hash needs the configured lifecycle upgrade", async () => {
-    const password = "lifecycle synthetic password";
-    const minimumPolicy = { memoryCost: 19_456, timeCost: 2, parallelism: 1 } as const;
-    const minimumHash = await hashPassword(password, minimumPolicy);
+  it("does not expose per-operation Argon2 policy selection", () => {
+    const service = createPasswordService({ memoryCost: 19_456, timeCost: 2, parallelism: 1 });
 
-    expect(passwordSecurity.needsRehash(minimumHash, minimumPolicy)).toBe(false);
+    expect(hashPassword).toHaveLength(1);
+    expect(passwordSecurity.needsRehash).toHaveLength(1);
+    expect(service.hash).toHaveLength(1);
+    expect(service.needsRehash).toHaveLength(1);
+  });
+
+  it("reports whether a bound policy requires a lifecycle upgrade", async () => {
+    const password = "lifecycle synthetic password";
+    const minimumService = createPasswordService({
+      memoryCost: 19_456,
+      timeCost: 2,
+      parallelism: 1,
+    });
+    const minimumHash = await minimumService.hash(password);
+
+    expect(minimumService.needsRehash(minimumHash)).toBe(false);
     expect(passwordSecurity.needsRehash(minimumHash)).toBe(true);
     expect(passwordSecurity.needsRehash("not-an-argon-hash")).toBe(true);
   });
@@ -87,10 +105,7 @@ describe("Argon2id password hashing", () => {
     { memoryCost: 65_536, timeCost: 3, parallelism: 0 },
     { memoryCost: 65_536, timeCost: 3, parallelism: 5 },
   ])("rejects an out-of-service-bounds Argon2 policy %#", async (parameters) => {
-    await expect(hashPassword("configuration synthetic password", parameters))
-      .rejects.toThrow("password_hash_configuration_invalid");
-    expect(() => passwordSecurity.needsRehash("not-an-argon-hash", parameters))
-      .toThrow("password_hash_configuration_invalid");
+    expect(() => createPasswordService(parameters)).toThrow("password_hash_configuration_invalid");
   });
 
   it.each([

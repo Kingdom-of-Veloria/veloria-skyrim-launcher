@@ -12,6 +12,7 @@ import type { Pool } from "mysql2/promise";
 import { MySqlSkyMpServerMetadataProvider } from "./bridge/repositories/servers.js";
 import { FileServerKeyProvider } from "./bridge/security/server-keys.js";
 import { IoredisStore, type IoredisClientFactory } from "./redis/ioredis-store.js";
+import { createPasswordService, type PasswordService } from "./security/passwords.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -22,6 +23,7 @@ export interface BridgeDependencies {
 declare module "fastify" {
   interface FastifyInstance {
     bridgeDependencies: BridgeDependencies;
+    passwordService: PasswordService;
   }
 }
 
@@ -39,6 +41,7 @@ export interface BuildAppOptions {
     redisClientFactory?: IoredisClientFactory;
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
+  passwordService?: PasswordService;
 }
 
 class InMemoryRedisStore implements RedisStore {
@@ -155,9 +158,11 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(options.dependencies ?? {}),
     ...(productionRedis ? { redis: productionRedis } : {}),
   });
+  const passwordService = options.passwordService ?? createPasswordService();
 
   const app = Fastify({ logger: options.mode !== "test" });
   app.decorate("bridgeDependencies", dependencies);
+  app.decorate("passwordService", passwordService);
   app.addHook("onClose", async () => {
     await dependencies.redis.close();
   });

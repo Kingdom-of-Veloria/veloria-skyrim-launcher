@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { buildApp } from "../src/app.js";
+import { createPasswordService } from "../src/security/passwords.js";
 
 describe("backend boundary", () => {
   it("rejects production configuration without required secrets", () => {
@@ -38,6 +39,26 @@ describe("backend boundary", () => {
     const response = await app.inject({ method: "GET", url: "/healthz" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: "ok" });
+    await app.close();
+  });
+
+  it("exposes the exact immutable password service supplied at composition", async () => {
+    const passwordService = createPasswordService({
+      memoryCost: 19_456,
+      timeCost: 2,
+      parallelism: 1,
+    });
+    let decoratedService: unknown;
+    const app = await buildApp({
+      mode: "test",
+      passwordService,
+      registerRoutes: (configuredApp) => {
+        decoratedService = configuredApp.passwordService;
+      },
+    });
+
+    expect(Object.isFrozen(passwordService)).toBe(true);
+    expect(decoratedService).toBe(passwordService);
     await app.close();
   });
 });

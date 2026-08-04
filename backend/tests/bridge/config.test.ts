@@ -30,6 +30,35 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 describe("SkyMP bridge configuration", () => {
+  it("loads bounded Argon2 defaults and explicit deployment policy", () => {
+    expect(loadConfig({ NODE_ENV: "test" }).passwordHashing).toEqual({
+      memoryCost: 65_536,
+      timeCost: 3,
+      parallelism: 1,
+    });
+    expect(loadConfig(productionEnv({
+      ARGON2_MEMORY_COST_KIB: "19456",
+      ARGON2_TIME_COST: "2",
+      ARGON2_PARALLELISM: "1",
+    })).passwordHashing).toEqual({
+      memoryCost: 19_456,
+      timeCost: 2,
+      parallelism: 1,
+    });
+  });
+
+  it.each([
+    ["ARGON2_MEMORY_COST_KIB", "19455"],
+    ["ARGON2_MEMORY_COST_KIB", "131073"],
+    ["ARGON2_TIME_COST", "1"],
+    ["ARGON2_TIME_COST", "6"],
+    ["ARGON2_PARALLELISM", "0"],
+    ["ARGON2_PARALLELISM", "5"],
+    ["ARGON2_TIME_COST", "2.5"],
+  ])("rejects out-of-bounds password hashing config %s=%s", (key, value) => {
+    expect(() => loadConfig(productionEnv({ [key]: value }))).toThrow("configuration_invalid");
+  });
+
   it.each([
     "REDIS_URL",
     "SKYMP_CHANNEL_KEYS_FILE",

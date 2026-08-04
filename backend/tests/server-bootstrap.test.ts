@@ -26,6 +26,9 @@ function productionConfig() {
     SKYMP_CHANNEL_KEYS_FILE: path.join(externalDirectory, "channel-keys.json"),
     SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
     SKYMP_NONCE_TTL_SECONDS: "120",
+    ARGON2_MEMORY_COST_KIB: "19456",
+    ARGON2_TIME_COST: "2",
+    ARGON2_PARALLELISM: "1",
   });
 }
 
@@ -62,12 +65,24 @@ describe("production server bootstrap", () => {
     }]);
     expect(appOptions).toEqual([expect.objectContaining({
       mode: "production",
+      passwordService: expect.objectContaining({
+        hash: expect.any(Function),
+        verify: expect.any(Function),
+        needsRehash: expect.any(Function),
+      }),
       authoritativeSkyMpAuthentication: expect.objectContaining({
         databasePool: pool,
         serverKeysFile: config.bridge.serverKeysFile,
         redisUrl: config.bridge.redisUrl,
       }),
     })]);
+    const passwordService = (appOptions[0] as { passwordService: {
+      hash(password: string): Promise<string>;
+      needsRehash(hash: string): boolean;
+    } }).passwordService;
+    const hash = await passwordService.hash("startup-bound synthetic password");
+    expect(hash).toMatch(/^\$argon2id\$v=19\$m=19456,p=1,t=2\$/);
+    expect(passwordService.needsRehash(hash)).toBe(false);
   });
 
   it("closes an owned pool and returns only a generic startup failure", async () => {

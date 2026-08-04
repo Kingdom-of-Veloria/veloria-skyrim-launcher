@@ -33,6 +33,13 @@ export interface Argon2Parameters {
   readonly parallelism: number;
 }
 
+export interface PasswordService {
+  readonly validate: (password: string) => void;
+  readonly hash: (password: string) => Promise<string>;
+  readonly verify: (hash: string, password: string) => Promise<boolean>;
+  readonly needsRehash: (hash: string) => boolean;
+}
+
 const defaultArgon2Parameters: Argon2Parameters = Object.freeze({
   memoryCost: 65_536,
   timeCost: 3,
@@ -137,17 +144,16 @@ export function validatePassword(password: string): void {
   }
 }
 
-export async function hashPassword(
+async function hashPasswordWithPolicy(
   password: string,
-  parameters: Argon2Parameters = defaultArgon2Parameters,
+  parameters: Argon2Parameters,
 ): Promise<string> {
   validatePassword(password);
-  const costs = validatedArgon2Parameters(parameters);
   const passwordBytes = Buffer.from(password, "utf8");
   try {
     return await argon2.hash(passwordBytes, {
       type: argon2.argon2id,
-      ...costs,
+      ...parameters,
       hashLength: 32,
     });
   } catch {
@@ -157,15 +163,14 @@ export async function hashPassword(
   }
 }
 
-export function needsRehash(
+function needsRehashWithPolicy(
   hash: string,
-  parameters: Argon2Parameters = defaultArgon2Parameters,
+  parameters: Argon2Parameters,
 ): boolean {
-  const costs = validatedArgon2Parameters(parameters);
   const encoded = parseArgon2id(hash);
   if (encoded === null) return true;
   try {
-    return argon2.needsRehash(encoded.canonical, { ...costs, version: 0x13 });
+    return argon2.needsRehash(encoded.canonical, { ...parameters, version: 0x13 });
   } catch {
     return true;
   }
@@ -190,4 +195,30 @@ export async function verifyPassword(hash: string, password: string): Promise<bo
   } finally {
     passwordBytes.fill(0);
   }
+}
+
+/**
+ * Validates and captures one immutable hashing policy for the service lifetime.
+ * Business operations receive no parameter that can weaken or fork that policy.
+ */
+export function createPasswordService(
+  parameters: Argon2Parameters = defaultArgon2Parameters,
+): PasswordService {
+  const policy = validatedArgon2Parameters(parameters);
+  return Object.freeze({
+    validate: validatePassword,
+    hash: (password: string) => hashPasswordWithPolicy(password, policy),
+    verify: (hash: string, password: string) => verifyPassword(hash, password),
+    needsRehash: (hash: string) => needsRehashWithPolicy(hash, policy),
+  });
+}
+
+const defaultPasswordService = createPasswordService();
+
+export function hashPassword(password: string): Promise<string> {
+  return defaultPasswordService.hash(password);
+}
+
+export function needsRehash(hash: string): boolean {
+  return defaultPasswordService.needsRehash(hash);
 }

@@ -4,6 +4,7 @@ import type { Pool } from "mysql2/promise";
 import { buildApp, type BuildAppOptions } from "./app.js";
 import type { AppConfig } from "./config.js";
 import { createDatabasePool, type DatabasePoolConfig } from "./db/pool.js";
+import { createPasswordService } from "./security/passwords.js";
 
 export class ServerBootstrapError extends Error {
   constructor() {
@@ -28,9 +29,16 @@ async function composeConfiguredApp(
   config: AppConfig,
   dependencies: BootstrapDependencies,
 ): Promise<FastifyInstance> {
+  let passwordService;
+  try {
+    passwordService = createPasswordService(config.passwordHashing);
+  } catch {
+    throw new ServerBootstrapError();
+  }
+
   if (config.nodeEnv !== "production") {
     try {
-      return await dependencies.buildApp({ mode: "development" });
+      return await dependencies.buildApp({ mode: "development", passwordService });
     } catch {
       throw new ServerBootstrapError();
     }
@@ -49,6 +57,7 @@ async function composeConfiguredApp(
     });
     return await dependencies.buildApp({
       mode: "production",
+      passwordService,
       authoritativeSkyMpAuthentication: {
         databasePool: pool,
         serverKeysFile: config.bridge.serverKeysFile,

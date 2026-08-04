@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "./bridge/types.js";
+import type { Argon2Parameters } from "./security/passwords.js";
 
 export interface AppConfig {
   nodeEnv: string;
@@ -13,6 +14,7 @@ export interface AppConfig {
   cookieSecret: string;
   smtpUrl: string;
   breachedPasswordApi: string;
+  passwordHashing: Readonly<Argon2Parameters>;
   bridge: BridgeConfig;
 }
 
@@ -22,6 +24,11 @@ const hmacClockSkewSeconds = 30;
 const nonceTtlSeconds = 120;
 const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = path.resolve(backendRoot, "..");
+const defaultPasswordHashing = Object.freeze({
+  memoryCost: 65_536,
+  timeCost: 3,
+  parallelism: 1,
+});
 
 function requiredValue(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key]?.trim();
@@ -43,6 +50,45 @@ function loadPort(value: string | undefined): number {
   }
 
   return port;
+}
+
+function loadBoundedInteger(
+  value: string | undefined,
+  fallback: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const configured = value?.trim();
+  if (!configured) return fallback;
+  if (!/^\d+$/.test(configured)) throw new Error("configuration_invalid");
+  const parsed = Number(configured);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error("configuration_invalid");
+  }
+  return parsed;
+}
+
+function loadPasswordHashing(env: NodeJS.ProcessEnv): Readonly<Argon2Parameters> {
+  return Object.freeze({
+    memoryCost: loadBoundedInteger(
+      env.ARGON2_MEMORY_COST_KIB,
+      defaultPasswordHashing.memoryCost,
+      19_456,
+      131_072,
+    ),
+    timeCost: loadBoundedInteger(
+      env.ARGON2_TIME_COST,
+      defaultPasswordHashing.timeCost,
+      2,
+      5,
+    ),
+    parallelism: loadBoundedInteger(
+      env.ARGON2_PARALLELISM,
+      defaultPasswordHashing.parallelism,
+      1,
+      4,
+    ),
+  });
 }
 
 function loadExactWindow(
@@ -174,6 +220,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     breachedPasswordApi: isProduction
       ? requiredValue(env, "BREACHED_PASSWORD_API")
       : (env.BREACHED_PASSWORD_API ?? ""),
+    passwordHashing: loadPasswordHashing(env),
     bridge: loadBridgeConfig(env, isProduction),
   };
 
