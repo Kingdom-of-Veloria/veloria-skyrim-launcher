@@ -1,5 +1,6 @@
 import argon2 from "argon2";
 import { describe, expect, it } from "vitest";
+import * as passwordSecurity from "../src/security/passwords.js";
 import {
   hashPassword,
   validatePassword,
@@ -26,9 +27,80 @@ describe("password policy", () => {
   it("does not impose composition rules", () => {
     expect(() => validatePassword("correct horse")).not.toThrow();
   });
+
+  it.each(["Password1234", "qwerty123456", "123456789012"])
+    ("rejects a local common-password denylist match without revealing it %j", (password) => {
+      expect(() => validatePassword(password)).toThrow("password_invalid");
+    });
 });
 
 describe("Argon2id password hashing", () => {
+  it("hashes with an injected cost policy at the approved minimum", async () => {
+    const hash = await hashPassword("configured synthetic password", {
+      memoryCost: 19_456,
+      timeCost: 2,
+      parallelism: 1,
+    });
+
+    expect(hash.split("$")[3]?.split(",").sort()).toEqual(["m=19456", "p=1", "t=2"]);
+  });
+
+  it("allow-lists configurable fields so an extra type cannot override Argon2id", async () => {
+    const parameters = {
+      memoryCost: 19_456,
+      timeCost: 2,
+      parallelism: 1,
+      type: argon2.argon2i,
+    };
+    const hash = await hashPassword("allow list synthetic password", parameters);
+
+    expect(hash).toMatch(/^\$argon2id\$/);
+  });
+
+  it("reports whether a bounded encoded hash needs the configured lifecycle upgrade", async () => {
+    const password = "lifecycle synthetic password";
+    const minimumPolicy = { memoryCost: 19_456, timeCost: 2, parallelism: 1 } as const;
+    const minimumHash = await hashPassword(password, minimumPolicy);
+
+    expect(passwordSecurity.needsRehash(minimumHash, minimumPolicy)).toBe(false);
+    expect(passwordSecurity.needsRehash(minimumHash)).toBe(true);
+    expect(passwordSecurity.needsRehash("not-an-argon-hash")).toBe(true);
+  });
+
+  it("parses recognized Argon2id parameters without depending on their order", async () => {
+    const password = "order synthetic password";
+    const hash = await hashPassword(password);
+    const parts = hash.split("$");
+    const parameters = Object.fromEntries(parts[3]!.split(",").map((entry) => entry.split("=")));
+    parts[3] = `t=${parameters.t},m=${parameters.m},p=${parameters.p}`;
+    const reordered = parts.join("$");
+
+    await expect(verifyPassword(reordered, password)).resolves.toBe(true);
+    expect(passwordSecurity.needsRehash(reordered)).toBe(false);
+  });
+
+  it.each([
+    { memoryCost: 19_455, timeCost: 2, parallelism: 1 },
+    { memoryCost: 131_073, timeCost: 2, parallelism: 1 },
+    { memoryCost: 65_536, timeCost: 1, parallelism: 1 },
+    { memoryCost: 65_536, timeCost: 6, parallelism: 1 },
+    { memoryCost: 65_536, timeCost: 3, parallelism: 0 },
+    { memoryCost: 65_536, timeCost: 3, parallelism: 5 },
+  ])("rejects an out-of-service-bounds Argon2 policy %#", async (parameters) => {
+    await expect(hashPassword("configuration synthetic password", parameters))
+      .rejects.toThrow("password_hash_configuration_invalid");
+    expect(() => passwordSecurity.needsRehash("not-an-argon-hash", parameters))
+      .toThrow("password_hash_configuration_invalid");
+  });
+
+  it.each([
+    "$argon2id$v=19$m=65536,m=65536,t=3$YWJj$YWJj",
+    "$argon2id$v=19$m=65536,p=1,q=3$YWJj$YWJj",
+    "$argon2id$v=16$m=65536,p=1,t=3$YWJj$YWJj",
+  ])("treats malformed or unrecognized lifecycle hash %j as needing rehash", (hash) => {
+    expect(passwordSecurity.needsRehash(hash)).toBe(true);
+  });
+
   it("encodes bounded reviewed Argon2id parameters and verifies safely", async () => {
     const password = "synthetic password only";
     const hash = await hashPassword(password);
@@ -57,7 +129,7 @@ describe("Argon2id password hashing", () => {
 
   it("supports a small concurrent load with independent salts", async () => {
     const passwords = ["first synthetic password", "second synthetic password"];
-    const hashes = await Promise.all(passwords.map(hashPassword));
+    const hashes = await Promise.all(passwords.map((password) => hashPassword(password)));
 
     expect(new Set(hashes).size).toBe(2);
     await expect(Promise.all(hashes.map((hash, index) => verifyPassword(hash, passwords[index]!))))

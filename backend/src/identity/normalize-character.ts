@@ -1,6 +1,7 @@
 const characterNameError = "character_name_invalid";
 const maximumCodePoints = 64;
 const maximumUtf8Bytes = 128;
+const maximumLookupBytes = 320;
 const forbiddenUnicode = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}]/u;
 const defaultIgnorable = /\p{Default_Ignorable_Code_Point}/u;
 const trimUnicodeWhitespace = /^\p{White_Space}+|\p{White_Space}+$/gu;
@@ -29,21 +30,14 @@ const reservedSkeletons = new Set([
   "veloria",
 ]);
 
-const scriptMatchers = [
+// V1 accepts only these reviewed scripts. Common punctuation, numbers, and
+// inherited combining marks are handled separately and cannot add a script.
+const supportedScriptMatchers = [
   /\p{Script_Extensions=Latin}/u,
   /\p{Script_Extensions=Greek}/u,
   /\p{Script_Extensions=Cyrillic}/u,
-  /\p{Script_Extensions=Armenian}/u,
-  /\p{Script_Extensions=Hebrew}/u,
   /\p{Script_Extensions=Arabic}/u,
-  /\p{Script_Extensions=Devanagari}/u,
   /\p{Script_Extensions=Han}/u,
-  /\p{Script_Extensions=Hiragana}/u,
-  /\p{Script_Extensions=Katakana}/u,
-  /\p{Script_Extensions=Hangul}/u,
-  /\p{Script_Extensions=Thai}/u,
-  /\p{Script_Extensions=Georgian}/u,
-  /\p{Script_Extensions=Deseret}/u,
 ];
 
 const confusableToAscii: Readonly<Record<string, string>> = Object.freeze({
@@ -60,7 +54,7 @@ const confusableToAscii: Readonly<Record<string, string>> = Object.freeze({
   "κ": "k", "к": "k",
   "ӏ": "l", "ⅼ": "l",
   "м": "m", "μ": "m",
-  "ո": "n",
+  "п": "n",
   "о": "o", "ο": "o", "օ": "o",
   "р": "p", "ρ": "p",
   "զ": "q",
@@ -91,9 +85,18 @@ function localeIndependentFold(value: string): string {
     .replace(/ς/gu, "σ");
 }
 
-function scriptsIn(value: string): number {
+function supportedScript(value: string): number | null {
   const letters = [...value].filter((character) => /\p{L}/u.test(character));
-  return scriptMatchers.filter((matcher) => letters.some((character) => matcher.test(character))).length;
+  if (letters.length === 0) return 0;
+  const scripts = new Set<number>();
+  for (const letter of letters) {
+    const matches = supportedScriptMatchers
+      .map((matcher, index) => matcher.test(letter) ? index : -1)
+      .filter((index) => index >= 0);
+    if (matches.length !== 1) return null;
+    scripts.add(matches[0]!);
+  }
+  return scripts.size === 1 ? [...scripts][0]! : null;
 }
 
 function reservedSkeleton(value: string): string {
@@ -144,6 +147,7 @@ export function normalizeCharacterName(input: string): { display: string; normal
     return invalidCharacterName();
   }
 
+  const script = supportedScript(display);
   const codePoints = [...display].length;
   if (
     codePoints < 1 ||
@@ -151,16 +155,23 @@ export function normalizeCharacterName(input: string): { display: string; normal
     Buffer.byteLength(display, "utf8") > maximumUtf8Bytes ||
     !allowedCharacter.test(display) ||
     !hasValidSequence(display) ||
-    scriptsIn(display) > 1
+    script === null
   ) {
     return invalidCharacterName();
   }
 
   const lookup = localeIndependentFold(display);
-  if (reservedSkeletons.has(reservedSkeleton(lookup))) return invalidCharacterName();
+  const skeleton = reservedSkeleton(lookup);
+  const isAsciiConfusableFromNonLatin = script !== 0 && /^[a-z0-9]{3,}$/u.test(skeleton);
+  if (reservedSkeletons.has(skeleton) || isAsciiConfusableFromNonLatin) {
+    return invalidCharacterName();
+  }
+
+  const normalized = new TextEncoder().encode(lookup);
+  if (normalized.byteLength > maximumLookupBytes) return invalidCharacterName();
 
   return {
     display,
-    normalized: new TextEncoder().encode(lookup),
+    normalized,
   };
 }

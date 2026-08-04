@@ -3,6 +3,7 @@ import { constantTimeEqualAscii } from "./constant-time.js";
 
 export interface BreachedPasswordRequest {
   readonly method: "GET";
+  readonly redirect: "error";
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
@@ -178,6 +179,7 @@ export async function checkBreachedPassword(
     const url = rangeUrl(client.endpoint, prefix);
     const request: BreachedPasswordRequest = Object.freeze({
       method: "GET",
+      redirect: "error",
       url,
       headers: Object.freeze({
         Accept: "text/plain",

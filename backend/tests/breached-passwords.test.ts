@@ -56,12 +56,14 @@ describe("breached-password k-anonymity request", () => {
     await expect(checkBreachedPassword(password, client)).resolves.toBe("safe");
     expect(captured).toMatchObject({
       method: "GET",
+      redirect: "error",
       url: `${endpoint}/${prefix}`,
       timeoutMs: 3_000,
       maxResponseBytes: 1_048_576,
       headers: { "Add-Padding": "true" },
     });
     expect(new URL(captured!.url).pathname.split("/").at(-1)).toMatch(/^[0-9A-F]{5}$/);
+    expect(captured).not.toHaveProperty("body");
     expect(captured!.signal).toBeInstanceOf(AbortSignal);
   });
 

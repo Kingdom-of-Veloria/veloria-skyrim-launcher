@@ -57,6 +57,10 @@ describe("character identity normalization", () => {
     expect(name.normalized).toBeInstanceOf(Uint8Array);
   });
 
+  it("retains an ordinary numeric-only character name", () => {
+    expect(normalizeCharacterName("1234").display).toBe("1234");
+  });
+
   it("uses NFC display, compatibility lookup normalization, and collapsed Unicode spaces", () => {
     expect(normalizeCharacterName("  E\u0301lara\u00a0\u2003Snow  ").display).toBe("Élara Snow");
     expect(normalizeCharacterName("Ｅｌａｒａ").normalized)
@@ -98,10 +102,23 @@ describe("character identity normalization", () => {
     expect(normalizeCharacterName("Элара Снег").display).toBe("Элара Снег");
   });
 
+  it.each([
+    "оԝпег",
+    "раураӏ",
+    "AᎪ",
+  ])("rejects reserved-role, same-script, and unsupported-script confusables %j", (value) => {
+    expect(() => normalizeCharacterName(value)).toThrow("character_name_invalid");
+  });
+
   it("enforces independent code-point and UTF-8 byte maximums", () => {
     expect(normalizeCharacterName("A".repeat(64)).display).toHaveLength(64);
     expect(() => normalizeCharacterName("A".repeat(65))).toThrow("character_name_invalid");
     expect(normalizeCharacterName("界".repeat(42)).normalized.byteLength).toBe(126);
     expect(() => normalizeCharacterName("界".repeat(43))).toThrow("character_name_invalid");
+  });
+
+  it("enforces the persisted VARBINARY(320) limit after compatibility folding", () => {
+    expect(() => normalizeCharacterName("ﷺ".repeat(42)))
+      .toThrow("character_name_invalid");
   });
 });
