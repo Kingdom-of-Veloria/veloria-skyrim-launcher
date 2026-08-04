@@ -26,14 +26,30 @@ async function requireSupportedBodyMediaType(
   reply: FastifyReply,
 ): Promise<void> {
   const contentLength = request.headers["content-length"];
-  if (request.headers["transfer-encoding"] !== undefined || contentLength === "0") {
+  if (request.headers["transfer-encoding"] !== undefined) {
     await reply.code(400).send({ error: "request_invalid" });
     return;
   }
-  const bodySignaled = typeof contentLength === "string";
-  if (!bodySignaled) return;
+  if (contentLength === undefined || contentLength === "0") return;
+  if (!/^[1-9][0-9]*$/u.test(contentLength)) {
+    await reply.code(400).send({ error: "request_invalid" });
+    return;
+  }
+  const length = BigInt(contentLength);
+  if (length > BigInt(Number.MAX_SAFE_INTEGER)) {
+    await reply.code(400).send({ error: "request_invalid" });
+    return;
+  }
+  if (length > 64n) {
+    await reply.code(413).send({ error: "request_too_large" });
+    return;
+  }
   const contentType = request.headers["content-type"];
-  if (typeof contentType !== "string" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentType)) {
+  if (typeof contentType !== "string") {
+    await reply.code(400).send({ error: "request_invalid" });
+    return;
+  }
+  if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(contentType)) {
     await reply.code(415).send({ error: "unsupported_media_type" });
   }
 }

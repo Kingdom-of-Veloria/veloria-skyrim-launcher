@@ -24,6 +24,7 @@ const activeAccount: AccountWithPassword = {
   emailVerifiedAt: now,
   state: "active",
   gameReady: true,
+  whitelistState: "approved",
   version: 1n,
   authVersion: 1n,
   createdAt: now,
@@ -185,6 +186,28 @@ describe("launcher authentication contract", () => {
     expect(JSON.stringify(response.json())).not.toContain("not-a-real-password");
     await app.close();
   });
+
+  it.each(["pending", "denied"] as const)(
+    "keeps a ready %s account playable-ready but not whitelisted without leaking the state",
+    async (whitelistState) => {
+      const account = { ...activeAccount, whitelistState };
+      const { app } = await appFor({ account, sessions: new MemoryLauncherSessions(account) });
+      const response = await app.inject({
+        method: "POST",
+        url: "/auth/launcher/login",
+        payload: { identity: "fixture-player", password: "synthetic-password" },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().account).toEqual({
+        username: "FixturePlayer",
+        role: "player",
+        whitelisted: false,
+        approvedCharacter: true,
+      });
+      expect(response.body).not.toContain(whitelistState);
+      await app.close();
+    },
+  );
 
   it("issues independent credentials at the configured maximum lifetimes", async () => {
     const { app, sessions } = await appFor();

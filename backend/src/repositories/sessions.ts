@@ -105,7 +105,7 @@ export class MySqlSessionRepository implements SessionRepository {
       const [rows] = await this.pool.execute<RowDataPacket[]>(
         `SELECT ws.account_id, ws.csrf_digest, ws.expires_at,
           a.id, a.email_display, a.character_name_display, a.email_verified_at,
-          a.state, a.game_ready, a.version, a.auth_version, a.created_at, a.updated_at
+          a.state, a.game_ready, a.whitelist_state, a.version, a.auth_version, a.created_at, a.updated_at
          FROM web_sessions ws
          JOIN accounts a ON a.id = ws.account_id
          WHERE ws.session_digest = ? AND ws.revoked_at IS NULL AND ws.expires_at > ?
@@ -187,7 +187,7 @@ export class MySqlSessionRepository implements SessionRepository {
       if (!matches[0]) return "invalid";
       const [accounts] = await transaction.execute<RowDataPacket[]>(
         `SELECT id, email_display, character_name_display, email_verified_at,
-          state, game_ready, version, auth_version, created_at, updated_at
+          state, game_ready, whitelist_state, version, auth_version, created_at, updated_at
          FROM accounts WHERE id = ? FOR UPDATE`,
         [matches[0].account_id],
       );

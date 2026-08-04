@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { BridgeClock, BridgeRandom } from "../bridge/types.js";
-import type { PublicAccount } from "../repositories/accounts.js";
+import type { WhitelistState } from "../repositories/accounts.js";
 import type { SessionRepository } from "../repositories/sessions.js";
 import type { AuthenticatedAccount } from "./authenticate.js";
 
@@ -45,11 +45,15 @@ function validCredential(value: string): boolean {
   return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/u.test(value);
 }
 
-function safeAccount(account: PublicAccount): LauncherAccountView {
+function safeAccount(account: {
+  characterName: string;
+  gameReady: boolean;
+  whitelistState: WhitelistState;
+}): LauncherAccountView {
   return Object.freeze({
-    username: account.characterNameDisplay,
+    username: account.characterName,
     role: "player",
-    whitelisted: account.gameReady,
+    whitelisted: account.whitelistState === "approved",
     approvedCharacter: account.gameReady,
   });
 }
@@ -99,7 +103,10 @@ export class LauncherSessionService {
         createdAt: now,
       });
       if (!created) throw new LauncherSessionError("authentication_failed");
-      return this.view(accessToken, refreshToken, authenticated.account);
+      return this.view(accessToken, refreshToken, {
+        ...authenticated.account,
+        whitelistState: authenticated.whitelistState,
+      });
     } catch (error) {
       if (error instanceof LauncherSessionError) throw error;
       throw new LauncherSessionError("session_unavailable");
@@ -129,7 +136,11 @@ export class LauncherSessionService {
       if (result === "invalid" || result === "replay") {
         throw new LauncherSessionError("authentication_failed");
       }
-      return this.view(accessToken, replacementRefreshToken, result.account);
+      return this.view(accessToken, replacementRefreshToken, {
+        characterName: result.account.characterNameDisplay,
+        gameReady: result.account.gameReady,
+        whitelistState: result.account.whitelistState,
+      });
     } catch (error) {
       if (error instanceof LauncherSessionError) throw error;
       throw new LauncherSessionError("session_unavailable");
@@ -151,15 +162,9 @@ export class LauncherSessionService {
   private view(accessToken: string, refreshToken: string, account: {
     characterName: string;
     gameReady: boolean;
-  } | PublicAccount): LauncherSessionView {
-    const publicAccount = "characterNameDisplay" in account
-      ? safeAccount(account)
-      : Object.freeze({
-        username: account.characterName,
-        role: "player" as const,
-        whitelisted: account.gameReady,
-        approvedCharacter: account.gameReady,
-      });
+    whitelistState: WhitelistState;
+  }): LauncherSessionView {
+    const publicAccount = safeAccount(account);
     return {
       accessToken,
       accessExpiresIn: this.options.accessLifetimeSeconds,

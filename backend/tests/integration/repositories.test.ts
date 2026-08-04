@@ -242,6 +242,7 @@ describe("account repositories", () => {
       characterNameDisplay: "Veloria Hero",
       passwordHash: "$argon2id$synthetic-original",
       gameReady: true,
+      whitelistState: "approved",
     });
     expect(account).not.toHaveProperty("emailNormalized");
     expect(account).not.toHaveProperty("characterNameNormalized");
@@ -380,6 +381,7 @@ describe("session and ticket repositories", () => {
       passwordHash: oldHash,
       state: "active",
       gameReady: true,
+      whitelistState: "approved",
       termsVersion: "seven-edicts-v1",
       termsAcceptedAt: createdAt,
       createdAt,

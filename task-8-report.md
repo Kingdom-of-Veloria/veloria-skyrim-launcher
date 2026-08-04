@@ -16,7 +16,7 @@ No Task 9, Discord integration, deployment, production database, production API,
 
 ## Security properties
 
-- The route accepts exactly one bounded `Bearer` launcher access token, rejects cookies and other schemes, and has an exact bodyless contract. JSON values, secret objects, malformed JSON, explicit zero-length or chunked framing, oversized bodies, and unsupported media types are rejected with fixed non-reflective responses before ticket issuance. It never sets a cookie and returns `Cache-Control: no-store` plus `Pragma: no-cache`.
+- The route accepts exactly one bounded `Bearer` launcher access token, rejects cookies and other schemes, and has an exact bodyless contract. An absent `Content-Length` and the single canonical value `Content-Length: 0` are accepted for launcher-client compatibility. Transfer encoding, transfer/length ambiguity, noncanonical, multiple, nonzero, or overflowing length values, JSON values, secret objects, malformed JSON, oversized bodies, and unsupported media types are rejected with fixed non-reflective responses before ticket issuance. It never sets a cookie and returns `Cache-Control: no-store` plus `Pragma: no-cache`.
 - Raw launcher access credentials and game tickets never cross the service/repository boundary. Purpose-separated HMAC-SHA-256 digests are stored and queried instead.
 - Ticket creation uses exactly 32 random bytes and returns only `{ ticket, expiresIn }`. Invalid random-provider output and repeated credential output fail closed.
 - Issuance requires exactly one matching live launcher session. Populated legacy databases may contain duplicate access digests, so ambiguous matches fail closed without a migration-breaking uniqueness constraint.
@@ -24,6 +24,7 @@ No Task 9, Discord integration, deployment, production database, production API,
 - Consumption requires the exact configured audience, an unexpired and unconsumed ticket, both current game readiness and current explicit whitelist approval, and the same current authentication revision. The conditional update allows exactly one concurrent success.
 - Migration 012 preserves v1's established launcher meaning by backfilling `game_ready = 1` accounts to `approved`; every other populated account remains fail-closed `pending`. The allowed states are exactly `approved`, `pending`, and `denied`.
 - The duplicate-aware launcher-access lookup is supported by a non-unique digest index. Legacy duplicate rows remain valid schema state and still fail issuance closed as ambiguous.
+- The internal account and authentication projections carry the constrained whitelist state. Launcher responses expose only the existing boolean: `whitelisted` is true exactly for `approved`, while `approvedCharacter` remains the independent `game_ready` readiness value. The enum is never added to the public response.
 - Ticket persistence and the corresponding allowlisted audit event occur in the same transaction. Audit construction accepts only explicit scalar fields; network sources are purpose-HMAC-reduced and no credential or ticket is logged.
 - Password reset, email change, administrative authorization changes, account disabling, and other authentication-revision advances invalidate previously issued tickets at consumption time.
 - SQL remains confined to the repository layer, and production startup fails closed when the game-ticket dependency set is incomplete or misconfigured.
@@ -42,6 +43,8 @@ RED checkpoints observed before implementation or correction:
 - Fix round 1 real MariaDB tests proved that pending and denied accounts with `game_ready = 1` could issue and that changing an issued account to pending did not invalidate consumption.
 - Fix round 1 route tests proved that empty objects, secret objects, chunked bodies, oversized bodies, unsupported media types, and oversized Authorization values were accepted or misclassified before the strict route contract.
 - Fix round 1 follow-up review reproduced a remaining explicit `Content-Length: 0` bypass; it issued a ticket before the framing-presence gate was added.
+- Fix round 2 reproduced the resulting launcher compatibility regression: a representative bodyless request with `Content-Length: 0` returned 400 instead of issuing. Noncanonical, multiple, nonzero, and overflow length values were also misclassified as unsupported media.
+- Fix round 2 launcher tests proved that ready pending/denied accounts were still returned as `whitelisted: true` because the account/auth/session projections discarded the new whitelist state.
 
 GREEN coverage includes route authorization and exact bodyless response contracts, digest-only boundaries, exact audience pinning, bounded lifetime, divergent readiness/whitelist states before and after issue, authentication-revision checks, atomic issuance/audit behavior, one-time and concurrent consumption, expired/wrong-audience rejection, redacted audit validation, populated legacy migration compatibility, constrained whitelist values, the non-unique access-digest index, and ambiguous legacy access-digest rejection.
 
@@ -50,13 +53,15 @@ GREEN coverage includes route authorization and exact bodyless response contract
 - Two Important findings were reproduced and corrected: exact audience approval and populated-database compatibility for legacy duplicate access digests.
 - Fix round 1 corrected three further Important findings: explicit whitelist state, the missing non-unique access-digest index, and strict bodyless route schemas/parser handling.
 - Fix round 1 follow-up corrected the remaining zero-length framing bypass; final review found no remaining Critical or Important issues.
+- Fix round 2 replaced that over-broad zero-length rejection with canonical length validation and plumbed the explicit whitelist state through internal launcher authentication projections.
 - A reported Minor audit-category mismatch was not applicable: migration 008 already expands the database category constraint to include `email_changed`.
 
 ## Final verification
 
 - Runtime: official Node.js `v22.23.2`; archive SHA-256 matched the official release checksum (`0d0f5e39f9f3d9587bc19f73eab3c2c9c4903fd02d6dbf9c853dd81b3d95fad4`).
-- Fix round 1 focused Task 8/schema/repository suite: **5 files, 70 tests passed**.
-- Complete backend suite with real MariaDB after fix round 1: **35 files, 474 tests passed**.
+- Fix round 2 focused account/session/launcher/ticket suite: **7 files, 111 tests passed**.
+- Complete backend suite with real MariaDB after fix round 2: **35 files, 481 tests passed**.
+- Checked-in Rust reqwest bodyless-framing fixture: **1 test passed**. The direct reqwest `0.12` dependency currently emitted no length or transfer-encoding header; the backend accepts both that observed form and canonical zero length.
 - Real database: MariaDB `11.4.12`, localhost-only disposable instance.
 - MariaDB archive SHA-256 matched the published checksum (`4db7f8003d4a64ac8042b771c6d34ed04c7ffae8cf52775275b72f2bd4dd17a9`).
 - TypeScript project build: passed.

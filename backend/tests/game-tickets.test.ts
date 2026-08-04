@@ -286,9 +286,29 @@ describe("POST /auth/game-ticket", () => {
     await app.close();
   });
 
+  it("accepts reqwest-style Content-Length 0 as the canonical bodyless request", async () => {
+    const { app, repository } = await appFor();
+    const response = await app.inject({
+      method: "POST",
+      url: "/auth/game-ticket",
+      headers: { authorization: `Bearer ${accessToken}`, "content-length": "0" },
+    });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toEqual({
+      ticket: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+      expiresIn: 60,
+    });
+    expect(repository.issues).toHaveLength(1);
+    await app.close();
+  });
+
   it.each([
-    ["explicit zero content length", { "content-length": "0" }],
     ["empty chunked framing", { "transfer-encoding": "chunked", "content-type": "application/json" }],
+    ["non-canonical zero length", { "content-length": "00" }],
+    ["multiple zero lengths", { "content-length": "0, 0" }],
+    ["nonzero length", { "content-length": "1" }],
+    ["overflow length", { "content-length": "18446744073709551616" }],
+    ["length plus transfer encoding", { "content-length": "0", "transfer-encoding": "chunked" }],
   ])("rejects %s before authentication or ticket issuance", async (_label, framingHeaders) => {
     const { app, repository } = await appFor();
     const response = await app.inject({

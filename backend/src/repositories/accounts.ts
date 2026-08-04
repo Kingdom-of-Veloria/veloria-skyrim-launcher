@@ -12,6 +12,7 @@ import {
 } from "./boundary.js";
 
 export type AccountState = "active" | "locked" | "disabled";
+export type WhitelistState = "approved" | "pending" | "denied";
 export type NormalizedIdentity =
   | { kind: "email"; value: string }
   | { kind: "character_name"; value: string };
@@ -37,6 +38,7 @@ export interface PublicAccount {
   emailVerifiedAt: Date | null;
   state: AccountState;
   gameReady: boolean;
+  whitelistState: WhitelistState;
   version: bigint;
   authVersion: bigint;
   createdAt: Date;
@@ -59,6 +61,13 @@ function accountState(value: unknown): AccountState {
   return value;
 }
 
+function whitelistState(value: unknown): WhitelistState {
+  if (value !== "approved" && value !== "pending" && value !== "denied") {
+    return invalidRepositoryValue();
+  }
+  return value;
+}
+
 export function publicAccountFromRow(row: RowDataPacket): PublicAccount {
   if (
     typeof row.email_display !== "string" ||
@@ -75,6 +84,7 @@ export function publicAccountFromRow(row: RowDataPacket): PublicAccount {
     emailVerifiedAt: row.email_verified_at,
     state: accountState(row.state),
     gameReady: row.game_ready === 1,
+    whitelistState: whitelistState(row.whitelist_state),
     version: BigInt(row.version),
     authVersion: BigInt(row.auth_version),
     createdAt: dateValue(row.created_at),
@@ -124,6 +134,7 @@ export class MySqlAccountRepository implements AccountRepository {
         emailVerifiedAt: null,
         state: input.state,
         gameReady: input.gameReady,
+        whitelistState: "pending",
         version: 1n,
         authVersion: 1n,
         createdAt: input.createdAt,
@@ -137,7 +148,7 @@ export class MySqlAccountRepository implements AccountRepository {
       const column = identity.kind === "email" ? "email_normalized" : "character_name_normalized";
       const [rows] = await this.pool.execute<RowDataPacket[]>(
         `SELECT id, email_display, character_name_display, password_hash, email_verified_at,
-          state, game_ready, version, auth_version, created_at, updated_at
+          state, game_ready, whitelist_state, version, auth_version, created_at, updated_at
          FROM accounts WHERE ${column} = ? LIMIT 1`,
         [normalizedIdentityBytes(identity.value)],
       );

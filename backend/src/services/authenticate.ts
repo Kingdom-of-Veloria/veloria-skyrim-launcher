@@ -5,6 +5,7 @@ import type {
   AccountRepository,
   AccountWithPassword,
   NormalizedIdentity,
+  WhitelistState,
 } from "../repositories/accounts.js";
 import type { PasswordService } from "../security/passwords.js";
 
@@ -18,6 +19,7 @@ export interface WebPublicAccount {
 export interface AuthenticatedAccount {
   accountId: string;
   authVersion: bigint;
+  whitelistState: WhitelistState;
   account: WebPublicAccount;
 }
 
@@ -96,7 +98,12 @@ export async function createAuthenticate(options: {
       ) {
         throw new AuthenticationError("authentication_failed");
       }
-      return { accountId: account.id, authVersion: account.authVersion, account: safeAccount(account) };
+      return {
+        accountId: account.id,
+        authVersion: account.authVersion,
+        whitelistState: account.whitelistState,
+        account: safeAccount(account),
+      };
     } catch (error) {
       if (error instanceof AuthenticationError) throw error;
       throw new AuthenticationError("authentication_unavailable");
