@@ -14,6 +14,7 @@ import { MySqlRegistrationRepository } from "./repositories/registration.js";
 import { MySqlEmailOutboxRepository } from "./repositories/email-outbox.js";
 import { MySqlAccountRepository } from "./repositories/accounts.js";
 import { MySqlSessionRepository } from "./repositories/sessions.js";
+import { MySqlRecoveryRepository } from "./repositories/recovery.js";
 
 export class ServerBootstrapError extends Error {
   constructor() {
@@ -102,6 +103,16 @@ async function composeConfiguredApp(
         refreshDigestKey: keys.launcherRefreshDigestKey,
         accessLifetimeSeconds: config.launcherAccessLifetimeSeconds,
         refreshLifetimeSeconds: config.launcherRefreshLifetimeSeconds,
+      },
+      recoveryApi: {
+        repository: new MySqlRecoveryRepository(pool),
+        accounts,
+        breachedPasswordClient,
+        resetDigestKey: keys.passwordResetDigestKey,
+        emailChangeDigestKey: keys.emailChangeDigestKey,
+        emailChangeEncryptionKey: keys.emailChangeEncryptionKey,
+        outboxEncryptionKey: keys.outboxEncryptionKey,
+        rateLimitKey: keys.rateLimitKey,
       },
       authoritativeSkyMpAuthentication: {
         databasePool: pool,

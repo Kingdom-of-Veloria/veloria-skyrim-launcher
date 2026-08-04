@@ -12,7 +12,7 @@ const logoutBody = Type.Object({}, { additionalProperties: false });
 
 const cookieName = "veloria_session";
 const cookieBase = Object.freeze({
-  path: "/auth/web",
+  path: "/auth",
   httpOnly: true,
   secure: true,
   sameSite: "lax" as const,

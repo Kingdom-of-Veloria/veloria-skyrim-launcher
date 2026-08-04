@@ -2,6 +2,9 @@ import { createHmac } from "node:crypto";
 
 export interface AccountSecurityKeys {
   readonly verificationDigestKey: Buffer;
+  readonly passwordResetDigestKey: Buffer;
+  readonly emailChangeDigestKey: Buffer;
+  readonly emailChangeEncryptionKey: Buffer;
   readonly outboxEncryptionKey: Buffer;
   readonly rateLimitKey: Buffer;
   readonly webSessionCsrfKey: Buffer;
@@ -28,6 +31,9 @@ export function deriveAccountSecurityKeys(tokenPepper: string): AccountSecurityK
   try {
     return {
       verificationDigestKey: derive(pepper, "verification-digest"),
+      passwordResetDigestKey: derive(pepper, "password-reset-digest"),
+      emailChangeDigestKey: derive(pepper, "email-change-digest"),
+      emailChangeEncryptionKey: derive(pepper, "email-change-encryption"),
       outboxEncryptionKey: derive(pepper, "email-outbox-encryption"),
       rateLimitKey: derive(pepper, "registration-rate-limit"),
       webSessionCsrfKey: derive(pepper, "web-session-csrf"),
@@ -47,4 +53,23 @@ export function verificationTokenDigest(token: string, key: Uint8Array): Buffer 
     .update(verificationDigestPrefix, "utf8")
     .update(token, "utf8")
     .digest();
+}
+
+function credentialDigest(token: string, key: Uint8Array, domain: string): Buffer {
+  if (typeof token !== "string" || !(key instanceof Uint8Array) || key.byteLength !== 32) {
+    throw new Error("account_key_configuration_invalid");
+  }
+  return createHmac("sha256", key).update(domain, "utf8").update(token, "utf8").digest();
+}
+
+export function passwordResetTokenDigest(token: string, key: Uint8Array): Buffer {
+  return credentialDigest(token, key, "veloria:password-reset-token:v1\0");
+}
+
+export function emailChangeTokenDigest(token: string, key: Uint8Array): Buffer {
+  return credentialDigest(token, key, "veloria:email-change-token:v1\0");
+}
+
+export function pendingEmailDigest(normalizedEmail: string, key: Uint8Array): Buffer {
+  return credentialDigest(normalizedEmail, key, "veloria:pending-email:v1\0");
 }

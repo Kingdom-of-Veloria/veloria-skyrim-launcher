@@ -71,12 +71,14 @@ class MemoryOutboxRepository implements EmailOutboxRepository {
 
 class MemoryMailer implements Mailer {
   readonly sent: VerificationMail[] = [];
+  readonly kinds: Array<string | undefined> = [];
   failure?: Error;
   closeCount = 0;
 
-  async sendVerification(message: VerificationMail): Promise<void> {
+  async sendVerification(message: VerificationMail, kind?: string): Promise<void> {
     if (this.failure) throw this.failure;
     this.sent.push(structuredClone(message));
+    this.kinds.push(kind);
   }
 
   async close(): Promise<void> { this.closeCount += 1; }
@@ -107,6 +109,7 @@ describe("bounded email outbox dispatch", () => {
 
     await expect(dispatcher.dispatchOnce()).resolves.toBe(1);
     expect(mailer.sent).toEqual([mail]);
+    expect(mailer.kinds).toEqual(["verification"]);
     expect(repository.sent).toEqual([mail.idempotencyKey]);
   });
 

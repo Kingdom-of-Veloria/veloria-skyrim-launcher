@@ -18,6 +18,10 @@ const policies = {
   register: { source: 5, identity: 3, windowSeconds: 60 },
   verification_resend: { source: 8, identity: 3, windowSeconds: 60 },
   verification_consume: { source: 12, identity: 6, windowSeconds: 60 },
+  password_request: { source: 8, identity: 3, windowSeconds: 60 },
+  password_reset: { source: 12, identity: 6, windowSeconds: 60 },
+  email_change_request: { source: 6, identity: 4, windowSeconds: 60 },
+  email_change_verify: { source: 12, identity: 6, windowSeconds: 60 },
 } as const;
 
 export class RedisRegistrationRateLimiter implements RegistrationRateLimiter {

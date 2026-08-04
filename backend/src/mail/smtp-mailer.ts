@@ -1,5 +1,23 @@
 import nodemailer from "nodemailer";
-import type { Mailer, VerificationMail } from "./mailer.js";
+import type { Mailer, TransactionalMailKind, VerificationMail } from "./mailer.js";
+
+const templates: Readonly<Record<TransactionalMailKind, { subject: string; action: string; expiry: string }>> = Object.freeze({
+  verification: {
+    subject: "Verify your Kingdoms of Veloria account",
+    action: "Verify your account",
+    expiry: "24 hours",
+  },
+  password_reset: {
+    subject: "Reset your Kingdoms of Veloria password",
+    action: "Reset your password",
+    expiry: "30 minutes",
+  },
+  email_change: {
+    subject: "Verify your new Kingdoms of Veloria email",
+    action: "Verify your new email address",
+    expiry: "30 minutes",
+  },
+});
 
 export function createSmtpMailer(smtpUrl: string, from: string): Mailer {
   let parsed: URL;
@@ -30,13 +48,15 @@ export function createSmtpMailer(smtpUrl: string, from: string): Mailer {
     socketTimeout: 10_000,
   });
   return Object.freeze({
-    async sendVerification(message: VerificationMail): Promise<void> {
+    async sendVerification(message: VerificationMail, kind: TransactionalMailKind = "verification"): Promise<void> {
+      const template = templates[kind];
+      if (!template) throw new Error("mail_delivery_failed");
       try {
         await transport.sendMail({
           from,
           to: message.to,
-          subject: "Verify your Kingdoms of Veloria account",
-          text: `Verify your account using this link:\n\n${message.link}\n\nThis link expires in 24 hours.`,
+          subject: template.subject,
+          text: `${template.action} using this link:\n\n${message.link}\n\nThis link expires in ${template.expiry}.`,
           messageId: `<${message.idempotencyKey}@kingdomsofveloria.com>`,
         });
       } catch {

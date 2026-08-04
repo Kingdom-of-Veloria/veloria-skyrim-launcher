@@ -16,7 +16,11 @@ const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 export type RegistrationRateLimitRoute =
   | "register"
   | "verification_resend"
-  | "verification_consume";
+  | "verification_consume"
+  | "password_request"
+  | "password_reset"
+  | "email_change_request"
+  | "email_change_verify";
 
 export interface RegistrationRateLimitInput {
   readonly route: RegistrationRateLimitRoute;

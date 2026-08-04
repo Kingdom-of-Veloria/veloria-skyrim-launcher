@@ -8,6 +8,7 @@ import {
   normalizedIdentityBytes,
   repositoryOperation,
   uuidBytes,
+  uuidValue,
 } from "./boundary.js";
 
 export interface VerificationIssue {

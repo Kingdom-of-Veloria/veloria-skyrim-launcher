@@ -301,7 +301,8 @@ describe("web authentication", () => {
     const setCookie = cookieFrom(response);
     expect(setCookie).toMatch(/^veloria_session=[A-Za-z0-9_-]{43};/);
     expect(setCookie).toContain("Max-Age=7200");
-    expect(setCookie).toContain("Path=/auth/web");
+    expect(setCookie).toContain("Path=/auth");
+    expect(setCookie).not.toContain("Path=/auth/web");
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("Secure");
     expect(setCookie).toContain("SameSite=Lax");
@@ -400,7 +401,8 @@ describe("web authentication", () => {
       const cleared = cookieFrom(response);
       expect(cleared).toContain("veloria_session=");
       expect(cleared).toContain("Max-Age=0");
-      expect(cleared).toContain("Path=/auth/web");
+      expect(cleared).toContain("Path=/auth");
+      expect(cleared).not.toContain("Path=/auth/web");
       expect(cleared).toContain("HttpOnly");
       expect(cleared).toContain("Secure");
       expect(cleared).toContain("SameSite=Lax");

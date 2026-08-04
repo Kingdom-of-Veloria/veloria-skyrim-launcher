@@ -78,6 +78,16 @@ describe("production server bootstrap", () => {
           accessLifetimeSeconds: 900,
           refreshLifetimeSeconds: 2_592_000,
         }));
+        expect(options.recoveryApi).toEqual(expect.objectContaining({
+          repository: expect.any(Object),
+          accounts: expect.any(Object),
+          breachedPasswordClient: syntheticBreachClient,
+          resetDigestKey: expect.any(Uint8Array),
+          emailChangeDigestKey: expect.any(Uint8Array),
+          emailChangeEncryptionKey: expect.any(Uint8Array),
+          outboxEncryptionKey: expect.any(Uint8Array),
+          rateLimitKey: expect.any(Uint8Array),
+        }));
         expect(options.trustedProxyCidrs).toEqual(["10.0.0.0/8"]);
         return buildApp({
           mode: "test",
@@ -90,6 +100,7 @@ describe("production server bootstrap", () => {
           },
           webAuth: options.webAuth,
           launcherAuth: options.launcherAuth,
+          recoveryApi: { ...options.recoveryApi!, rateLimiter: { consume: async () => "allowed" } },
         });
       },
     });
@@ -121,6 +132,16 @@ describe("production server bootstrap", () => {
     });
     expect(launcherRefresh.statusCode).toBe(400);
     expect(launcherRefresh.json()).toEqual({ error: "request_invalid" });
+    for (const url of [
+      "/auth/password/request", "/auth/password/reset",
+      "/auth/account/email/request", "/auth/account/email/verify",
+    ]) {
+      const response = await app.inject({
+        method: "POST", url, headers: { origin: "https://kingdomsofveloria.com" }, payload: {},
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({ error: "request_invalid" });
+    }
     await app.close();
   });
 

@@ -33,6 +33,10 @@ import { registerWebSecurity } from "./plugins/web-security.js";
 import { registerWebAuthRoutes } from "./routes/web-auth.js";
 import { LauncherSessionService } from "./services/launcher-sessions.js";
 import { registerLauncherAuthRoutes } from "./routes/launcher-auth.js";
+import type { RecoveryRepository } from "./repositories/recovery.js";
+import { RecoveryService } from "./services/recovery.js";
+import { registerRecoveryRoutes } from "./routes/recovery.js";
+import { registerAccountEmailRoutes } from "./routes/account-email.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -89,6 +93,17 @@ export interface BuildAppOptions {
     refreshDigestKey: Uint8Array;
     accessLifetimeSeconds: number;
     refreshLifetimeSeconds: number;
+  };
+  recoveryApi?: {
+    repository: RecoveryRepository;
+    accounts: AccountRepository;
+    breachedPasswordClient: BreachedPasswordClient;
+    rateLimiter?: RegistrationRateLimiter;
+    resetDigestKey: Uint8Array;
+    emailChangeDigestKey: Uint8Array;
+    emailChangeEncryptionKey: Uint8Array;
+    outboxEncryptionKey: Uint8Array;
+    rateLimitKey: Uint8Array;
   };
 }
 
@@ -225,6 +240,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.launcherAuth) {
     throw new Error("launcher_auth_dependencies_required");
   }
+  if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.recoveryApi) {
+    throw new Error("recovery_dependencies_required");
+  }
   let webSessionService: WebSessionService | undefined;
   let authenticate;
   if (options.webAuth) {
@@ -268,6 +286,26 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       await productionRedis?.close().catch(() => {});
       throw new Error("launcher_auth_dependencies_required");
     }
+  }
+  let recoveryService: RecoveryService | undefined;
+  if (options.recoveryApi && webSessionService) {
+    const recoveryRateLimiter = options.recoveryApi.rateLimiter ?? registrationRateLimiter;
+    if (!recoveryRateLimiter) throw new Error("recovery_dependencies_required");
+    try {
+      recoveryService = new RecoveryService({
+        ...options.recoveryApi,
+        webSessions: webSessionService,
+        passwordService,
+        rateLimiter: recoveryRateLimiter,
+        clock: dependencies.clock,
+        random: dependencies.random,
+      });
+    } catch {
+      await productionRedis?.close().catch(() => {});
+      throw new Error("recovery_dependencies_required");
+    }
+  } else if (options.recoveryApi) {
+    throw new Error("recovery_dependencies_required");
   }
 
   const app = Fastify({
@@ -344,6 +382,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         authenticate: launcherAuthenticate,
         sessions: launcherSessionService,
       });
+    }
+    if (recoveryService && allowedOrigins) {
+      await registerRecoveryRoutes(app, recoveryService);
+      await registerAccountEmailRoutes(app, { service: recoveryService, allowedOrigins });
     }
     await options.registerRoutes?.(app);
     await app.ready();

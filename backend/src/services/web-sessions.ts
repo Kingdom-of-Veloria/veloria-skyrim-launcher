@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { BridgeClock, BridgeRandom } from "../bridge/types.js";
 import type { SessionRepository } from "../repositories/sessions.js";
 import type { AuthenticatedAccount, WebPublicAccount } from "./authenticate.js";
+import type { ActiveWebSession } from "../repositories/sessions.js";
 
 const csrfDomain = "veloria:web-session-csrf:v1\0";
 
@@ -117,6 +118,24 @@ export class WebSessionService {
     try {
       await this.options.sessions.revokeWebSession(sessionToken, this.options.clock.now());
     } catch {
+      throw new WebSessionError("session_unavailable");
+    }
+  }
+
+  async authorizeMutation(sessionToken: string, csrfToken: string): Promise<ActiveWebSession> {
+    if (!validCredential(sessionToken)) throw new WebSessionError("authentication_required");
+    if (!validCredential(csrfToken)) throw new WebSessionError("csrf_invalid");
+    const expected = Buffer.from(csrfFor(sessionToken, this.#csrfKey), "utf8");
+    const supplied = Buffer.from(csrfToken, "utf8");
+    if (supplied.byteLength !== expected.byteLength || !timingSafeEqual(supplied, expected)) {
+      throw new WebSessionError("csrf_invalid");
+    }
+    try {
+      const session = await this.options.sessions.findWebSession(sessionToken, this.options.clock.now());
+      if (!session) throw new WebSessionError("authentication_required");
+      return session;
+    } catch (error) {
+      if (error instanceof WebSessionError) throw error;
       throw new WebSessionError("session_unavailable");
     }
   }

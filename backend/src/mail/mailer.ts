@@ -4,7 +4,9 @@ export interface VerificationMail {
   readonly idempotencyKey: string;
 }
 
+export type TransactionalMailKind = "verification" | "password_reset" | "email_change";
+
 export interface Mailer {
-  sendVerification(message: VerificationMail): Promise<void>;
+  sendVerification(message: VerificationMail, kind?: TransactionalMailKind): Promise<void>;
   close?(): Promise<void>;
 }
