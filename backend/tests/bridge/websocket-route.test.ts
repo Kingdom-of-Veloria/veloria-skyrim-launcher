@@ -1,7 +1,7 @@
 import { Writable } from "node:stream";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
-import type { AddressInfo } from "node:net";
+import { createConnection, type AddressInfo } from "node:net";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { bridgeLoggerOptions } from "../../src/app.js";
@@ -47,13 +47,18 @@ class OneTimeCredentials {
 class DeferredFirstCredential extends OneTimeCredentials {
   #release!: () => void;
   #gate = new Promise<void>((resolve) => { this.#release = resolve; });
+  #started!: () => void;
+  readonly started = new Promise<void>((resolve) => { this.#started = resolve; });
   #calls = 0;
 
   release(): void { this.#release(); }
 
   override async consume(input: { credential: string; serverId: string; environment: "test" | "production" }) {
     this.#calls += 1;
-    if (this.#calls === 1) await this.#gate;
+    if (this.#calls === 1) {
+      this.#started();
+      await this.#gate;
+    }
     return super.consume(input);
   }
 }
@@ -99,14 +104,22 @@ const WebSocketClient = require(websocketModule) as new (
   options: { headers?: Record<string, string> },
 ) => InjectedSocket;
 
-function connect(app: FastifyInstance, credential?: string): Promise<InjectedSocket> {
+function beginConnection(app: FastifyInstance, credential?: string): {
+  socket: InjectedSocket;
+  opened: Promise<InjectedSocket>;
+} {
   const address = app.server.address() as AddressInfo;
   const headers = credential === undefined ? { "x-kov-server-id": serverId } : upgradeContext(credential).headers;
   const socket = new WebSocketClient(`ws://127.0.0.1:${address.port}${socketPath}`, { headers });
-  return new Promise((resolve, reject) => {
+  const opened = new Promise<InjectedSocket>((resolve, reject) => {
     socket.once("open", () => resolve(socket));
     socket.once("error", reject);
   });
+  return { socket, opened };
+}
+
+function connect(app: FastifyInstance, credential?: string): Promise<InjectedSocket> {
+  return beginConnection(app, credential).opened;
 }
 
 function nextMessage(socket: InjectedSocket): Promise<string> {
@@ -135,12 +148,47 @@ describe("SkyMP WebSocket route", () => {
     socket.close();
   });
 
+  it("rejects a syntactically present invalid credential before the WebSocket upgrade is accepted", async () => {
+    const { app, credentials } = await routeApp();
+    await expect(connect(app, "c".repeat(43))).rejects.toThrow("Unexpected server response: 401");
+    expect(credentials.consumed).toEqual([]);
+  });
+
+  it("does not consume a valid credential when the protocol handshake itself is malformed", async () => {
+    const { app, credentials } = await routeApp();
+    const address = app.server.address() as AddressInfo;
+    const response = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection(address.port, "127.0.0.1");
+      let received = "";
+      socket.setEncoding("utf8");
+      socket.once("connect", () => socket.write([
+        `GET ${socketPath} HTTP/1.1`,
+        `Host: 127.0.0.1:${address.port}`,
+        "Connection: Upgrade",
+        "Upgrade: websocket",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: malformed",
+        `Authorization: BridgeChannel ${credentialOne}`,
+        `x-kov-server-id: ${serverId}`,
+        "",
+        "",
+      ].join("\r\n")));
+      socket.on("data", (chunk: string) => { received += chunk; });
+      socket.once("end", () => resolve(received));
+      socket.once("error", reject);
+    });
+    expect(response).toContain("HTTP/1.1 400 Bad Request");
+    expect(credentials.consumed).toEqual([]);
+    const accepted = await connect(app, credentialOne);
+    await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
+    accepted.close();
+  });
+
   it("enforces the per-server connection limit without consuming the rejected credential or leaking a slot", async () => {
     const { app, credentials } = await routeApp();
     const first = await connect(app, credentialOne);
     await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
-    const second = await connect(app, credentialTwo);
-    await expect(nextClose(second)).resolves.toEqual({ code: 1013, reason: "channel_limit_reached" });
+    await expect(connect(app, credentialTwo)).rejects.toThrow("Unexpected server response: 429");
     expect(credentials.consumed).toEqual([credentialOne]);
 
     const firstClosed = nextClose(first);
@@ -154,10 +202,10 @@ describe("SkyMP WebSocket route", () => {
   it("releases a slot when the peer disconnects while credential consumption is still pending", async () => {
     const credentials = new DeferredFirstCredential();
     const { app } = await routeApp(credentials);
-    const interrupted = await connect(app, credentialOne);
-    const interruptedClosed = nextClose(interrupted);
-    interrupted.close();
-    await interruptedClosed;
+    const interrupted = beginConnection(app, credentialOne);
+    await credentials.started;
+    interrupted.socket.terminate();
+    await expect(interrupted.opened).rejects.toThrow();
     credentials.release();
     await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
 

@@ -1,6 +1,7 @@
 import websocket from "@fastify/websocket";
 import { Type, type Static } from "@sinclair/typebox";
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { IncomingMessage } from "node:http";
 import type { BridgeClock } from "../bridge/types.js";
 import type { AcknowledgementService } from "../bridge/events/acknowledge.js";
 import {
@@ -28,15 +29,28 @@ const replayResponse = Type.Object({
   events: Type.Array(Type.Unknown(), { maxItems: 100 }),
 }, { additionalProperties: false });
 
+type UpgradeIdentity = Awaited<ReturnType<typeof authorizeChannelUpgrade>>;
+
+interface PendingUpgradeIdentity {
+  accept(): UpgradeIdentity;
+}
+
+type VerifyClientCallback = (
+  result: boolean,
+  code?: number,
+  message?: string,
+  headers?: Record<string, string>,
+) => void;
+
 function errorSchema(code: string) {
   return Type.Object({ code: Type.Literal(code) }, { additionalProperties: false });
 }
 
-function singleRawHeader(request: FastifyRequest, name: string): string | undefined {
+function singleRawHeader(request: Pick<FastifyRequest["raw"], "rawHeaders">, name: string): string | undefined {
   const values: string[] = [];
-  for (let index = 0; index < request.raw.rawHeaders.length; index += 2) {
-    if (request.raw.rawHeaders[index]?.toLowerCase() === name) {
-      const value = request.raw.rawHeaders[index + 1];
+  for (let index = 0; index < request.rawHeaders.length; index += 2) {
+    if (request.rawHeaders[index]?.toLowerCase() === name) {
+      const value = request.rawHeaders[index + 1];
       if (value !== undefined) values.push(value);
     }
   }
@@ -45,7 +59,7 @@ function singleRawHeader(request: FastifyRequest, name: string): string | undefi
 
 function secure(request: FastifyRequest, mode: BridgeEnvironment): boolean {
   const encrypted = (request.raw.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
-  const forwardedProto = singleRawHeader(request, "x-forwarded-proto");
+  const forwardedProto = singleRawHeader(request.raw, "x-forwarded-proto");
   return isSecureBridgeTransport(mode, {
     encrypted,
     ...(forwardedProto === undefined ? {} : { forwardedProto }),
@@ -64,7 +78,58 @@ export interface BridgeEventRoutesOptions {
 
 export async function registerBridgeEventRoutes(app: FastifyInstance, options: BridgeEventRoutesOptions): Promise<void> {
   const registry = options.registry ?? new ActiveChannelRegistry(1);
-  await app.register(websocket, { options: { maxPayload: 65_536 } });
+  const pendingUpgrades = new WeakMap<IncomingMessage, PendingUpgradeIdentity>();
+  await app.register(websocket, {
+    options: {
+      maxPayload: 65_536,
+      verifyClient: (info: { req: IncomingMessage }, callback: VerifyClientCallback) => {
+        const serverId = singleRawHeader(info.req, "x-kov-server-id");
+        const authorization = singleRawHeader(info.req, "authorization");
+        if (!serverId || !authorization) {
+          callback(false, 401, "channel_denied", { "Cache-Control": "no-store" });
+          return;
+        }
+        void authorizeChannelUpgrade({
+          authorization,
+          requestTarget: info.req.url ?? "",
+          serverId,
+          environment: options.mode,
+          credentials: options.credentials,
+          registry,
+        }).then((identity) => {
+          if (info.req.socket.destroyed) {
+            identity.lease.close();
+            callback(false, 400, "upgrade_aborted", { "Cache-Control": "no-store" });
+            return;
+          }
+          let accepted = false;
+          const releaseBeforeAccept = () => {
+            if (!accepted) {
+              pendingUpgrades.delete(info.req);
+              identity.lease.close();
+            }
+          };
+          info.req.socket.once("close", releaseBeforeAccept);
+          info.req.socket.once("error", releaseBeforeAccept);
+          pendingUpgrades.set(info.req, {
+            accept: () => {
+              accepted = true;
+              info.req.socket.off("close", releaseBeforeAccept);
+              info.req.socket.off("error", releaseBeforeAccept);
+              pendingUpgrades.delete(info.req);
+              return identity;
+            },
+          });
+          callback(true);
+        }).catch((error) => {
+          const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+          callback(false, code === "channel_limit_reached" ? 429 : 401,
+            code === "channel_limit_reached" ? "channel_limit_reached" : "channel_denied",
+            { "Cache-Control": "no-store" });
+        });
+      },
+    },
+  });
 
   await app.register(async (routes) => {
     routes.addHook("onSend", async (_request, reply) => {
@@ -113,25 +178,32 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         websocket: true,
         preValidation: async (request, reply) => {
           if (!secure(request, options.mode)) return reply.code(426).send({ code: "secure_transport_required" });
-          const serverId = singleRawHeader(request, "x-kov-server-id");
-          const authorization = singleRawHeader(request, "authorization");
+          const serverId = singleRawHeader(request.raw, "x-kov-server-id");
+          const authorization = singleRawHeader(request.raw, "authorization");
           if (!serverId || !authorization) return reply.code(401).send({ code: "channel_denied" });
         },
       },
       (socket, request) => {
-        let identity: Awaited<ReturnType<typeof authorizeChannelUpgrade>> | undefined;
-        let session: EventChannelSession | undefined;
-        let terminal = false;
+        const identity = pendingUpgrades.get(request.raw)?.accept();
+        if (!identity) {
+          socket.close(1008, "channel_denied");
+          return;
+        }
+        const session = new EventChannelSession({
+          serverId: identity.serverId,
+          acknowledgements: options.acknowledgements,
+          replay: options.replay,
+          send: (frame) => socket.send(frame),
+          clock: options.clock,
+        });
         let cleaned = false;
         const cleanup = async () => {
-          terminal = true;
           if (cleaned) return;
           cleaned = true;
-          identity?.lease.close();
-          await session?.close();
+          identity.lease.close();
+          await session.close();
         };
         const operations = new SerializedChannelOperations(async () => {
-          terminal = true;
           socket.close(1011, "temporarily_unavailable");
           await cleanup();
         });
@@ -147,47 +219,10 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
                 ? Buffer.concat(data)
                 : data;
           void operations.enqueue(async () => {
-            if (!terminal && session) await session.receive(message);
+            await session.receive(message);
           });
         });
-        void operations.enqueue(async () => {
-          const serverId = singleRawHeader(request, "x-kov-server-id");
-          const authorization = singleRawHeader(request, "authorization");
-          if (!serverId || !authorization) {
-            terminal = true;
-            socket.close(1008, "channel_denied");
-            return;
-          }
-          try {
-            identity = await authorizeChannelUpgrade({
-              authorization,
-              requestTarget: request.raw.url ?? request.url,
-              serverId,
-              environment: options.mode,
-              credentials: options.credentials,
-              registry,
-            });
-            if (terminal) {
-              identity.lease.close();
-              identity = undefined;
-              return;
-            }
-          } catch (error) {
-            terminal = true;
-            const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-            socket.close(code === "channel_limit_reached" ? 1013 : 1008,
-              code === "channel_limit_reached" ? "channel_limit_reached" : "channel_denied");
-            return;
-          }
-          session = new EventChannelSession({
-            serverId: identity.serverId,
-            acknowledgements: options.acknowledgements,
-            replay: options.replay,
-            send: (frame) => socket.send(frame),
-            clock: options.clock,
-          });
-          await session.resume();
-        });
+        void operations.enqueue(() => session.resume());
       },
     );
   });
