@@ -44,18 +44,29 @@ class MemoryOutboxRepository implements EmailOutboxRepository {
   queue: ClaimedEmailOutbox[] = [];
   sent: string[] = [];
   failed: Array<{ id: string; errorCode: string; retryAt: Date }> = [];
+  uncertain: string[] = [];
+  begunAt: Date[] = [];
+  markSentFailure?: Error;
 
   async claim(_leaseOwner: string, _now: Date, _leaseExpiresAt: Date): Promise<ClaimedEmailOutbox | null> {
     return this.queue.shift() ?? null;
   }
 
+  async beginDelivery(_id: string, _leaseOwner: string, begunAt: Date): Promise<boolean> {
+    this.begunAt.push(begunAt);
+    return true;
+  }
+
   async markSent(id: string): Promise<void> {
+    if (this.markSentFailure) throw this.markSentFailure;
     this.sent.push(id);
   }
 
   async markFailed(id: string, _leaseOwner: string, errorCode: string, retryAt: Date): Promise<void> {
     this.failed.push({ id, errorCode, retryAt });
   }
+
+  async markUncertain(id: string): Promise<void> { this.uncertain.push(id); }
 }
 
 class MemoryMailer implements Mailer {
@@ -99,7 +110,7 @@ describe("bounded email outbox dispatch", () => {
     expect(repository.sent).toEqual([mail.idempotencyKey]);
   });
 
-  it("records only a sanitized bounded retry after mail failure", async () => {
+  it("terminalizes an ambiguous SMTP failure without retrying the possibly delivered mail", async () => {
     const repository = new MemoryOutboxRepository();
     repository.queue.push(queuedMail(2));
     const mailer = new MemoryMailer();
@@ -113,13 +124,29 @@ describe("bounded email outbox dispatch", () => {
     });
 
     await expect(dispatcher.dispatchOnce()).resolves.toBe(1);
-    expect(repository.failed).toEqual([{
-      id: mail.idempotencyKey,
-      errorCode: "delivery_failed",
-      retryAt: new Date("2026-08-03T12:02:00.000Z"),
-    }]);
-    expect(JSON.stringify(repository.failed)).not.toContain(mail.link);
-    expect(JSON.stringify(repository.failed)).not.toContain("private smtp detail");
+    expect(repository.failed).toEqual([]);
+    expect(repository.uncertain).toEqual([mail.idempotencyKey]);
+    expect(JSON.stringify(repository.uncertain)).not.toContain(mail.link);
+    expect(JSON.stringify(repository.uncertain)).not.toContain("private smtp detail");
+  });
+
+  it("never retries after SMTP succeeds when sent-state finalization fails", async () => {
+    const repository = new MemoryOutboxRepository();
+    repository.queue.push(queuedMail());
+    repository.markSentFailure = new Error("private transient database detail");
+    const mailer = new MemoryMailer();
+    const dispatcher = new EmailOutboxDispatcher({
+      repository,
+      mailer,
+      encryptionKey: key,
+      clock: { now: () => now },
+      random: { uuidV7: () => "01987056-0000-7000-8000-000000000602" },
+    });
+
+    await expect(dispatcher.dispatchOnce()).resolves.toBe(1);
+    expect(mailer.sent).toEqual([mail]);
+    expect(repository.failed).toEqual([]);
+    expect(repository.uncertain).toEqual([]);
   });
 
   it("rejects a valid encrypted payload moved to a different outbox row", async () => {
@@ -143,6 +170,22 @@ describe("bounded email outbox dispatch", () => {
       id: "01987056-0000-7000-8000-000000000603",
       errorCode: "delivery_failed",
     })]);
+  });
+
+  it("rechecks the lease boundary with a fresh clock after claim completes", async () => {
+    const repository = new MemoryOutboxRepository();
+    repository.queue.push(queuedMail());
+    const times = [now, new Date(now.getTime() + 1_000), new Date(now.getTime() + 2_000)];
+    const dispatcher = new EmailOutboxDispatcher({
+      repository,
+      mailer: new MemoryMailer(),
+      encryptionKey: key,
+      clock: { now: () => times.shift()! },
+      random: { uuidV7: () => "01987056-0000-7000-8000-000000000602" },
+    });
+
+    await dispatcher.dispatchOnce();
+    expect(repository.begunAt).toEqual([new Date("2026-08-03T12:00:01.000Z")]);
   });
 });
 

@@ -105,8 +105,10 @@ class VerificationRepository implements RegistrationRepository {
 
 class MemoryOutboxRepository implements EmailOutboxRepository {
   async claim(): Promise<ClaimedEmailOutbox | null> { return null; }
+  async beginDelivery(): Promise<boolean> { return true; }
   async markSent(): Promise<void> {}
   async markFailed(): Promise<void> {}
+  async markUncertain(): Promise<void> {}
 }
 
 class MemoryMailer implements Mailer {

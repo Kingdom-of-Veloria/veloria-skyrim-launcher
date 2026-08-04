@@ -88,7 +88,9 @@ export class EmailOutboxDispatcher {
       new Date(now.getTime() + 60_000),
     );
     if (!claimed) return 0;
-    await this.deliver(claimed, now);
+    const deliveryAt = this.dependencies.clock.now();
+    if (!await this.dependencies.repository.beginDelivery(claimed.id, claimed.leaseOwner, deliveryAt)) return 0;
+    await this.deliver(claimed);
     return 1;
   }
 
@@ -96,26 +98,41 @@ export class EmailOutboxDispatcher {
     await this.dependencies.mailer.close?.();
   }
 
-  private async deliver(claimed: ClaimedEmailOutbox, now: Date): Promise<void> {
+  private async deliver(claimed: ClaimedEmailOutbox): Promise<void> {
+    let message: VerificationMail;
     try {
-      const message = decryptVerificationMail(claimed, this.dependencies.encryptionKey);
+      message = decryptVerificationMail(claimed, this.dependencies.encryptionKey);
       if (message.idempotencyKey !== claimed.id) throw new Error("outbox_payload_invalid");
+    } catch {
+      const failedAt = this.dependencies.clock.now();
+      const exponent = Math.min(Math.max(claimed.attemptCount - 1, 0), 8);
+      await this.dependencies.repository.markFailed(
+        claimed.id,
+        claimed.leaseOwner,
+        "delivery_failed",
+        new Date(failedAt.getTime() + (60_000 * (2 ** exponent))),
+      );
+      return;
+    }
+    try {
       await this.dependencies.mailer.sendVerification(message);
+    } catch {
+      await this.dependencies.repository.markUncertain(
+        claimed.id,
+        claimed.leaseOwner,
+        this.dependencies.clock.now(),
+      );
+      return;
+    }
+    try {
       await this.dependencies.repository.markSent(
         claimed.id,
         claimed.leaseOwner,
         this.dependencies.clock.now(),
       );
     } catch {
-      const exponent = Math.min(Math.max(claimed.attemptCount - 1, 0), 8);
-      const failedAt = this.dependencies.clock.now();
-      const retryAt = new Date(failedAt.getTime() + (60_000 * (2 ** exponent)));
-      await this.dependencies.repository.markFailed(
-        claimed.id,
-        claimed.leaseOwner,
-        "delivery_failed",
-        retryAt,
-      );
+      // SMTP already succeeded. Preserve sending for lease-expiry reconciliation;
+      // retrying could duplicate an accepted message.
     }
   }
 }

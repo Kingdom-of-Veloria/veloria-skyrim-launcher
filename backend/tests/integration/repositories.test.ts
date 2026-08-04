@@ -176,11 +176,21 @@ describe("registration repository", () => {
   it("recovers an expired dispatcher lease and preserves a bounded attempt count", async () => {
     await database.pool.execute("UPDATE email_outbox SET status = 'sent' WHERE status = 'pending'");
     const item = outbox("01987056-0000-7000-8000-000000000437", "lease-recovery", createdAt);
-    await database.pool.execute(
-      `INSERT INTO email_outbox (id, dedupe_key, nonce, ciphertext, auth_tag, available_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [binaryUuid(item.id), item.dedupeKey, item.nonce, item.ciphertext, item.tag, item.availableAt, item.createdAt],
-    );
+    await registrations.createPending({
+      accountId: "01987056-0000-7000-8000-000000000440",
+      emailDisplay: "Lease@example.test",
+      emailNormalized: "lease@example.test",
+      characterNameDisplay: "Lease Hero",
+      characterNameNormalized: "lease hero",
+      passwordHash: "$argon2id$synthetic-lease",
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      verificationId: item.id,
+      tokenDigest: digest("lease-token"),
+      verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
+      createdAt,
+      outbox: item,
+    });
     const firstOwner = "01987056-0000-7000-8000-000000000438";
     const secondOwner = "01987056-0000-7000-8000-000000000439";
     await expect(emailOutbox.claim(firstOwner, createdAt, new Date("2026-08-03T02:01:00.000Z")))
@@ -190,6 +200,9 @@ describe("registration repository", () => {
     await expect(emailOutbox.claim(secondOwner, new Date("2026-08-03T02:01:00.001Z"),
       new Date("2026-08-03T02:02:00.001Z")))
       .resolves.toMatchObject({ id: item.id, attemptCount: 2, leaseOwner: secondOwner });
+    await expect(emailOutbox.beginDelivery(
+      item.id, secondOwner, new Date("2026-08-03T02:01:00.002Z"),
+    )).resolves.toBe(true);
     await emailOutbox.markFailed(item.id, secondOwner, "delivery_failed", new Date("2026-08-03T02:03:00.000Z"));
     const [rows] = await database.pool.query<RowDataPacket[]>(
       "SELECT status, attempt_count, last_error_code, lease_owner FROM email_outbox WHERE id = ?",

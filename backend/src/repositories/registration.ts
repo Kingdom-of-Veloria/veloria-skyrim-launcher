@@ -106,6 +106,26 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
         return "ineligible";
       }
       const issue = createIssue(account.email_display);
+      const [sending] = await transaction.execute<RowDataPacket[]>(
+        `SELECT o.id FROM email_outbox o
+         JOIN email_verifications v ON v.id = o.id
+         WHERE v.account_id = ? AND v.consumed_at IS NULL
+           AND o.status IN ('sending', 'uncertain') AND v.expires_at > ?
+         LIMIT 1 FOR UPDATE`,
+        [account.id, issue.createdAt],
+      );
+      if (sending.length > 0) return "ineligible";
+      await transaction.execute(
+        `UPDATE email_outbox o
+         JOIN email_verifications v ON v.id = o.id
+         SET o.status = 'canceled', o.canceled_at = ?,
+             o.last_error_code = 'verification_superseded',
+             o.lease_owner = NULL, o.lease_expires_at = NULL
+         WHERE v.account_id = ? AND v.consumed_at IS NULL AND (
+           o.status IN ('pending', 'leased', 'sending', 'uncertain')
+         )`,
+        [issue.createdAt, account.id],
+      );
       await transaction.execute(
         `UPDATE email_verifications SET consumed_at = ?
          WHERE account_id = ? AND consumed_at IS NULL`,
