@@ -1,5 +1,6 @@
 import { Type, type Static } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
+import { isProxy } from "node:util/types";
 import { stableJsonBytes } from "../protocol/action-result.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
@@ -76,7 +77,10 @@ function validUnsignedDecimal(value: string): boolean {
 
 export function hasExactOwnDataProperties(value: unknown, expected: readonly string[]): value is Record<string, unknown> {
   try {
-    if (typeof value !== "object" || value === null || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    if (
+      typeof value !== "object" || value === null || isProxy(value) || Array.isArray(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype
+    ) {
       return false;
     }
     const keys = Reflect.ownKeys(value);

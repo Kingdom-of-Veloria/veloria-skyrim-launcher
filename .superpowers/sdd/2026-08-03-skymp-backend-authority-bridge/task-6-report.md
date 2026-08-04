@@ -2,7 +2,7 @@
 
 ## Scope completed
 
-- Added a closed, versioned authoritative-event contract with deterministic payload hashing and HMAC authentication. Draft payloads, final payloads, and events require exact plain enumerable data properties and are reconstructed field-by-field before canonicalization, signing, or verification.
+- Added a closed, versioned authoritative-event contract with deterministic payload hashing and HMAC authentication. Draft payloads, final payloads, events, append/audit inputs, and provider key envelopes require exact non-Proxy plain enumerable data properties and are reconstructed field-by-field before canonicalization, signing, verification, or persistence. Provider key versions and non-Proxy secret buffers are copied exactly once.
 - Added an external file-backed channel-key provider with current/next verification overlap; key material is not stored in the repository or database.
 - Added caller-owned transactional event append with locked per-stream sequence allocation and unsigned 64-bit overflow refusal.
 - Added bounded, owner-scoped event leasing with cross-stream `SKIP LOCKED` concurrency, same-stream head-of-line ordering, expiry reclamation, and live-lease-only release/completion. Each claim receives a cryptographically random opaque UUID lease token, and transitions are fenced by owner, token, and attempt using database UTC time.
@@ -28,6 +28,8 @@ The initial RED tests failed for the absent audit boundary, event contract/MAC, 
 - stale same-owner workers completing a reclaimed lease;
 - caller-backdated expiry transitions and wrong owner/token transitions;
 - a shared or aging expiry causing later batch claims, or earlier claims after later work, to be returned expired.
+- stateful Proxies changing draft, payload, event, audit, or append fields across validation and use;
+- proxied or accessor-backed provider envelopes, key records, and secret buffers producing a self-unverifiable signature.
 
 Each case was fixed before the final verification pass.
 
@@ -39,9 +41,9 @@ Independent read-only re-review found no remaining Critical, Important, or Minor
 
 All verification used the official Node.js 22 runtime and a disposable local MariaDB 11.4 instance. No production system was contacted.
 
-- Focused audit, event, append, and lease unit regressions: 48 passed across the focused runs.
-- Focused transactional outbox and Task 5 integration tests against MariaDB: 39 passed.
-- Full Account + Bridge suite, single worker: 46 files and 630 tests passed.
+- Focused audit, event, and append Proxy regressions: 55 passed.
+- Focused transactional outbox, Task 5, and schema integration tests against MariaDB: 55 passed.
+- Full Account + Bridge suite, single worker: 46 files and 638 tests passed.
 - TypeScript build/typecheck: passed.
 - Whitespace/error diff check: passed.
 

@@ -62,6 +62,22 @@ function unsigned() {
   };
 }
 
+function statefulProxy<T extends object, K extends keyof T>(target: T, key: K, alternate: T[K]) {
+  let reads = 0;
+  return {
+    value: new Proxy(target, {
+      get(object, property, receiver) {
+        if (property === key) {
+          reads += 1;
+          return reads % 2 === 1 ? Reflect.get(object, property, receiver) : alternate;
+        }
+        return Reflect.get(object, property, receiver);
+      },
+    }),
+    reads: () => reads,
+  };
+}
+
 afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
@@ -184,6 +200,112 @@ describe("canonical authoritative event v1", () => {
 
     const inheritedEvent = Object.assign(Object.create({ hidden: "secret" }) as object, event);
     await expect(verifyAuthoritativeEventV1(inheritedEvent, provider({ current }))).resolves.toBe(false);
+  });
+
+  it("rejects stateful Proxies before draft or canonical payload reads", () => {
+    const alternateCharacter = "01989c50-0000-7000-8000-000000000299";
+    const draft = statefulProxy({
+      version: 1 as const,
+      actionType: "bridge.observation.v1" as const,
+      bindingId: payload.bindingId,
+      characterId: payload.characterId,
+      observationKind: "presence" as const,
+    }, "characterId", alternateCharacter);
+    expect(() => buildAuthoritativePayloadV1("bridge.observation.accepted.v1", draft.value, "1"))
+      .toThrow("authoritative_event_invalid");
+    expect(draft.reads()).toBe(0);
+
+    const finalPayload = statefulProxy({ ...payload }, "characterId", alternateCharacter);
+    expect(() => canonicalPayloadBytesV1("bridge.observation.accepted.v1", finalPayload.value))
+      .toThrow("authoritative_event_invalid");
+    expect(finalPayload.reads()).toBe(0);
+  });
+
+  it("rejects stateful top-level and nested Proxies before signing or verification reads", async () => {
+    const alternateEventId = "01989c50-0000-7000-8000-000000000298";
+    const proxiedUnsigned = statefulProxy(unsigned(), "eventId", alternateEventId);
+    await expect(signAuthoritativeEventV1(proxiedUnsigned.value, provider({ current })))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(proxiedUnsigned.reads()).toBe(0);
+
+    const proxiedPayload = statefulProxy({ ...payload }, "characterId", alternateEventId);
+    await expect(signAuthoritativeEventV1({ ...unsigned(), payload: proxiedPayload.value }, provider({ current })))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(proxiedPayload.reads()).toBe(0);
+
+    const event = await signAuthoritativeEventV1(unsigned(), provider({ current }));
+    await expect(verifyAuthoritativeEventV1(event, provider({ current }))).resolves.toBe(true);
+    const proxiedEvent = statefulProxy(event, "eventId", alternateEventId);
+    await expect(verifyAuthoritativeEventV1(proxiedEvent.value, provider({ current }))).resolves.toBe(false);
+    expect(proxiedEvent.reads()).toBe(0);
+
+    const nestedForVerify = statefulProxy({ ...event.payload }, "characterId", alternateEventId);
+    await expect(verifyAuthoritativeEventV1({ ...event, payload: nestedForVerify.value }, provider({ current })))
+      .resolves.toBe(false);
+    expect(nestedForVerify.reads()).toBe(0);
+  });
+
+  it("rejects mutating provider getters before any key-field read", async () => {
+    let secretReads = 0;
+    const key = { version: current.version } as { version: string; secret: Uint8Array };
+    Object.defineProperty(key, "secret", {
+      enumerable: true,
+      get: () => { secretReads += 1; return secretReads % 2 === 1 ? current.secret : next.secret; },
+    });
+    const mutableProvider: ChannelKeyProvider = {
+      getChannelKeys: async () => ({ current: key }),
+    };
+    await expect(signAuthoritativeEventV1(unsigned(), mutableProvider))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(secretReads).toBe(0);
+  });
+
+  it("rejects proxied provider envelopes, key records, and secret buffers before Proxy reads", async () => {
+    let envelopeReads = 0;
+    const envelope = new Proxy({ current }, {
+      get(target, property, receiver) {
+        if (property === "current") envelopeReads += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    await expect(signAuthoritativeEventV1(unsigned(), { getChannelKeys: async () => envelope }))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(envelopeReads).toBe(0);
+
+    let keyReads = 0;
+    const proxiedKey = new Proxy(current, {
+      get(target, property, receiver) {
+        keyReads += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    await expect(signAuthoritativeEventV1(unsigned(), { getChannelKeys: async () => ({ current: proxiedKey }) }))
+      .rejects.toThrow("authoritative_event_invalid");
+    expect(keyReads).toBe(0);
+
+    let secretReads = 0;
+    const proxiedSecret = new Proxy(Buffer.from(current.secret), {
+      get(target, property) {
+        secretReads += 1;
+        return Reflect.get(target, property, target);
+      },
+    });
+    await expect(signAuthoritativeEventV1(unsigned(), {
+      getChannelKeys: async () => ({ current: { version: current.version, secret: proxiedSecret } }),
+    })).rejects.toThrow("authoritative_event_invalid");
+    expect(secretReads).toBe(0);
+  });
+
+  it("rejects hidden, symbol, and custom-prototype provider key records", async () => {
+    const hidden = { ...current };
+    Object.defineProperty(hidden, "hidden", { value: "private", enumerable: false });
+    const symbol = { ...current, [Symbol("private")]: true };
+    const inherited = Object.assign(Object.create({ private: true }) as object, current);
+    for (const key of [hidden, symbol, inherited]) {
+      await expect(signAuthoritativeEventV1(unsigned(), {
+        getChannelKeys: async () => ({ current: key as typeof current }),
+      })).rejects.toThrow("authoritative_event_invalid");
+    }
   });
 
   it("parses exact external current-next keys and returns defensive secret copies", async () => {

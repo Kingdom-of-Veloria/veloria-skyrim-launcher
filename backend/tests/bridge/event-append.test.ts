@@ -77,4 +77,77 @@ describe("authoritative event append identity", () => {
       .rejects.toBeInstanceOf(AuthoritativeEventPersistenceError);
     expect(sqlCalled).toBe(false);
   });
+
+  it("rejects a stateful top-level Proxy before field reads or SQL", async () => {
+    let reads = 0;
+    let sqlCalled = false;
+    const connection = {
+      execute: async (sql: string) => {
+        sqlCalled = true;
+        if (sql.startsWith("SELECT")) return [[{ next_sequence: "1", character_id: uuidToBuffer(expectedCharacterId) }]];
+        return [{ affectedRows: 1 }];
+      },
+    };
+    const source = {
+      streamId,
+      eventType: "bridge.observation.accepted.v1" as const,
+      correlationId: "01989c50-0000-7000-8000-000000000610",
+      payload: {
+        version: 1 as const,
+        actionType: "bridge.observation.v1" as const,
+        bindingId: "01989c50-0000-7000-8000-000000000611",
+        characterId: expectedCharacterId,
+        observationKind: "presence" as const,
+      },
+    };
+    const input = new Proxy(source, {
+      get(target, property, receiver) {
+        if (property === "streamId") {
+          reads += 1;
+          return reads % 2 === 1 ? streamId : wrongCharacterId;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    await expect(appendEvent(connection as never, input, {
+      clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+      random: { bytes: (length) => Buffer.alloc(length), uuidV7: () => "01989c50-0000-7000-8000-000000000612" },
+      channelKeys: { getChannelKeys: async () => ({ current: { version: "v1", secret: Buffer.alloc(32, 0x61) } }) },
+    })).rejects.toBeInstanceOf(AuthoritativeEventPersistenceError);
+    expect(reads).toBe(0);
+    expect(sqlCalled).toBe(false);
+  });
+
+  it("rejects a stateful nested payload Proxy before field reads or SQL", async () => {
+    let reads = 0;
+    let sqlCalled = false;
+    const connection = { execute: async () => { sqlCalled = true; return [[]]; } };
+    const payload = new Proxy({
+      version: 1 as const,
+      actionType: "bridge.observation.v1" as const,
+      bindingId: "01989c50-0000-7000-8000-000000000613",
+      characterId: expectedCharacterId,
+      observationKind: "presence" as const,
+    }, {
+      get(target, property, receiver) {
+        if (property === "characterId") {
+          reads += 1;
+          return reads % 2 === 1 ? expectedCharacterId : wrongCharacterId;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    await expect(appendEvent(connection as never, {
+      streamId,
+      eventType: "bridge.observation.accepted.v1",
+      correlationId: "01989c50-0000-7000-8000-000000000614",
+      payload,
+    }, {
+      clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+      random: { bytes: (length) => Buffer.alloc(length), uuidV7: () => "01989c50-0000-7000-8000-000000000615" },
+      channelKeys: { getChannelKeys: async () => ({ current: { version: "v1", secret: Buffer.alloc(32, 0x61) } }) },
+    })).rejects.toBeInstanceOf(AuthoritativeEventPersistenceError);
+    expect(reads).toBe(0);
+    expect(sqlCalled).toBe(false);
+  });
 });

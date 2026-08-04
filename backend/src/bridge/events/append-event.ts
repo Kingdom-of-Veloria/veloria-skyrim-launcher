@@ -54,7 +54,12 @@ function snapshotInput(input: AppendAuthoritativeEventInput): AppendAuthoritativ
     eventType !== "bridge.observation.accepted.v1" ||
     typeof correlationId !== "string" || !uuidPattern.test(correlationId)
   ) throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
-  const validated = buildAuthoritativePayloadV1(eventType, input.payload, "1");
+  let validated;
+  try {
+    validated = buildAuthoritativePayloadV1(eventType, input.payload, "1");
+  } catch {
+    throw new AuthoritativeEventPersistenceError("authoritative_event_invalid");
+  }
   return Object.freeze({
     streamId,
     eventType,

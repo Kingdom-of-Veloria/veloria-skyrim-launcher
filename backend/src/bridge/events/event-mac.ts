@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isProxy } from "node:util/types";
 import {
   canonicalPayloadBytesV1,
   hasExactOwnDataProperties,
@@ -74,33 +75,40 @@ function invalidKeyFile(): never {
   throw new ChannelKeyFileError();
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function exactKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): boolean {
-  const keys = Object.keys(value);
-  return required.every((key) => keys.includes(key)) && keys.every((key) => required.includes(key) || optional.includes(key));
+function exactKeys(value: unknown, required: readonly string[], optional: readonly string[] = []): value is Record<string, unknown> {
+  return hasExactOwnDataProperties(value, required) ||
+    (optional.length > 0 && hasExactOwnDataProperties(value, [...required, ...optional]));
 }
 
 function parseKey(value: unknown): ChannelKeyVersion {
-  if (!isRecord(value) || !exactKeys(value, ["version", "secret"])) return invalidKeyFile();
-  if (typeof value.version !== "string" || !versionPattern.test(value.version)) return invalidKeyFile();
-  if (typeof value.secret !== "string" || !base64UrlPattern.test(value.secret)) return invalidKeyFile();
-  const secret = Buffer.from(value.secret, "base64url");
-  if (secret.length < 32 || secret.toString("base64url") !== value.secret) return invalidKeyFile();
-  return { version: value.version, secret };
+  if (!exactKeys(value, ["version", "secret"])) return invalidKeyFile();
+  const version = value.version;
+  const encodedSecret = value.secret;
+  if (typeof version !== "string" || !versionPattern.test(version)) return invalidKeyFile();
+  if (typeof encodedSecret !== "string" || !base64UrlPattern.test(encodedSecret)) return invalidKeyFile();
+  const secret = Buffer.from(encodedSecret, "base64url");
+  if (secret.length < 32 || secret.toString("base64url") !== encodedSecret) return invalidKeyFile();
+  return { version, secret };
 }
 
 function checkedKeys(value: ChannelKeys): ChannelKeys {
-  if (!isRecord(value) || !exactKeys(value, ["current"], ["next"])) return fail();
+  if (!exactKeys(value, ["current"], ["next"])) return fail();
   const parseProvidedKey = (provided: unknown) => {
-    if (!isRecord(provided) || !exactKeys(provided, ["version", "secret"])) return fail();
-    if (typeof provided.version !== "string" || !versionPattern.test(provided.version) || !(provided.secret instanceof Uint8Array) || provided.secret.byteLength < 32) return fail();
-    return { version: provided.version, secret: Buffer.from(provided.secret) };
+    if (!exactKeys(provided, ["version", "secret"])) return fail();
+    const version = provided.version;
+    const suppliedSecret = provided.secret;
+    if (
+      typeof version !== "string" || !versionPattern.test(version) ||
+      !(suppliedSecret instanceof Uint8Array) || isProxy(suppliedSecret)
+    ) return fail();
+    const secret = Buffer.from(suppliedSecret);
+    if (secret.byteLength < 32) return fail();
+    return { version, secret };
   };
-  const current = parseProvidedKey(value.current);
-  const next = value.next === undefined ? undefined : parseProvidedKey(value.next);
+  const currentValue = value.current;
+  const nextValue = Object.hasOwn(value, "next") ? value.next : undefined;
+  const current = parseProvidedKey(currentValue);
+  const next = nextValue === undefined ? undefined : parseProvidedKey(nextValue);
   if (next?.version === current.version) return fail();
   return next ? { current, next } : { current };
 }
@@ -112,9 +120,13 @@ function isInside(root: string, candidate: string): boolean {
 
 export function parseChannelKeyDocument(document: unknown): ChannelKeys {
   try {
-    if (!isRecord(document) || !exactKeys(document, ["schemaVersion", "current"], ["next"]) || document.schemaVersion !== 1) return invalidKeyFile();
-    const current = parseKey(document.current);
-    const next = document.next === undefined ? undefined : parseKey(document.next);
+    if (!exactKeys(document, ["schemaVersion", "current"], ["next"])) return invalidKeyFile();
+    const schemaVersion = document.schemaVersion;
+    const currentValue = document.current;
+    const nextValue = Object.hasOwn(document, "next") ? document.next : undefined;
+    if (schemaVersion !== 1) return invalidKeyFile();
+    const current = parseKey(currentValue);
+    const next = nextValue === undefined ? undefined : parseKey(nextValue);
     if (next?.version === current.version) return invalidKeyFile();
     return next ? { current, next } : { current };
   } catch {

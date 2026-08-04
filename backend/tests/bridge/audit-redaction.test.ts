@@ -129,6 +129,26 @@ describe("allow-listed gameplay audit", () => {
     expect(sqlCalled).toBe(false);
   });
 
+  it("rejects a stateful Proxy before any field read or SQL", async () => {
+    let sqlCalled = false;
+    let reads = 0;
+    const connection = { execute: async () => { sqlCalled = true; return [{ affectedRows: 1 }]; } };
+    const input = new Proxy(validInput(), {
+      get(target, property, receiver) {
+        if (property === "aggregateId") {
+          reads += 1;
+          return reads % 2 === 1 ? Reflect.get(target, property, receiver) : correlationId;
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+
+    await expect(writeGameplayAudit(connection as never, input, { id: auditId, createdAt }))
+      .rejects.toBeInstanceOf(GameplayAuditError);
+    expect(reads).toBe(0);
+    expect(sqlCalled).toBe(false);
+  });
+
   it.each([
     ["unregistered action", { actionType: "inventory.move.v1" }],
     ["unregistered aggregate", { aggregateType: "inventory" }],
