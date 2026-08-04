@@ -121,12 +121,13 @@ export async function authorizeChannelUpgrade(input: {
   requestTarget: string;
   serverId: string;
   environment: BridgeEnvironment;
-  credentials: Pick<BridgeChannelCredentialService, "consume">;
+  credentials: Pick<BridgeChannelCredentialService, "reserve">;
   registry: ActiveChannelRegistry;
 }): Promise<{
   serverId: string;
   environment: BridgeEnvironment;
   scopes: readonly ChannelScope[];
+  credentialReservation: Awaited<ReturnType<BridgeChannelCredentialService["reserve"]>>;
   lease: ActiveChannelLease;
 }> {
   if (input.requestTarget !== "/internal/skymp/v1/events/socket") {
@@ -136,13 +137,22 @@ export async function authorizeChannelUpgrade(input: {
   if (!match) throw new ChannelSessionError("channel_denied");
   const lease = input.registry.open(input.serverId);
   try {
-    const authenticated = await input.credentials.consume({
+    const credentialReservation = await input.credentials.reserve({
       credential: match[1] as string,
       serverId: input.serverId,
       environment: input.environment,
     });
-    if (authenticated.serverId !== lease.serverId) throw new ChannelSessionError("channel_denied");
-    return { ...authenticated, lease };
+    if (credentialReservation.serverId !== lease.serverId) {
+      await credentialReservation.release();
+      throw new ChannelSessionError("channel_denied");
+    }
+    return {
+      serverId: credentialReservation.serverId,
+      environment: credentialReservation.environment,
+      scopes: credentialReservation.scopes,
+      credentialReservation,
+      lease,
+    };
   } catch (error) {
     lease.close();
     throw error;

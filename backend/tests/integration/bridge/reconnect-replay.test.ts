@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appendEvent } from "../../../src/bridge/events/append-event.js";
@@ -139,6 +140,46 @@ describe("durable reconnect replay", () => {
       serverId: serverTwo,
       environment: "test",
     })).resolves.toMatchObject({ environment: "test", scopes: ["events:read", "events:ack"] });
+  });
+
+  it("admits exactly one concurrent durable reservation, refunds it, and commits one later acceptance", async () => {
+    const credentials = new BridgeChannelCredentialService({
+      repository: new MySqlChannelCredentialRepository(database.pool),
+      servers: new MySqlSkyMpServerMetadataProvider(database.pool),
+      clock: { now: () => now },
+      random: { bytes: (length) => Buffer.alloc(length, 0x78), uuidV7: uuid },
+    });
+    const issued = await credentials.issue({
+      server: { id: serverOne, environment: "test", capabilities: ["events"] } as never,
+    });
+    const attempts = await Promise.allSettled([
+      credentials.reserve({ credential: issued.credential, serverId: serverOne, environment: "test" }),
+      credentials.reserve({ credential: issued.credential, serverId: serverOne, environment: "test" }),
+    ]);
+    const admitted = attempts.filter((attempt): attempt is PromiseFulfilledResult<Awaited<ReturnType<typeof credentials.reserve>>> =>
+      attempt.status === "fulfilled");
+    expect(admitted).toHaveLength(1);
+    expect(attempts.filter((attempt) => attempt.status === "rejected")).toHaveLength(1);
+    const [reservedRow] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT revoked_at, reservation_token, reservation_expires_at FROM bridge_channel_credentials WHERE credential_digest = UNHEX(?)",
+      [createHash("sha256").update("veloria:bridge-channel:v1\0").update(issued.credential).digest("hex")],
+    );
+    expect(reservedRow[0]?.revoked_at).toBeNull();
+    expect(reservedRow[0]?.reservation_token).toBeInstanceOf(Buffer);
+    expect(reservedRow[0]?.reservation_expires_at).toBeInstanceOf(Date);
+
+    await admitted[0]!.value.release();
+    const retried = await credentials.reserve({ credential: issued.credential, serverId: serverOne, environment: "test" });
+    await retried.commit();
+    const [committedRow] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT revoked_at, reservation_token, reservation_expires_at FROM bridge_channel_credentials WHERE credential_digest = UNHEX(?)",
+      [createHash("sha256").update("veloria:bridge-channel:v1\0").update(issued.credential).digest("hex")],
+    );
+    expect(committedRow[0]?.revoked_at).toBeInstanceOf(Date);
+    expect(committedRow[0]?.reservation_token).toBeNull();
+    expect(committedRow[0]?.reservation_expires_at).toBeNull();
+    await expect(credentials.reserve({ credential: issued.credential, serverId: serverOne, environment: "test" }))
+      .rejects.toMatchObject({ code: "channel_denied" });
   });
 
   it("replays from each server's independent durable cursor after disconnect and acknowledgement loss", async () => {

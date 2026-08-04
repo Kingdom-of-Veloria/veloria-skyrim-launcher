@@ -35,12 +35,32 @@ class EmptyReplay implements ReplayRepository {
 
 class OneTimeCredentials {
   readonly available = new Set([credentialOne, credentialTwo]);
+  readonly reserved = new Set<string>();
   readonly consumed: string[] = [];
 
-  async consume(input: { credential: string; serverId: string; environment: "test" | "production" }) {
-    if (input.serverId !== serverId || !this.available.delete(input.credential)) throw new ChannelCredentialError();
-    this.consumed.push(input.credential);
-    return { serverId, environment: input.environment, scopes: ["events:read", "events:ack"] as const };
+  async reserve(input: { credential: string; serverId: string; environment: "test" | "production" }) {
+    if (input.serverId !== serverId || !this.available.has(input.credential) || this.reserved.has(input.credential)) {
+      throw new ChannelCredentialError();
+    }
+    this.reserved.add(input.credential);
+    let active = true;
+    const authenticated = { serverId, environment: input.environment, scopes: ["events:read", "events:ack"] as const };
+    return {
+      ...authenticated,
+      commit: async () => {
+        if (!active || !this.reserved.delete(input.credential) || !this.available.delete(input.credential)) {
+          throw new ChannelCredentialError();
+        }
+        active = false;
+        this.consumed.push(input.credential);
+        return authenticated;
+      },
+      release: async () => {
+        if (!active) return;
+        active = false;
+        this.reserved.delete(input.credential);
+      },
+    };
   }
 }
 
@@ -53,13 +73,13 @@ class DeferredFirstCredential extends OneTimeCredentials {
 
   release(): void { this.#release(); }
 
-  override async consume(input: { credential: string; serverId: string; environment: "test" | "production" }) {
+  override async reserve(input: { credential: string; serverId: string; environment: "test" | "production" }) {
     this.#calls += 1;
     if (this.#calls === 1) {
       this.#started();
       await this.#gate;
     }
-    return super.consume(input);
+    return super.reserve(input);
   }
 }
 
@@ -207,10 +227,12 @@ describe("SkyMP WebSocket route", () => {
     interrupted.socket.terminate();
     await expect(interrupted.opened).rejects.toThrow();
     credentials.release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(credentials.consumed).toEqual([]);
+    await expect.poll(() => [...credentials.reserved]).toEqual([]);
+    expect(credentials.available.has(credentialOne)).toBe(true);
+    const replacement = await connect(app, credentialOne);
     await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
-
-    const replacement = await connect(app, credentialTwo);
-    await expect.poll(() => credentials.consumed).toEqual([credentialOne, credentialTwo]);
     replacement.close();
   });
 

@@ -25,12 +25,24 @@ export interface ChannelCredentialRecord {
 
 export interface ChannelCredentialRepository {
   insert(record: ChannelCredentialRecord): Promise<void>;
-  consume(input: {
+  reserve(input: {
     credentialDigest: Uint8Array;
     serverId: string;
     environment: BridgeEnvironment;
-    consumedAt: Date;
+    reservationToken: string;
+    reservedAt: Date;
+    reservationExpiresAt: Date;
   }): Promise<ChannelCredentialRecord | null>;
+  commitReservation(input: { credentialId: string; reservationToken: string; consumedAt: Date }): Promise<boolean>;
+  releaseReservation(input: { credentialId: string; reservationToken: string }): Promise<void>;
+}
+
+export interface ChannelCredentialReservation {
+  readonly serverId: string;
+  readonly environment: BridgeEnvironment;
+  readonly scopes: readonly ChannelScope[];
+  commit(): Promise<{ serverId: string; environment: BridgeEnvironment; scopes: readonly ChannelScope[] }>;
+  release(): Promise<void>;
 }
 
 export class ChannelCredentialError extends Error {
@@ -105,20 +117,72 @@ export class BridgeChannelCredentialService {
     serverId: string;
     environment: BridgeEnvironment;
   }): Promise<{ serverId: string; environment: BridgeEnvironment; scopes: readonly ChannelScope[] }> {
+    const reservation = await this.reserve(input);
+    try {
+      return await reservation.commit();
+    } catch (error) {
+      await reservation.release().catch(() => {});
+      throw error;
+    }
+  }
+
+  async reserve(input: {
+    credential: string;
+    serverId: string;
+    environment: BridgeEnvironment;
+  }): Promise<ChannelCredentialReservation> {
     if (!credentialPattern.test(input.credential)) return deny();
     const metadata = await this.dependencies.servers.findServerById(input.serverId).catch(() => null);
     if (!exactServer(metadata, input.serverId, input.environment)) return deny();
-    const consumed = await this.dependencies.repository.consume({
+    const reservedAt = this.dependencies.clock.now();
+    const reservationToken = this.dependencies.random.uuidV7();
+    const reserved = await this.dependencies.repository.reserve({
       credentialDigest: digestCredential(input.credential),
       serverId: input.serverId,
       environment: input.environment,
-      consumedAt: this.dependencies.clock.now(),
+      reservationToken,
+      reservedAt,
+      reservationExpiresAt: new Date(reservedAt.getTime() + 10_000),
     }).catch(() => null);
     if (
-      !consumed || consumed.serverId !== input.serverId || consumed.environment !== input.environment ||
-      !exactScopes(consumed.scopes)
+      !reserved || reserved.serverId !== input.serverId || reserved.environment !== input.environment ||
+      !exactScopes(reserved.scopes)
     ) return deny();
-    return { serverId: consumed.serverId, environment: consumed.environment, scopes: consumed.scopes };
+    const authenticated = Object.freeze({
+      serverId: reserved.serverId,
+      environment: reserved.environment,
+      scopes: reserved.scopes,
+    });
+    let active = true;
+    return Object.freeze({
+      ...authenticated,
+      commit: async () => {
+        if (!active) return deny();
+        active = false;
+        try {
+          const committed = await this.dependencies.repository.commitReservation({
+            credentialId: reserved.id,
+            reservationToken,
+            consumedAt: this.dependencies.clock.now(),
+          });
+          if (!committed) {
+            await this.dependencies.repository.releaseReservation({ credentialId: reserved.id, reservationToken })
+              .catch(() => {});
+            return deny();
+          }
+          return authenticated;
+        } catch {
+          await this.dependencies.repository.releaseReservation({ credentialId: reserved.id, reservationToken })
+            .catch(() => {});
+          return deny();
+        }
+      },
+      release: async () => {
+        if (!active) return;
+        active = false;
+        await this.dependencies.repository.releaseReservation({ credentialId: reserved.id, reservationToken });
+      },
+    });
   }
 }
 
@@ -141,11 +205,13 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
     }
   }
 
-  async consume(input: {
+  async reserve(input: {
     credentialDigest: Uint8Array;
     serverId: string;
     environment: BridgeEnvironment;
-    consumedAt: Date;
+    reservationToken: string;
+    reservedAt: Date;
+    reservationExpiresAt: Date;
   }): Promise<ChannelCredentialRecord | null> {
     const connection = await this.pool.getConnection();
     try {
@@ -157,6 +223,7 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
          JOIN skymp_servers s ON s.id = c.server_id
          WHERE c.credential_digest = ? AND c.server_id = ? AND c.revoked_at IS NULL
            AND c.expires_at > ? AND c.environment = ? AND s.environment = ? AND s.status = 'active'
+           AND (c.reservation_token IS NULL OR c.reservation_expires_at <= ?)
            AND c.key_version = 'sha256-v1'
            AND JSON_TYPE(c.scopes) = 'OBJECT' AND JSON_LENGTH(c.scopes) = 2
            AND JSON_EXTRACT(c.scopes, '$.version') = 1
@@ -166,8 +233,8 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
            AND JSON_UNQUOTE(JSON_EXTRACT(c.scopes, '$.allowed[1]')) = 'events:ack'
            AND JSON_CONTAINS(s.capabilities, JSON_QUOTE('events'), '$.allowed')
          LIMIT 1 FOR UPDATE`,
-        [Buffer.from(input.credentialDigest), uuidToBuffer(input.serverId), input.consumedAt,
-          input.environment, input.environment],
+        [Buffer.from(input.credentialDigest), uuidToBuffer(input.serverId), input.reservedAt,
+          input.environment, input.environment, input.reservedAt],
       );
       const row = rows[0];
       if (!row) {
@@ -175,8 +242,11 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
         return null;
       }
       const [result] = await connection.execute<import("mysql2/promise").ResultSetHeader>(
-        "UPDATE bridge_channel_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-        [input.consumedAt, row.id],
+        `UPDATE bridge_channel_credentials
+         SET reservation_token = ?, reservation_expires_at = ?
+         WHERE id = ? AND revoked_at IS NULL
+           AND (reservation_token IS NULL OR reservation_expires_at <= ?)`,
+        [uuidToBuffer(input.reservationToken), input.reservationExpiresAt, row.id, input.reservedAt],
       );
       if (result.affectedRows !== 1) {
         await connection.rollback();
@@ -199,11 +269,44 @@ export class MySqlChannelCredentialRepository implements ChannelCredentialReposi
         keyVersion: "sha256-v1",
         createdAt: row.created_at as Date,
         expiresAt: row.expires_at as Date,
-        revokedAt: input.consumedAt,
+        revokedAt: null,
       };
     } catch (error) {
       await connection.rollback().catch(() => {});
       throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  async commitReservation(input: {
+    credentialId: string;
+    reservationToken: string;
+    consumedAt: Date;
+  }): Promise<boolean> {
+    const connection = await this.pool.getConnection();
+    try {
+      const [result] = await connection.execute<import("mysql2/promise").ResultSetHeader>(
+        `UPDATE bridge_channel_credentials
+         SET revoked_at = ?, reservation_token = NULL, reservation_expires_at = NULL
+         WHERE id = ? AND reservation_token = ? AND revoked_at IS NULL`,
+        [input.consumedAt, uuidToBuffer(input.credentialId), uuidToBuffer(input.reservationToken)],
+      );
+      return result.affectedRows === 1;
+    } finally {
+      connection.release();
+    }
+  }
+
+  async releaseReservation(input: { credentialId: string; reservationToken: string }): Promise<void> {
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.execute(
+        `UPDATE bridge_channel_credentials
+         SET reservation_token = NULL, reservation_expires_at = NULL
+         WHERE id = ? AND reservation_token = ? AND revoked_at IS NULL`,
+        [uuidToBuffer(input.credentialId), uuidToBuffer(input.reservationToken)],
+      );
     } finally {
       connection.release();
     }

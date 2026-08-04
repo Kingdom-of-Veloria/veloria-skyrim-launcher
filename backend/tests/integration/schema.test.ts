@@ -72,6 +72,7 @@ describe("unified account migrations", () => {
       { version: 14, name: "014_authoritative_event_security.sql" },
       { version: 15, name: "015_authoritative_event_lease_fencing.sql" },
       { version: 16, name: "016_bridge_channel_binding.sql" },
+      { version: 17, name: "017_bridge_channel_reservations.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -331,7 +332,7 @@ describe("unified account migrations", () => {
       "outbox_events.id", "outbox_events.stream_id", "outbox_events.delivery_lease_owner",
       "outbox_events.delivery_lease_token", "outbox_events.correlation_id",
       "event_consumer_cursors.server_id", "event_consumer_cursors.stream_id",
-      "bridge_channel_credentials.id", "bridge_channel_credentials.server_id",
+      "bridge_channel_credentials.id", "bridge_channel_credentials.server_id", "bridge_channel_credentials.reservation_token",
       "bridge_worker_leases.owner_id",
       "bridge_snapshots.id", "bridge_snapshots.stream_id",
       "security_nonces.id", "security_nonces.server_id",
@@ -413,6 +414,7 @@ describe("unified account migrations", () => {
         { version: 14, name: "014_authoritative_event_security.sql", checksum_length: 32 },
         { version: 15, name: "015_authoritative_event_lease_fencing.sql", checksum_length: 32 },
         { version: 16, name: "016_bridge_channel_binding.sql", checksum_length: 32 },
+        { version: 17, name: "017_bridge_channel_reservations.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

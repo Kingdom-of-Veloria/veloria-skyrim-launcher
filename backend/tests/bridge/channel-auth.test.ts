@@ -23,25 +23,44 @@ const requestSecret = Buffer.from("task-seven-request-secret-32bytes", "utf8");
 
 class MemoryCredentials implements ChannelCredentialRepository {
   records: ChannelCredentialRecord[] = [];
+  reservations = new Map<string, { token: string; expiresAt: Date }>();
 
   async insert(record: ChannelCredentialRecord): Promise<void> {
     this.records.push({ ...record, credentialDigest: Buffer.from(record.credentialDigest) });
   }
 
-  async consume(input: {
+  async reserve(input: {
     credentialDigest: Uint8Array;
     serverId: string;
     environment: "development" | "test" | "production";
-    consumedAt: Date;
+    reservationToken: string;
+    reservedAt: Date;
+    reservationExpiresAt: Date;
   }): Promise<ChannelCredentialRecord | null> {
     const found = this.records.find((record) =>
       Buffer.from(record.credentialDigest).equals(Buffer.from(input.credentialDigest)) &&
       record.serverId === input.serverId && record.environment === input.environment &&
-      record.revokedAt === null && record.expiresAt > input.consumedAt,
+      record.revokedAt === null && record.expiresAt > input.reservedAt,
     );
     if (!found) return null;
-    found.revokedAt = input.consumedAt;
+    const current = this.reservations.get(found.id);
+    if (current && current.expiresAt > input.reservedAt) return null;
+    this.reservations.set(found.id, { token: input.reservationToken, expiresAt: input.reservationExpiresAt });
     return { ...found, credentialDigest: Buffer.from(found.credentialDigest) };
+  }
+
+  async commitReservation(input: { credentialId: string; reservationToken: string; consumedAt: Date }): Promise<boolean> {
+    const found = this.records.find((record) => record.id === input.credentialId && record.revokedAt === null);
+    if (!found || this.reservations.get(found.id)?.token !== input.reservationToken) return false;
+    found.revokedAt = input.consumedAt;
+    this.reservations.delete(found.id);
+    return true;
+  }
+
+  async releaseReservation(input: { credentialId: string; reservationToken: string }): Promise<void> {
+    if (this.reservations.get(input.credentialId)?.token === input.reservationToken) {
+      this.reservations.delete(input.credentialId);
+    }
   }
 }
 
@@ -178,6 +197,22 @@ describe("SkyMP channel credentials", () => {
     await expired.service.issue({ server: { id: serverId, environment: "test", capabilities: ["events"] } as never });
     expired.repository.records[0]!.expiresAt = now;
     await expect(expired.service.consume({ credential, serverId, environment: "test" }))
+      .rejects.toMatchObject({ code: "channel_denied" });
+  });
+
+  it("exclusively reserves, refunds, and then consumes one credential", async () => {
+    const setup = service();
+    await setup.service.issue({ server: { id: serverId, environment: "test", capabilities: ["events"] } as never });
+    const reserved = await setup.service.reserve({ credential, serverId, environment: "test" });
+    await expect(setup.service.reserve({ credential, serverId, environment: "test" }))
+      .rejects.toMatchObject({ code: "channel_denied" });
+    expect(setup.repository.records[0]?.revokedAt).toBeNull();
+
+    await reserved.release();
+    const retried = await setup.service.reserve({ credential, serverId, environment: "test" });
+    await expect(retried.commit()).resolves.toMatchObject({ serverId, scopes: ["events:read", "events:ack"] });
+    expect(setup.repository.records[0]?.revokedAt).toEqual(now);
+    await expect(setup.service.reserve({ credential, serverId, environment: "test" }))
       .rejects.toMatchObject({ code: "channel_denied" });
   });
 

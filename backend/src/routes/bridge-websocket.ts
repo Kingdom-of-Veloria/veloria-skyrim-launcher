@@ -70,7 +70,7 @@ function secure(request: FastifyRequest, mode: BridgeEnvironment): boolean {
 export interface BridgeEventRoutesOptions {
   mode: BridgeEnvironment;
   clock: BridgeClock;
-  credentials: Pick<BridgeChannelCredentialService, "consume">;
+  credentials: Pick<BridgeChannelCredentialService, "reserve">;
   acknowledgements: AcknowledgementService;
   replay: ReplayService;
   registry?: ActiveChannelRegistry;
@@ -89,6 +89,22 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           callback(false, 401, "channel_denied", { "Cache-Control": "no-store" });
           return;
         }
+        let aborted = info.req.socket.destroyed;
+        let accepted = false;
+        let identity: UpgradeIdentity | undefined;
+        const releaseBeforeAccept = () => {
+          if (accepted) return;
+          aborted = true;
+          if (identity) {
+            pendingUpgrades.delete(info.req);
+            identity.lease.close();
+            void identity.credentialReservation.release().catch(() => {});
+          }
+        };
+        info.req.once("aborted", releaseBeforeAccept);
+        info.req.socket.once("end", releaseBeforeAccept);
+        info.req.socket.once("close", releaseBeforeAccept);
+        info.req.socket.once("error", releaseBeforeAccept);
         void authorizeChannelUpgrade({
           authorization,
           requestTarget: info.req.url ?? "",
@@ -96,32 +112,33 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           environment: options.mode,
           credentials: options.credentials,
           registry,
-        }).then((identity) => {
-          if (info.req.socket.destroyed) {
+        }).then(async (authorized) => {
+          identity = authorized;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (aborted || info.req.socket.destroyed) {
             identity.lease.close();
+            await identity.credentialReservation.release();
             callback(false, 400, "upgrade_aborted", { "Cache-Control": "no-store" });
             return;
           }
-          let accepted = false;
-          const releaseBeforeAccept = () => {
-            if (!accepted) {
-              pendingUpgrades.delete(info.req);
-              identity.lease.close();
-            }
-          };
-          info.req.socket.once("close", releaseBeforeAccept);
-          info.req.socket.once("error", releaseBeforeAccept);
+          const pendingIdentity = identity;
           pendingUpgrades.set(info.req, {
             accept: () => {
               accepted = true;
+              info.req.off("aborted", releaseBeforeAccept);
+              info.req.socket.off("end", releaseBeforeAccept);
               info.req.socket.off("close", releaseBeforeAccept);
               info.req.socket.off("error", releaseBeforeAccept);
               pendingUpgrades.delete(info.req);
-              return identity;
+              return pendingIdentity;
             },
           });
           callback(true);
         }).catch((error) => {
+          info.req.off("aborted", releaseBeforeAccept);
+          info.req.socket.off("end", releaseBeforeAccept);
+          info.req.socket.off("close", releaseBeforeAccept);
+          info.req.socket.off("error", releaseBeforeAccept);
           const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
           callback(false, code === "channel_limit_reached" ? 429 : 401,
             code === "channel_limit_reached" ? "channel_limit_reached" : "channel_denied",
@@ -222,7 +239,10 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
             await session.receive(message);
           });
         });
-        void operations.enqueue(() => session.resume());
+        void operations.enqueue(async () => {
+          await identity.credentialReservation.commit();
+          await session.resume();
+        });
       },
     );
   });
