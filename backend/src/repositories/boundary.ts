@@ -65,6 +65,11 @@ export function tokenDigest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
 
+export function requiredTokenDigest(value: Uint8Array): Buffer {
+  if (!(value instanceof Uint8Array) || value.byteLength !== 32) return invalidRepositoryValue();
+  return Buffer.from(value);
+}
+
 export function normalizedIdentityBytes(value: string): Buffer {
   if (typeof value !== "string") return invalidRepositoryValue();
   const bytes = Buffer.from(value, "utf8");

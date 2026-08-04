@@ -31,6 +31,8 @@ import { createAuthenticate } from "./services/authenticate.js";
 import { WebSessionService } from "./services/web-sessions.js";
 import { registerWebSecurity } from "./plugins/web-security.js";
 import { registerWebAuthRoutes } from "./routes/web-auth.js";
+import { LauncherSessionService } from "./services/launcher-sessions.js";
+import { registerLauncherAuthRoutes } from "./routes/launcher-auth.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -79,6 +81,14 @@ export interface BuildAppOptions {
     csrfKey: Uint8Array;
     websiteOrigins: readonly string[];
     sessionLifetimeSeconds: number;
+  };
+  launcherAuth?: {
+    accounts: AccountRepository;
+    sessions: SessionRepository;
+    accessDigestKey: Uint8Array;
+    refreshDigestKey: Uint8Array;
+    accessLifetimeSeconds: number;
+    refreshLifetimeSeconds: number;
   };
 }
 
@@ -212,6 +222,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.mode === "production" && options.accountApi && !options.webAuth) {
     throw new Error("web_auth_dependencies_required");
   }
+  if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.launcherAuth) {
+    throw new Error("launcher_auth_dependencies_required");
+  }
   let webSessionService: WebSessionService | undefined;
   let authenticate;
   if (options.webAuth) {
@@ -231,6 +244,29 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     } catch {
       await productionRedis?.close().catch(() => {});
       throw new Error("web_auth_dependencies_required");
+    }
+  }
+  let launcherSessionService: LauncherSessionService | undefined;
+  let launcherAuthenticate;
+  if (options.launcherAuth) {
+    try {
+      launcherAuthenticate = await createAuthenticate({
+        accounts: options.launcherAuth.accounts,
+        passwordService,
+        random: dependencies.random,
+      });
+      launcherSessionService = new LauncherSessionService({
+        sessions: options.launcherAuth.sessions,
+        clock: dependencies.clock,
+        random: dependencies.random,
+        accessDigestKey: options.launcherAuth.accessDigestKey,
+        refreshDigestKey: options.launcherAuth.refreshDigestKey,
+        accessLifetimeSeconds: options.launcherAuth.accessLifetimeSeconds,
+        refreshLifetimeSeconds: options.launcherAuth.refreshLifetimeSeconds,
+      });
+    } catch {
+      await productionRedis?.close().catch(() => {});
+      throw new Error("launcher_auth_dependencies_required");
     }
   }
 
@@ -301,6 +337,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         sessions: webSessionService,
         allowedOrigins,
         sessionLifetimeSeconds: options.webAuth.sessionLifetimeSeconds,
+      });
+    }
+    if (launcherAuthenticate && launcherSessionService) {
+      await registerLauncherAuthRoutes(app, {
+        authenticate: launcherAuthenticate,
+        sessions: launcherSessionService,
       });
     }
     await options.registerRoutes?.(app);

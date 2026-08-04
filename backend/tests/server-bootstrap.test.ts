@@ -34,11 +34,13 @@ function productionConfig() {
     ARGON2_TIME_COST: "2",
     ARGON2_PARALLELISM: "1",
     WEB_SESSION_TTL_SECONDS: "28800",
+    LAUNCHER_ACCESS_TTL_SECONDS: "900",
+    LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
   });
 }
 
 describe("production server bootstrap", () => {
-  it("binds all account dependencies and exposes every Task 4 and Task 5 route without production contact", async () => {
+  it("binds all account dependencies and exposes every Task 4 through Task 6 route without production contact", async () => {
     const config = productionConfig();
     const pool = { end: async () => {} } as Pool;
     const syntheticMailer = { sendVerification: async () => {} };
@@ -68,6 +70,14 @@ describe("production server bootstrap", () => {
           websiteOrigins: ["https://kingdomsofveloria.com"],
           sessionLifetimeSeconds: 28_800,
         }));
+        expect(options.launcherAuth).toEqual(expect.objectContaining({
+          accounts: expect.any(Object),
+          sessions: expect.any(Object),
+          accessDigestKey: expect.any(Uint8Array),
+          refreshDigestKey: expect.any(Uint8Array),
+          accessLifetimeSeconds: 900,
+          refreshLifetimeSeconds: 2_592_000,
+        }));
         expect(options.trustedProxyCidrs).toEqual(["10.0.0.0/8"]);
         return buildApp({
           mode: "test",
@@ -79,6 +89,7 @@ describe("production server bootstrap", () => {
             outboxDispatchIntervalMs: undefined,
           },
           webAuth: options.webAuth,
+          launcherAuth: options.launcherAuth,
         });
       },
     });
@@ -103,6 +114,13 @@ describe("production server bootstrap", () => {
     const session = await app.inject({ method: "GET", url: "/auth/web/session" });
     expect(session.statusCode).toBe(401);
     expect(session.json()).toEqual({ error: "authentication_required" });
+    const launcherRefresh = await app.inject({
+      method: "POST",
+      url: "/auth/launcher/refresh",
+      payload: {},
+    });
+    expect(launcherRefresh.statusCode).toBe(400);
+    expect(launcherRefresh.json()).toEqual({ error: "request_invalid" });
     await app.close();
   });
 

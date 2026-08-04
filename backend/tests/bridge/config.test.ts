@@ -29,6 +29,8 @@ function productionEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
     SKYMP_NONCE_TTL_SECONDS: "120",
     WEB_SESSION_TTL_SECONDS: "28800",
+    LAUNCHER_ACCESS_TTL_SECONDS: "900",
+    LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
     ...overrides,
   };
 }

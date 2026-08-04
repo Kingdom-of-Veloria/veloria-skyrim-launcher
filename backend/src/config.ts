@@ -18,6 +18,8 @@ export interface AppConfig {
   breachedPasswordApi: string;
   termsVersion: string;
   webSessionLifetimeSeconds: number;
+  launcherAccessLifetimeSeconds: number;
+  launcherRefreshLifetimeSeconds: number;
   trustedProxyCidrs: readonly string[];
   passwordHashing: Readonly<Argon2Parameters>;
   bridge: BridgeConfig;
@@ -79,6 +81,17 @@ function loadWebSessionLifetime(env: NodeJS.ProcessEnv, required: boolean): numb
     throw new Error("configuration_invalid");
   }
   return loadBoundedInteger(env.WEB_SESSION_TTL_SECONDS, 28_800, 300, 86_400);
+}
+
+function loadLauncherLifetime(
+  env: NodeJS.ProcessEnv,
+  key: "LAUNCHER_ACCESS_TTL_SECONDS" | "LAUNCHER_REFRESH_TTL_SECONDS",
+  fallback: number,
+  maximum: number,
+  required: boolean,
+): number {
+  if (required && !env[key]?.trim()) throw new Error("configuration_invalid");
+  return loadBoundedInteger(env[key], fallback, 1, maximum);
 }
 
 function loadPasswordHashing(env: NodeJS.ProcessEnv): Readonly<Argon2Parameters> {
@@ -275,6 +288,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       : (env.BREACHED_PASSWORD_API ?? ""),
     termsVersion: loadTermsVersion(env, isProduction),
     webSessionLifetimeSeconds: loadWebSessionLifetime(env, isProduction),
+    launcherAccessLifetimeSeconds: loadLauncherLifetime(
+      env, "LAUNCHER_ACCESS_TTL_SECONDS", 900, 900, isProduction,
+    ),
+    launcherRefreshLifetimeSeconds: loadLauncherLifetime(
+      env, "LAUNCHER_REFRESH_TTL_SECONDS", 2_592_000, 2_592_000, isProduction,
+    ),
     trustedProxyCidrs: loadTrustedProxyCidrs(env, isProduction),
     passwordHashing: loadPasswordHashing(env),
     bridge: loadBridgeConfig(env, isProduction),

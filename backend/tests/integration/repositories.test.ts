@@ -547,23 +547,24 @@ describe("session and ticket repositories", () => {
   it("rotates refresh tokens once and treats the concurrent second use as replay", async () => {
     const oldToken = "synthetic-refresh-old";
     const familyId = "01987056-0000-7000-8000-000000000412";
+    const currentAccount = await accounts.findForLogin({ kind: "email", value: "player@one.example" });
     await database.pool.execute(
       `INSERT INTO refresh_sessions (
-        id, refresh_digest, account_id, family_id, access_digest, access_expires_at,
-        expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, refresh_digest, account_id, family_id, auth_version, access_digest,
+        access_expires_at, expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         binaryUuid("01987056-0000-7000-8000-000000000411"), digest(oldToken), binaryUuid(accountId),
-        binaryUuid(familyId), digest("synthetic-access-old"), new Date("2026-08-03T04:00:00.000Z"),
+        binaryUuid(familyId), currentAccount!.authVersion.toString(), digest("synthetic-access-old"), new Date("2026-08-03T04:00:00.000Z"),
         new Date("2026-08-04T02:00:00.000Z"), createdAt, createdAt,
       ],
     );
     const rotation = {
-      refreshToken: oldToken,
+      refreshDigest: digest(oldToken),
       replacement: {
         id: "01987056-0000-7000-8000-000000000413",
-        refreshToken: "synthetic-refresh-new",
-        accessToken: "synthetic-access-new",
+        refreshDigest: digest("synthetic-refresh-new"),
+        accessDigest: digest("synthetic-access-new"),
         expiresAt: new Date("2026-08-04T02:05:00.000Z"),
         accessExpiresAt: new Date("2026-08-03T02:20:00.000Z"),
       },
@@ -575,13 +576,9 @@ describe("session and ticket repositories", () => {
     ]);
     expect(results.filter((result) => result === "replay")).toHaveLength(1);
     expect(results.filter((result) => typeof result === "object")).toEqual([
-      {
-        accountId,
-        refreshToken: "synthetic-refresh-new",
-        accessToken: "synthetic-access-new",
-        expiresAt: rotation.replacement.expiresAt,
-        accessExpiresAt: rotation.replacement.accessExpiresAt,
-      },
+      expect.objectContaining({
+        account: expect.objectContaining({ id: accountId, characterNameDisplay: "Veloria Hero" }),
+      }),
     ]);
     await expect(sessions.rotateRefresh(rotation)).resolves.toBe("replay");
     const [family] = await database.pool.query<RowDataPacket[]>(
@@ -590,8 +587,85 @@ describe("session and ticket repositories", () => {
     );
     expect(family).toHaveLength(2);
     expect(family.every((row) => row.revoked_at instanceof Date)).toBe(true);
-    await expect(sessions.rotateRefresh({ ...rotation, refreshToken: "unknown-refresh" }))
+    await expect(sessions.rotateRefresh({ ...rotation, refreshDigest: digest("unknown-refresh") }))
       .resolves.toBe("invalid");
+  });
+
+  it("rejects stale launcher issuance after the authentication revision advances", async () => {
+    const launcherAccountId = "01987056-0000-7000-8000-000000000416";
+    await withTransaction(database.pool, (transaction) => accounts.create({
+      id: launcherAccountId,
+      emailDisplay: "Launcher@Example.test",
+      emailNormalized: "launcher@example.test",
+      characterNameDisplay: "Launcher Hero",
+      characterNameNormalized: "launcher hero",
+      passwordHash: "$argon2id$synthetic-launcher",
+      state: "active",
+      gameReady: true,
+      termsVersion: "seven-edicts-v1",
+      termsAcceptedAt: createdAt,
+      createdAt,
+    }, transaction));
+    await accounts.markEmailVerified(binaryUuid(launcherAccountId), createdAt);
+    const input = {
+      id: "01987056-0000-7000-8000-000000000417",
+      familyId: "01987056-0000-7000-8000-000000000418",
+      accountId: launcherAccountId,
+      expectedAuthVersion: 1n,
+      refreshDigest: digest("synthetic-issued-refresh"),
+      accessDigest: digest("synthetic-issued-access"),
+      expiresAt: new Date("2026-09-02T02:00:00.000Z"),
+      accessExpiresAt: new Date("2026-08-03T02:15:00.000Z"),
+      createdAt,
+    };
+    await expect(sessions.createLauncherSession(input)).resolves.toBe(true);
+    await sessions.revokeAllForAccount(binaryUuid(launcherAccountId), new Date("2026-08-03T02:06:00.000Z"));
+    await expect(sessions.createLauncherSession({
+      ...input,
+      id: "01987056-0000-7000-8000-000000000419",
+      familyId: "01987056-0000-7000-8000-000000000421",
+      refreshDigest: digest("synthetic-stale-refresh"),
+      accessDigest: digest("synthetic-stale-access"),
+    })).resolves.toBe(false);
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT refresh_digest, access_digest, auth_version, revoked_at
+       FROM refresh_sessions WHERE account_id = ?`,
+      [binaryUuid(launcherAccountId)],
+    );
+    expect(rows).toEqual([{
+      refresh_digest: input.refreshDigest,
+      access_digest: input.accessDigest,
+      auth_version: "1",
+      revoked_at: new Date("2026-08-03T02:06:00.000Z"),
+    }]);
+  });
+
+  it("revokes a refresh family idempotently by digest without exposing existence", async () => {
+    const refreshDigest = digest("synthetic-logout-refresh");
+    const familyId = binaryUuid("01987056-0000-7000-8000-000000000415");
+    await database.pool.execute(
+      `INSERT INTO refresh_sessions (
+        id, refresh_digest, account_id, family_id, auth_version, access_digest,
+        access_expires_at, expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+      [
+        binaryUuid("01987056-0000-7000-8000-000000000414"), refreshDigest,
+        binaryUuid(accountId), familyId, digest("synthetic-logout-access"),
+        new Date("2026-08-03T04:00:00.000Z"), new Date("2026-08-04T02:00:00.000Z"),
+        createdAt, createdAt,
+      ],
+    );
+    await expect(sessions.revokeRefreshFamily(refreshDigest, new Date("2026-08-03T02:07:00.000Z")))
+      .resolves.toBeUndefined();
+    await expect(sessions.revokeRefreshFamily(refreshDigest, new Date("2026-08-03T02:08:00.000Z")))
+      .resolves.toBeUndefined();
+    await expect(sessions.revokeRefreshFamily(digest("unknown-logout"), new Date("2026-08-03T02:08:00.000Z")))
+      .resolves.toBeUndefined();
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT revoked_at FROM refresh_sessions WHERE family_id = ?",
+      [familyId],
+    );
+    expect(rows).toEqual([{ revoked_at: new Date("2026-08-03T02:07:00.000Z") }]);
   });
 
   it("consumes a game ticket exactly once under concurrency", async () => {

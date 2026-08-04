@@ -59,6 +59,7 @@ describe("unified account migrations", () => {
       { version: 4, name: "004_email_outbox.sql" },
       { version: 5, name: "005_verification_outbox_eligibility.sql" },
       { version: 6, name: "006_account_auth_version.sql" },
+      { version: 7, name: "007_refresh_session_auth_version.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -67,6 +68,16 @@ describe("unified account migrations", () => {
       WHERE table_schema = DATABASE() AND table_name = 'accounts' AND column_name = 'auth_version'
     `);
     expect(authVersionColumns).toEqual([{
+      column_type: "bigint(20) unsigned",
+      is_nullable: "NO",
+      column_default: "1",
+    }]);
+    const [refreshAuthVersionColumns] = await database.pool.query<RowDataPacket[]>(`
+      SELECT column_type, is_nullable, column_default
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name = 'refresh_sessions' AND column_name = 'auth_version'
+    `);
+    expect(refreshAuthVersionColumns).toEqual([{
       column_type: "bigint(20) unsigned",
       is_nullable: "NO",
       column_default: "1",
@@ -225,6 +236,7 @@ describe("unified account migrations", () => {
         { version: 4, name: "004_email_outbox.sql", checksum_length: 32 },
         { version: 5, name: "005_verification_outbox_eligibility.sql", checksum_length: 32 },
         { version: 6, name: "006_account_auth_version.sql", checksum_length: 32 },
+        { version: 7, name: "007_refresh_session_auth_version.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

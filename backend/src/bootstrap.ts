@@ -72,6 +72,8 @@ async function composeConfiguredApp(
     const mailer = (dependencies.createMailer ?? createSmtpMailer)(config.smtpUrl, config.smtpFrom);
     const breachedPasswordClient = (dependencies.createBreachedPasswordClient
       ?? createFetchBreachedPasswordClient)(config.breachedPasswordApi);
+    const accounts = new MySqlAccountRepository(pool);
+    const sessions = new MySqlSessionRepository(pool);
     return await dependencies.buildApp({
       mode: "production",
       passwordService,
@@ -87,11 +89,19 @@ async function composeConfiguredApp(
         termsVersion: config.termsVersion,
       },
       webAuth: {
-        accounts: new MySqlAccountRepository(pool),
-        sessions: new MySqlSessionRepository(pool),
+        accounts,
+        sessions,
         csrfKey: keys.webSessionCsrfKey,
         websiteOrigins: [config.websiteOrigin],
         sessionLifetimeSeconds: config.webSessionLifetimeSeconds,
+      },
+      launcherAuth: {
+        accounts,
+        sessions,
+        accessDigestKey: keys.launcherAccessDigestKey,
+        refreshDigestKey: keys.launcherRefreshDigestKey,
+        accessLifetimeSeconds: config.launcherAccessLifetimeSeconds,
+        refreshLifetimeSeconds: config.launcherRefreshLifetimeSeconds,
       },
       authoritativeSkyMpAuthentication: {
         databasePool: pool,

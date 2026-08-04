@@ -45,6 +45,10 @@ describe("backend boundary", () => {
     ["missing web-session lifetime", { WEB_SESSION_TTL_SECONDS: undefined }],
     ["short web-session lifetime", { WEB_SESSION_TTL_SECONDS: "299" }],
     ["long web-session lifetime", { WEB_SESSION_TTL_SECONDS: "86401" }],
+    ["missing launcher access lifetime", { LAUNCHER_ACCESS_TTL_SECONDS: undefined }],
+    ["long launcher access lifetime", { LAUNCHER_ACCESS_TTL_SECONDS: "901" }],
+    ["missing launcher refresh lifetime", { LAUNCHER_REFRESH_TTL_SECONDS: undefined }],
+    ["long launcher refresh lifetime", { LAUNCHER_REFRESH_TTL_SECONDS: "2592001" }],
   ])("rejects production configuration with %s", (_label, override) => {
     const valid = {
       NODE_ENV: "production",
@@ -66,6 +70,8 @@ describe("backend boundary", () => {
       SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
       SKYMP_NONCE_TTL_SECONDS: "120",
       WEB_SESSION_TTL_SECONDS: "28800",
+      LAUNCHER_ACCESS_TTL_SECONDS: "900",
+      LAUNCHER_REFRESH_TTL_SECONDS: "2592000",
       ...override,
     };
     expect(() => loadConfig(valid)).toThrow("configuration_invalid");

@@ -54,3 +54,19 @@ fn login_response_rejects_refresh_lifetimes_over_thirty_days() {
 
     assert_eq!(error.code(), AuthErrorCode::InvalidResponse);
 }
+
+#[test]
+fn login_response_rejects_access_lifetimes_over_fifteen_minutes() {
+    let now = Utc.with_ymd_and_hms(2026, 8, 3, 12, 0, 0).unwrap();
+    let response = br#"{
+      "accessToken":"access-secret",
+      "accessExpiresIn":901,
+      "refreshToken":"refresh-secret",
+      "refreshExpiresIn":2592000,
+      "account":{"username":"Dagmar","role":"owner","whitelisted":true,"approvedCharacter":true}
+    }"#;
+
+    let error = parse_login_response(response, now).unwrap_err();
+
+    assert_eq!(error.code(), AuthErrorCode::InvalidResponse);
+}
