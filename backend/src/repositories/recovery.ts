@@ -2,6 +2,7 @@ import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { withTransaction } from "../db/transaction.js";
 import type { NormalizedIdentity } from "./accounts.js";
 import type { EncryptedPendingEmail } from "../security/pending-email.js";
+import type { EncryptedRecoveryIdentity } from "../security/recovery-identity.js";
 import type { NewEmailOutbox } from "./email-outbox.js";
 import {
   dateValue,
@@ -19,6 +20,20 @@ export interface PasswordResetIssue {
   readonly expiresAt: Date;
   readonly createdAt: Date;
   readonly outbox: NewEmailOutbox;
+}
+
+export type PasswordRecoveryRequestIssue = PasswordResetIssue;
+
+export interface NewPasswordRecoveryRequest extends EncryptedRecoveryIdentity {
+  readonly id: string;
+  readonly availableAt: Date;
+  readonly createdAt: Date;
+}
+
+export interface ClaimedPasswordRecoveryRequest extends EncryptedRecoveryIdentity {
+  readonly id: string;
+  readonly leaseOwner: string;
+  readonly attemptCount: number;
 }
 
 export interface EmailChangeIssue {
@@ -46,6 +61,26 @@ export interface RecoveryAudit {
 }
 
 export interface RecoveryRepository {
+  enqueuePasswordRecoveryRequest(request: NewPasswordRecoveryRequest): Promise<void>;
+  claimPasswordRecoveryRequest(
+    leaseOwner: string,
+    now: Date,
+    leaseExpiresAt: Date,
+  ): Promise<ClaimedPasswordRecoveryRequest | null>;
+  completePasswordRecoveryRequest(
+    id: string,
+    leaseOwner: string,
+    identity: NormalizedIdentity,
+    completedAt: Date,
+    createIssue: (accountId: string, emailDisplay: string) => PasswordResetIssue,
+  ): Promise<"completed" | "stale">;
+  retryPasswordRecoveryRequest(
+    id: string,
+    leaseOwner: string,
+    errorCode: "processing_failed",
+    retryAt: Date,
+  ): Promise<void>;
+  deleteExpiredPasswordRecoveryRequests(before: Date, limit: number): Promise<number>;
   replacePasswordReset(
     identity: NormalizedIdentity,
     createIssue: (accountId: string, emailDisplay: string) => PasswordResetIssue,
@@ -89,6 +124,129 @@ function validHash(value: string): string {
 export class MySqlRecoveryRepository implements RecoveryRepository {
   constructor(private readonly pool: Pool) {}
 
+  async enqueuePasswordRecoveryRequest(request: NewPasswordRecoveryRequest): Promise<void> {
+    await repositoryOperation(async () => {
+      await this.pool.execute(
+        `INSERT INTO password_recovery_requests (
+          id, identity_nonce, identity_ciphertext, identity_auth_tag, available_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        [uuidBytes(request.id), encryptedBytes(request.nonce, 12), encryptedBytes(request.ciphertext),
+          encryptedBytes(request.tag, 16), dateValue(request.availableAt), dateValue(request.createdAt)],
+      );
+    });
+  }
+
+  async claimPasswordRecoveryRequest(
+    leaseOwner: string,
+    now: Date,
+    leaseExpiresAt: Date,
+  ): Promise<ClaimedPasswordRecoveryRequest | null> {
+    if (leaseExpiresAt.getTime() <= now.getTime()) return invalidRepositoryValue();
+    return repositoryOperation(() => withTransaction(this.pool, async (tx) => {
+      const [rows] = await tx.execute<RowDataPacket[]>(
+        `SELECT id, identity_nonce, identity_ciphertext, identity_auth_tag, attempt_count
+         FROM password_recovery_requests
+         WHERE available_at <= ? AND (
+           status = 'pending' OR (status = 'leased' AND lease_expires_at <= ?)
+         ) ORDER BY available_at, created_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        [dateValue(now), now],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      const [result] = await tx.execute<ResultSetHeader>(
+        `UPDATE password_recovery_requests
+         SET status = 'leased', lease_owner = ?, lease_expires_at = ?, attempt_count = attempt_count + 1
+         WHERE id = ?`,
+        [uuidBytes(leaseOwner), dateValue(leaseExpiresAt), row.id],
+      );
+      if (result.affectedRows !== 1) return invalidRepositoryValue();
+      return {
+        id: uuidValue(row.id), leaseOwner, attemptCount: Number(row.attempt_count) + 1,
+        nonce: encryptedBytes(row.identity_nonce, 12),
+        ciphertext: encryptedBytes(row.identity_ciphertext),
+        tag: encryptedBytes(row.identity_auth_tag, 16),
+      };
+    }));
+  }
+
+  async completePasswordRecoveryRequest(
+    id: string,
+    leaseOwner: string,
+    identity: NormalizedIdentity,
+    completedAt: Date,
+    createIssue: (accountId: string, emailDisplay: string) => PasswordResetIssue,
+  ): Promise<"completed" | "stale"> {
+    return repositoryOperation(() => withTransaction(this.pool, async (tx) => {
+      const [requests] = await tx.execute<RowDataPacket[]>(
+        `SELECT status, lease_owner, lease_expires_at FROM password_recovery_requests
+         WHERE id = ? FOR UPDATE`, [uuidBytes(id)],
+      );
+      const request = requests[0];
+      if (!request || request.status !== "leased" || !(request.lease_owner instanceof Uint8Array)
+        || !Buffer.from(request.lease_owner).equals(uuidBytes(leaseOwner))
+        || !(request.lease_expires_at instanceof Date)
+        || request.lease_expires_at.getTime() <= completedAt.getTime()) return "stale";
+
+      const column = identity.kind === "email" ? "email_normalized" : "character_name_normalized";
+      const [matches] = await tx.execute<RowDataPacket[]>(
+        `SELECT id FROM accounts WHERE ${column} = ? LIMIT 1`,
+        [normalizedIdentityBytes(identity.value)],
+      );
+      const match = matches[0];
+      if (match) {
+        const [accounts] = await tx.execute<RowDataPacket[]>(
+          `SELECT id, email_display, email_verified_at, state, ${column} AS requested_identity
+           FROM accounts WHERE id = ? FOR UPDATE`, [match.id],
+        );
+        const account = accounts[0];
+        if (account && account.state === "active" && account.email_verified_at instanceof Date
+          && typeof account.email_display === "string"
+          && account.requested_identity instanceof Uint8Array
+          && Buffer.from(account.requested_identity).equals(normalizedIdentityBytes(identity.value))) {
+          await issuePasswordReset(tx, account, createIssue);
+        }
+      }
+      await tx.execute(
+        `UPDATE password_recovery_requests
+         SET status = 'completed', completed_at = ?, lease_owner = NULL, lease_expires_at = NULL
+         WHERE id = ?`, [completedAt, uuidBytes(id)],
+      );
+      return "completed";
+    }));
+  }
+
+  async retryPasswordRecoveryRequest(
+    id: string,
+    leaseOwner: string,
+    errorCode: "processing_failed",
+    retryAt: Date,
+  ): Promise<void> {
+    if (errorCode !== "processing_failed") return invalidRepositoryValue();
+    await repositoryOperation(async () => {
+      await this.pool.execute(
+        `UPDATE password_recovery_requests
+         SET status = IF(attempt_count >= 10, 'dead', 'pending'), available_at = ?,
+             completed_at = IF(attempt_count >= 10, ?, completed_at), last_error_code = ?,
+             lease_owner = NULL, lease_expires_at = NULL
+         WHERE id = ? AND status = 'leased' AND lease_owner = ?`,
+        [dateValue(retryAt), retryAt, errorCode, uuidBytes(id), uuidBytes(leaseOwner)],
+      );
+    });
+  }
+
+  async deleteExpiredPasswordRecoveryRequests(before: Date, limit: number): Promise<number> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return invalidRepositoryValue();
+    return repositoryOperation(async () => {
+      const [result] = await this.pool.execute<ResultSetHeader>(
+        `DELETE FROM password_recovery_requests
+         WHERE status IN ('completed', 'dead') AND completed_at < ?
+         ORDER BY completed_at LIMIT ${limit}`,
+        [dateValue(before)],
+      );
+      return result.affectedRows;
+    });
+  }
+
   async replacePasswordReset(
     identity: NormalizedIdentity,
     createIssue: (accountId: string, emailDisplay: string) => PasswordResetIssue,
@@ -103,34 +261,7 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
       const account = accounts[0];
       if (!account || account.state !== "active" || !(account.email_verified_at instanceof Date)
         || typeof account.email_display !== "string") return "ineligible";
-      const issue = createIssue(uuidValue(account.id), account.email_display);
-      const [irreversible] = await tx.execute<RowDataPacket[]>(
-        `SELECT o.id FROM email_outbox o JOIN password_resets r ON r.id = o.id
-         WHERE r.account_id = ? AND r.consumed_at IS NULL AND r.expires_at > ?
-           AND o.mail_kind = 'password_reset' AND o.status IN ('sending', 'uncertain')
-         LIMIT 1 FOR UPDATE`,
-        [account.id, issue.createdAt],
-      );
-      if (irreversible.length > 0) return "ineligible";
-      await tx.execute(
-        `UPDATE email_outbox o JOIN password_resets r ON r.id = o.id
-         SET o.status = 'canceled', o.canceled_at = ?, o.last_error_code = 'reset_superseded',
-             o.lease_owner = NULL, o.lease_expires_at = NULL
-         WHERE r.account_id = ? AND r.consumed_at IS NULL
-           AND o.status IN ('pending', 'leased')`,
-        [issue.createdAt, account.id],
-      );
-      await tx.execute(
-        "UPDATE password_resets SET consumed_at = ? WHERE account_id = ? AND consumed_at IS NULL",
-        [issue.createdAt, account.id],
-      );
-      await tx.execute(
-        `INSERT INTO password_resets (id, token_digest, account_id, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        [uuidBytes(issue.id), digestBytes(issue.tokenDigest), account.id, issue.expiresAt, issue.createdAt],
-      );
-      await insertOutbox(tx, { ...issue.outbox, kind: "password_reset", accountId: uuidValue(account.id) });
-      return "queued";
+      return await issuePasswordReset(tx, account, createIssue) ? "queued" : "ineligible";
     }));
   }
 
@@ -298,6 +429,7 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
         await invalidateEmailChanges(tx, accountId, consumedAt, "email_change_unavailable");
         return "email_unavailable";
       }
+      await invalidatePasswordResets(tx, accountId, consumedAt);
       let result: ResultSetHeader;
       try {
         [result] = await tx.execute<ResultSetHeader>(
@@ -331,6 +463,41 @@ export class MySqlRecoveryRepository implements RecoveryRepository {
   }
 }
 
+async function issuePasswordReset(
+  tx: import("mysql2/promise").PoolConnection,
+  account: RowDataPacket,
+  createIssue: (accountId: string, emailDisplay: string) => PasswordResetIssue,
+): Promise<boolean> {
+  const issue = createIssue(uuidValue(account.id), account.email_display);
+  const [irreversible] = await tx.execute<RowDataPacket[]>(
+    `SELECT o.id FROM email_outbox o JOIN password_resets r ON r.id = o.id
+     WHERE r.account_id = ? AND r.consumed_at IS NULL AND r.expires_at > ?
+       AND o.mail_kind = 'password_reset' AND o.status IN ('sending', 'uncertain')
+     LIMIT 1 FOR UPDATE`,
+    [account.id, issue.createdAt],
+  );
+  if (irreversible.length > 0) return false;
+  await tx.execute(
+    `UPDATE email_outbox o JOIN password_resets r ON r.id = o.id
+     SET o.status = 'canceled', o.canceled_at = ?, o.last_error_code = 'reset_superseded',
+         o.lease_owner = NULL, o.lease_expires_at = NULL
+     WHERE r.account_id = ? AND r.consumed_at IS NULL
+       AND o.status IN ('pending', 'leased')`,
+    [issue.createdAt, account.id],
+  );
+  await tx.execute(
+    "UPDATE password_resets SET consumed_at = ? WHERE account_id = ? AND consumed_at IS NULL",
+    [issue.createdAt, account.id],
+  );
+  await tx.execute(
+    `INSERT INTO password_resets (id, token_digest, account_id, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [uuidBytes(issue.id), digestBytes(issue.tokenDigest), account.id, issue.expiresAt, issue.createdAt],
+  );
+  await insertOutbox(tx, { ...issue.outbox, kind: "password_reset", accountId: uuidValue(account.id) });
+  return true;
+}
+
 async function revokeAll(tx: import("mysql2/promise").PoolConnection, accountId: Uint8Array, now: Date) {
   await tx.execute<ResultSetHeader>(
     "UPDATE web_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE account_id = ?",
@@ -339,6 +506,24 @@ async function revokeAll(tx: import("mysql2/promise").PoolConnection, accountId:
   await tx.execute(
     "UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, ?), updated_at = ? WHERE account_id = ?",
     [now, now, accountId],
+  );
+}
+
+async function invalidatePasswordResets(
+  tx: import("mysql2/promise").PoolConnection,
+  accountId: Uint8Array,
+  now: Date,
+) {
+  await tx.execute(
+    `UPDATE email_outbox o JOIN password_resets r ON r.id = o.id
+     SET o.status = 'canceled', o.canceled_at = ?, o.last_error_code = 'email_changed',
+         o.lease_owner = NULL, o.lease_expires_at = NULL
+     WHERE r.account_id = ? AND o.status IN ('pending', 'leased')`,
+    [now, accountId],
+  );
+  await tx.execute(
+    "UPDATE password_resets SET consumed_at = ? WHERE account_id = ? AND consumed_at IS NULL",
+    [now, accountId],
   );
 }
 

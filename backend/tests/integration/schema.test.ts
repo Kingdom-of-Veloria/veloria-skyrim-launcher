@@ -48,6 +48,7 @@ describe("unified account migrations", () => {
       "skymp_servers",
       "email_outbox",
       "email_changes",
+      "password_recovery_requests",
     ]));
 
     const [migrations] = await database.pool.query<RowDataPacket[]>(
@@ -62,6 +63,7 @@ describe("unified account migrations", () => {
       { version: 6, name: "006_account_auth_version.sql" },
       { version: 7, name: "007_refresh_session_auth_version.sql" },
       { version: 8, name: "008_account_recovery.sql" },
+      { version: 9, name: "009_password_recovery_requests.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -157,6 +159,8 @@ describe("unified account migrations", () => {
       "email_outbox.id", "email_outbox.account_id", "email_outbox.lease_owner",
       "email_verifications.id", "email_verifications.account_id",
       "password_resets.id", "password_resets.account_id",
+      "password_recovery_requests.id", "password_recovery_requests.identity_auth_tag",
+      "password_recovery_requests.lease_owner",
       "web_sessions.id", "web_sessions.account_id",
       "refresh_sessions.id", "refresh_sessions.account_id", "refresh_sessions.family_id", "refresh_sessions.replaced_by_id",
       "game_tickets.id", "game_tickets.account_id", "game_tickets.consumed_by_server_id",
@@ -241,6 +245,7 @@ describe("unified account migrations", () => {
         { version: 6, name: "006_account_auth_version.sql", checksum_length: 32 },
         { version: 7, name: "007_refresh_session_auth_version.sql", checksum_length: 32 },
         { version: 8, name: "008_account_recovery.sql", checksum_length: 32 },
+        { version: 9, name: "009_password_recovery_requests.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

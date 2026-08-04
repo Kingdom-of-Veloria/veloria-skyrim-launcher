@@ -1,9 +1,38 @@
 import { describe, expect, it } from "vitest";
 import { decryptTransactionalMail } from "../src/mail/outbox.js";
 import { decryptPendingEmail } from "../src/security/pending-email.js";
-import { currentPassword, keys, login, origin, recoveryApp } from "./helpers/recovery.js";
+import { accountId, currentPassword, digest, keys, login, now, origin, recoveryApp } from "./helpers/recovery.js";
 
 describe("account email change", () => {
+  it("invalidates every outstanding reset when the email changes", async () => {
+    const { app, repository } = await recoveryApp();
+    const resetToken = "R".repeat(43);
+    await repository.replacePasswordReset({ kind: "email", value: "player@example.com" }, (id, email) => ({
+      id: "01987056-0000-7000-8000-000000000799", tokenDigest: digest(resetToken),
+      expiresAt: new Date(now.getTime() + 1_800_000), createdAt: now,
+      outbox: { id: "01987056-0000-7000-8000-000000000799", kind: "password_reset", accountId: id,
+        dedupeKey: digest("reset-dedupe"), nonce: Buffer.alloc(12), ciphertext: Buffer.alloc(1),
+        tag: Buffer.alloc(16), availableAt: now, createdAt: now },
+    }));
+    const changeToken = "E".repeat(43);
+    repository.emailIssues.push({ id: "01987056-0000-7000-8000-000000000798", accountId,
+      expectedAuthVersion: 1n, sessionToken: "S".repeat(43), normalizedEmail: "new@example.com",
+      emailDigest: digest("new@example.com"), encryptedEmail: { nonce: Buffer.alloc(12), ciphertext: Buffer.alloc(1), tag: Buffer.alloc(16) },
+      tokenDigest: digest(changeToken), expiresAt: new Date(now.getTime() + 1_800_000), createdAt: now,
+      outbox: { id: "01987056-0000-7000-8000-000000000798", kind: "email_change", accountId,
+        dedupeKey: digest("change-dedupe"), nonce: Buffer.alloc(12), ciphertext: Buffer.alloc(1),
+        tag: Buffer.alloc(16), availableAt: now, createdAt: now },
+    });
+    await expect(repository.consumeEmailChange(accountId, "S".repeat(43), digest(changeToken),
+      "New@example.com", "new@example.com", now, { id: "01987056-0000-7000-8000-000000000797",
+        correlationId: "01987056-0000-7000-8000-000000000796", sourceHash: digest("source") }))
+      .resolves.toBe("changed");
+    await expect(repository.consumePasswordReset(digest(resetToken), "$argon2id$new", now,
+      { id: "01987056-0000-7000-8000-000000000795",
+        correlationId: "01987056-0000-7000-8000-000000000794", sourceHash: digest("source") }))
+      .resolves.toBe(false);
+    await app.close();
+  });
   it("scopes the website session cookie to every authenticated account route", async () => {
     const { app } = await recoveryApp();
     const response = await app.inject({

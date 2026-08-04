@@ -111,6 +111,7 @@ async function composeConfiguredApp(
         resetDigestKey: keys.passwordResetDigestKey,
         emailChangeDigestKey: keys.emailChangeDigestKey,
         emailChangeEncryptionKey: keys.emailChangeEncryptionKey,
+        recoveryRequestEncryptionKey: keys.recoveryRequestEncryptionKey,
         outboxEncryptionKey: keys.outboxEncryptionKey,
         rateLimitKey: keys.rateLimitKey,
       },

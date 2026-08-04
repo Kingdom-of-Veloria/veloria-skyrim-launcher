@@ -4,7 +4,8 @@ import type {
   AccountRepository, AccountWithPassword, NewAccount, NormalizedIdentity, PublicAccount,
 } from "../../src/repositories/accounts.js";
 import type {
-  EmailChangeIssue, PasswordResetIssue, PendingEmailChange, RecoveryAudit, RecoveryRepository,
+  ClaimedPasswordRecoveryRequest, EmailChangeIssue, NewPasswordRecoveryRequest,
+  PasswordResetIssue, PendingEmailChange, RecoveryAudit, RecoveryRepository,
 } from "../../src/repositories/recovery.js";
 import type { SessionRepository } from "../../src/repositories/sessions.js";
 import type { PasswordService } from "../../src/security/passwords.js";
@@ -12,6 +13,7 @@ import type { RegistrationRateLimitInput, RegistrationRateLimiter } from "../../
 import type { BreachedPasswordClient, BreachedPasswordRequest } from "../../src/security/breached-passwords.js";
 import { buildApp } from "../../src/app.js";
 import { deriveAccountSecurityKeys } from "../../src/security/account-keys.js";
+import { PasswordRecoveryRequestDispatcher } from "../../src/services/recovery-requests.js";
 
 export const now = new Date("2026-08-03T12:00:00.000Z");
 export const origin = "https://kingdomsofveloria.com";
@@ -65,6 +67,8 @@ export class TestSessions implements SessionRepository {
 }
 
 export class TestRecoveryRepository implements RecoveryRepository {
+  requestEnqueues: NewPasswordRecoveryRequest[] = [];
+  readonly #requestLeases = new Map<string, string>();
   resetIssues: PasswordResetIssue[] = [];
   emailIssues: EmailChangeIssue[] = [];
   resetPasswordHash?: string;
@@ -74,6 +78,28 @@ export class TestRecoveryRepository implements RecoveryRepository {
   authVersion = 1n;
   globallyRevoked = false;
   collide = false;
+
+  async enqueuePasswordRecoveryRequest(request: NewPasswordRecoveryRequest) {
+    this.requestEnqueues.push(structuredClone(request));
+  }
+  async claimPasswordRecoveryRequest(owner: string): Promise<ClaimedPasswordRecoveryRequest | null> {
+    const request = this.requestEnqueues.find((value) => !this.#requestLeases.has(value.id));
+    if (!request) return null;
+    this.#requestLeases.set(request.id, owner);
+    return { ...structuredClone(request), leaseOwner: owner, attemptCount: 1 };
+  }
+  async completePasswordRecoveryRequest(id: string, owner: string, identity: NormalizedIdentity, _at: Date,
+    create: (accountId: string, emailDisplay: string) => PasswordResetIssue) {
+    if (this.#requestLeases.get(id) !== owner) return "stale" as const;
+    await this.replacePasswordReset(identity, create);
+    this.requestEnqueues = this.requestEnqueues.filter((value) => value.id !== id);
+    this.#requestLeases.delete(id);
+    return "completed" as const;
+  }
+  async retryPasswordRecoveryRequest(id: string, owner: string) {
+    if (this.#requestLeases.get(id) === owner) this.#requestLeases.delete(id);
+  }
+  async deleteExpiredPasswordRecoveryRequests() { return 0; }
 
   async replacePasswordReset(identity: NormalizedIdentity, create: (id: string, email: string) => PasswordResetIssue) {
     if ((identity.kind === "email" && identity.value !== "player@example.com")
@@ -108,6 +134,7 @@ export class TestRecoveryRepository implements RecoveryRepository {
       && value.accountId === id && Buffer.from(value.tokenDigest).equals(Buffer.from(candidate)));
     if (!issue) return "invalid" as const;
     this.emailIssues.forEach((value) => { (value as EmailChangeIssue & { consumed?: boolean }).consumed = true; });
+    this.resetIssues.forEach((value) => { (value as PasswordResetIssue & { consumed?: boolean }).consumed = true; });
     this.emailDisplay = display; this.emailAudit = structuredClone(audit);
     this.authVersion += 1n; this.globallyRevoked = true;
     return "changed" as const;
@@ -140,21 +167,27 @@ export async function recoveryApp(options: { repository?: TestRecoveryRepository
   const sessions = new TestSessions(account);
   const limiter = new TestLimiter();
   let byte = 20; let uuid = 700;
+  const random = {
+    bytes(length: number) { byte += 1; return Buffer.alloc(length, byte); },
+    uuidV7() { uuid += 1; return `01987056-0000-7000-8000-${String(uuid).padStart(12, "0")}`; },
+  };
   const app = await buildApp({
     mode: "test", passwordService: passwords,
-    dependencies: { clock: { now: () => now }, random: {
-      bytes(length) { byte += 1; return Buffer.alloc(length, byte); },
-      uuidV7() { uuid += 1; return `01987056-0000-7000-8000-${String(uuid).padStart(12, "0")}`; },
-    } },
+    dependencies: { clock: { now: () => now }, random },
     webAuth: { accounts, sessions, csrfKey: keys.webSessionCsrfKey, websiteOrigins: [origin], sessionLifetimeSeconds: 3600 },
     recoveryApi: {
       repository, accounts, breachedPasswordClient: options.breach ?? safeBreachClient(), rateLimiter: limiter,
       resetDigestKey: keys.passwordResetDigestKey, emailChangeDigestKey: keys.emailChangeDigestKey,
-      emailChangeEncryptionKey: keys.emailChangeEncryptionKey, outboxEncryptionKey: keys.outboxEncryptionKey,
+      emailChangeEncryptionKey: keys.emailChangeEncryptionKey,
+      recoveryRequestEncryptionKey: keys.recoveryRequestEncryptionKey,
+      outboxEncryptionKey: keys.outboxEncryptionKey,
       rateLimitKey: keys.rateLimitKey,
     },
   });
-  return { app, repository, accounts, sessions, limiter };
+  const requestDispatcher = new PasswordRecoveryRequestDispatcher({ repository,
+    identityEncryptionKey: keys.recoveryRequestEncryptionKey, resetDigestKey: keys.passwordResetDigestKey,
+    outboxEncryptionKey: keys.outboxEncryptionKey, clock: { now: () => now }, random });
+  return { app, repository, accounts, sessions, limiter, requestDispatcher };
 }
 
 export async function login(app: Awaited<ReturnType<typeof buildApp>>) {

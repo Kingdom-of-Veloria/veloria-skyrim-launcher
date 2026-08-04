@@ -5,6 +5,7 @@ export interface AccountSecurityKeys {
   readonly passwordResetDigestKey: Buffer;
   readonly emailChangeDigestKey: Buffer;
   readonly emailChangeEncryptionKey: Buffer;
+  readonly recoveryRequestEncryptionKey: Buffer;
   readonly outboxEncryptionKey: Buffer;
   readonly rateLimitKey: Buffer;
   readonly webSessionCsrfKey: Buffer;
@@ -34,6 +35,7 @@ export function deriveAccountSecurityKeys(tokenPepper: string): AccountSecurityK
       passwordResetDigestKey: derive(pepper, "password-reset-digest"),
       emailChangeDigestKey: derive(pepper, "email-change-digest"),
       emailChangeEncryptionKey: derive(pepper, "email-change-encryption"),
+      recoveryRequestEncryptionKey: derive(pepper, "password-recovery-request-encryption"),
       outboxEncryptionKey: derive(pepper, "email-outbox-encryption"),
       rateLimitKey: derive(pepper, "registration-rate-limit"),
       webSessionCsrfKey: derive(pepper, "web-session-csrf"),

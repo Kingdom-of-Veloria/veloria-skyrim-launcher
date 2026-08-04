@@ -85,6 +85,7 @@ describe("production server bootstrap", () => {
           resetDigestKey: expect.any(Uint8Array),
           emailChangeDigestKey: expect.any(Uint8Array),
           emailChangeEncryptionKey: expect.any(Uint8Array),
+          recoveryRequestEncryptionKey: expect.any(Uint8Array),
           outboxEncryptionKey: expect.any(Uint8Array),
           rateLimitKey: expect.any(Uint8Array),
         }));

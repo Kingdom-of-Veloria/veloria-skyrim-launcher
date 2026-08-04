@@ -37,6 +37,10 @@ import type { RecoveryRepository } from "./repositories/recovery.js";
 import { RecoveryService } from "./services/recovery.js";
 import { registerRecoveryRoutes } from "./routes/recovery.js";
 import { registerAccountEmailRoutes } from "./routes/account-email.js";
+import {
+  PasswordRecoveryRequestDispatcher,
+  PasswordRecoveryRequestWorker,
+} from "./services/recovery-requests.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -102,8 +106,10 @@ export interface BuildAppOptions {
     resetDigestKey: Uint8Array;
     emailChangeDigestKey: Uint8Array;
     emailChangeEncryptionKey: Uint8Array;
+    recoveryRequestEncryptionKey: Uint8Array;
     outboxEncryptionKey: Uint8Array;
     rateLimitKey: Uint8Array;
+    requestDispatchIntervalMs?: number;
   };
 }
 
@@ -386,6 +392,25 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     if (recoveryService && allowedOrigins) {
       await registerRecoveryRoutes(app, recoveryService);
       await registerAccountEmailRoutes(app, { service: recoveryService, allowedOrigins });
+      const recoveryApi = options.recoveryApi!;
+      const intervalMs = recoveryApi.requestDispatchIntervalMs
+        ?? (options.mode === "production" ? 5_000 : undefined);
+      if (intervalMs !== undefined) {
+        if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 60_000) {
+          throw new Error("recovery_dependencies_required");
+        }
+        const dispatcher = new PasswordRecoveryRequestDispatcher({
+          repository: recoveryApi.repository,
+          identityEncryptionKey: recoveryApi.recoveryRequestEncryptionKey,
+          resetDigestKey: recoveryApi.resetDigestKey,
+          outboxEncryptionKey: recoveryApi.outboxEncryptionKey,
+          clock: dependencies.clock,
+          random: dependencies.random,
+        });
+        const worker = new PasswordRecoveryRequestWorker({ dispatcher, intervalMs });
+        worker.start();
+        app.addHook("onClose", async () => { await worker.stop(); });
+      }
     }
     await options.registerRoutes?.(app);
     await app.ready();

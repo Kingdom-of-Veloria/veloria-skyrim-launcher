@@ -20,6 +20,7 @@ describe("account security keys", () => {
     expect(keys.passwordResetDigestKey).toHaveLength(32);
     expect(keys.emailChangeDigestKey).toHaveLength(32);
     expect(keys.emailChangeEncryptionKey).toHaveLength(32);
+    expect(keys.recoveryRequestEncryptionKey).toHaveLength(32);
     expect(keys.outboxEncryptionKey).toHaveLength(32);
     expect(keys.rateLimitKey).toHaveLength(32);
     expect(keys.webSessionCsrfKey).toHaveLength(32);
@@ -30,12 +31,13 @@ describe("account security keys", () => {
       keys.passwordResetDigestKey.toString("hex"),
       keys.emailChangeDigestKey.toString("hex"),
       keys.emailChangeEncryptionKey.toString("hex"),
+      keys.recoveryRequestEncryptionKey.toString("hex"),
       keys.outboxEncryptionKey.toString("hex"),
       keys.rateLimitKey.toString("hex"),
       keys.webSessionCsrfKey.toString("hex"),
       keys.launcherAccessDigestKey.toString("hex"),
       keys.launcherRefreshDigestKey.toString("hex"),
-    ])).toHaveProperty("size", 9);
+    ])).toHaveProperty("size", 10);
   });
 
   it("separates password-reset and email-change token domains", () => {

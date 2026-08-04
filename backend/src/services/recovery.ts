@@ -13,14 +13,13 @@ import {
 import type { BreachedPasswordClient } from "../security/breached-passwords.js";
 import { checkBreachedPassword } from "../security/breached-passwords.js";
 import { decryptPendingEmail, encryptPendingEmail } from "../security/pending-email.js";
+import { encryptRecoveryIdentity } from "../security/recovery-identity.js";
 import type { PasswordService } from "../security/passwords.js";
 import type { RegistrationRateLimiter, RegistrationRateLimitRoute } from "./registration.js";
 import { WebSessionError, type WebSessionService } from "./web-sessions.js";
 
 const credentialPattern = /^[A-Za-z0-9_-]{43}$/u;
-const resetLifetimeMs = 30 * 60 * 1_000;
 const emailChangeLifetimeMs = 30 * 60 * 1_000;
-const resetLink = "https://kingdomsofveloria.com/account/password/reset?token=";
 const emailChangeLink = "https://kingdomsofveloria.com/account/email/verify?token=";
 
 export type RecoveryErrorCode =
@@ -54,6 +53,7 @@ export interface RecoveryDependencies {
   readonly resetDigestKey: Uint8Array;
   readonly emailChangeDigestKey: Uint8Array;
   readonly emailChangeEncryptionKey: Uint8Array;
+  readonly recoveryRequestEncryptionKey: Uint8Array;
   readonly outboxEncryptionKey: Uint8Array;
   readonly rateLimitKey: Uint8Array;
   readonly clock: BridgeClock;
@@ -75,7 +75,8 @@ export class RecoveryService {
 
   constructor(private readonly dependencies: RecoveryDependencies) {
     for (const key of [dependencies.resetDigestKey, dependencies.emailChangeDigestKey,
-      dependencies.emailChangeEncryptionKey, dependencies.outboxEncryptionKey, dependencies.rateLimitKey]) {
+      dependencies.emailChangeEncryptionKey, dependencies.recoveryRequestEncryptionKey,
+      dependencies.outboxEncryptionKey, dependencies.rateLimitKey]) {
       if (!(key instanceof Uint8Array) || key.byteLength !== 32) throw new Error("recovery_dependencies_required");
     }
     this.#rateLimitKey = Buffer.from(dependencies.rateLimitKey);
@@ -85,42 +86,18 @@ export class RecoveryService {
     let normalized: NormalizedIdentity | undefined;
     try { normalized = identity(identityInput); } catch { /* generic */ }
     if (!await this.rateAllowed("password_request", source, normalized ? [normalized.value] : [])) return;
-
+    if (!normalized) return;
     const createdAt = this.dependencies.clock.now();
-    const tokenBytes = Buffer.from(this.dependencies.random.bytes(32));
-    if (tokenBytes.byteLength !== 32) return;
-    const token = tokenBytes.toString("base64url");
-    tokenBytes.fill(0);
-    const digest = passwordResetTokenDigest(token, this.dependencies.resetDigestKey);
-    if (!normalized) { digest.fill(0); return; }
     try {
-      await this.dependencies.repository.replacePasswordReset(normalized, (accountId, emailDisplay) => {
-        const id = this.dependencies.random.uuidV7();
-        const nonce = Buffer.from(this.dependencies.random.bytes(12));
-        return {
-          id,
-          tokenDigest: digest,
-          expiresAt: new Date(createdAt.getTime() + resetLifetimeMs),
-          createdAt,
-          outbox: {
-            id,
-            kind: "password_reset",
-            accountId,
-            dedupeKey: this.outboxDedupe("password_reset", digest),
-            ...encryptTransactionalMail("password_reset", {
-              to: emailDisplay,
-              link: `${resetLink}${token}`,
-              idempotencyKey: id,
-            }, this.dependencies.outboxEncryptionKey, nonce),
-            availableAt: createdAt,
-            createdAt,
-          },
-        };
+      await this.dependencies.repository.enqueuePasswordRecoveryRequest({
+        id: this.dependencies.random.uuidV7(),
+        ...encryptRecoveryIdentity(normalized, this.dependencies.recoveryRequestEncryptionKey,
+          this.dependencies.random.bytes(12)),
+        availableAt: createdAt,
+        createdAt,
       });
     } catch {
-      // Unknown, ineligible, mail-queue, and repository failures intentionally share acceptance.
-    } finally {
-      digest.fill(0);
+      // Enqueue and repository failures intentionally share generic acceptance.
     }
   }
 
