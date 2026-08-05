@@ -1,0 +1,315 @@
+import { createHmac, randomBytes } from "node:crypto";
+import type { Pool, RowDataPacket } from "mysql2/promise";
+import { Redis } from "ioredis";
+import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
+import { v7 as uuidV7 } from "uuid";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { buildApp } from "../../../src/app.js";
+import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
+import { AcknowledgementService, MySqlAcknowledgementRepository } from "../../../src/bridge/events/acknowledge.js";
+import type { AuthoritativeEvent } from "../../../src/bridge/events/event-contract.js";
+import type { ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
+import { MySqlReplayRepository, ReplayService } from "../../../src/bridge/events/replay.js";
+import { MySqlSkyMpServerMetadataProvider } from "../../../src/bridge/repositories/servers.js";
+import { BridgeChannelCredentialService, MySqlChannelCredentialRepository } from "../../../src/bridge/security/channel-credentials.js";
+import type { ServerKeyProvider } from "../../../src/bridge/security/server-keys.js";
+import { runMigrations } from "../../../src/db/migrate.js";
+import { uuidToBuffer } from "../../../src/db/uuid.js";
+import {
+  createReferenceSkyMpAdapter,
+  type DurableSequenceStore,
+  type ReferenceEventConnection,
+  type ReferenceEventTransport,
+  type ReferenceHttpRequest,
+  type ReferenceHttpResponse,
+  type ReferenceHttpTransport,
+} from "../../../src/reference-skymp-adapter/index.js";
+import { IoredisStore } from "../../../src/redis/ioredis-store.js";
+import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
+
+const now = new Date();
+const serverId = "01989ca0-0000-7000-8000-000000000001";
+const accountId = "01989ca0-0000-7000-8000-000000000101";
+const ticketId = "01989ca0-0000-7000-8000-000000000201";
+const requestSecret = Buffer.alloc(32, 0x71);
+const ticketDigestKey = Buffer.alloc(32, 0x72);
+const ticket = Buffer.alloc(32, 0x73).toString("base64url");
+const channelKeys: ChannelKeyProvider = {
+  async getChannelKeys() {
+    return { current: { version: "channel-v1", secret: Buffer.alloc(32, 0x74) } };
+  },
+};
+
+let database: TestMariaDb;
+let redisContainer: StartedTestContainer;
+let redis: IoredisStore;
+
+class FastifyHttpTransport implements ReferenceHttpTransport {
+  readonly actionBodies: Buffer[] = [];
+  readonly actionNonces: string[] = [];
+  #lostFirstActionResponse = false;
+
+  constructor(private readonly app: Awaited<ReturnType<typeof buildApp>>) {}
+
+  async request(request: ReferenceHttpRequest): Promise<ReferenceHttpResponse> {
+    const response = await this.app.inject({
+      method: request.method as "GET" | "POST",
+      url: request.target,
+      headers: { ...request.headers, ...(request.method === "GET" ? { "x-forwarded-proto": "https" } : {}) },
+      ...(request.method === "GET" ? {} : { payload: request.body }),
+    });
+    if (request.target === "/internal/skymp/v1/actions") {
+      this.actionBodies.push(Buffer.from(request.body));
+      this.actionNonces.push(request.headers["x-kov-nonce"]!);
+      if (!this.#lostFirstActionResponse) {
+        this.#lostFirstActionResponse = true;
+        expect(response.statusCode).toBe(200);
+        throw new Error("synthetic_response_lost_after_commit");
+      }
+    }
+    return { statusCode: response.statusCode, body: Buffer.from(response.rawPayload) };
+  }
+}
+
+class ReplayBackedEventTransport implements ReferenceEventTransport {
+  readonly connections: Array<{
+    onFrame(frame: string | Uint8Array): void | Promise<void>;
+    sent: string[];
+    closed: boolean;
+  }> = [];
+
+  async connect(input: {
+    target: string;
+    headers: Readonly<Record<string, string>>;
+    onFrame(frame: string | Uint8Array): void | Promise<void>;
+  }): Promise<ReferenceEventConnection> {
+    expect(input.target).toBe("/internal/skymp/v1/events/socket");
+    expect(input.headers["x-kov-server-id"]).toBe(serverId);
+    expect(input.headers.authorization).toMatch(/^BridgeChannel [A-Za-z0-9_-]{43}$/u);
+    const retained = { onFrame: input.onFrame, sent: [] as string[], closed: false };
+    this.connections.push(retained);
+    return {
+      send: async (frame) => { retained.sent.push(frame); },
+      close: async () => { retained.closed = true; },
+    };
+  }
+
+  async deliver(connection: number, event: AuthoritativeEvent): Promise<void> {
+    await this.connections[connection]!.onFrame(JSON.stringify({ type: "event", version: 1, event }));
+  }
+}
+
+class MySqlAdapterSequenceStore implements DurableSequenceStore {
+  constructor(private readonly pool: Pool) {}
+
+  async load(streamId: string): Promise<string | undefined> {
+    const [rows] = await this.pool.execute<RowDataPacket[]>(
+      "SELECT last_sequence FROM reference_adapter_cursors WHERE stream_id = ?",
+      [uuidToBuffer(streamId)],
+    );
+    return rows[0] ? String(rows[0].last_sequence) : undefined;
+  }
+
+  async save(streamId: string, sequence: string): Promise<void> {
+    await this.pool.execute(
+      `INSERT INTO reference_adapter_cursors (stream_id, last_sequence) VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE last_sequence = GREATEST(last_sequence, VALUES(last_sequence))`,
+      [uuidToBuffer(streamId), sequence],
+    );
+  }
+}
+
+async function seedAuthority(): Promise<void> {
+  await database.pool.execute(
+    `INSERT INTO skymp_servers (
+       id, environment, status, public_name, current_key_version, next_key_version,
+       capabilities, created_at, updated_at
+     ) VALUES (?, 'test', 'active', 'Task Nine Synthetic', 'v1', NULL,
+       '{"version":1,"allowed":["admission","actions","events"]}', ?, ?)`,
+    [uuidToBuffer(serverId), now, now],
+  );
+  await database.pool.execute(
+    `INSERT INTO accounts (
+       id, email_display, email_normalized, character_name_display, character_name_normalized,
+       password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+       whitelist_state, version, auth_version, created_at, updated_at
+     ) VALUES (?, 'task9@example.test', 'task9@example.test', 'Task Nine Hero', 'task nine hero',
+       '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
+    [uuidToBuffer(accountId), now, now, now, now],
+  );
+  const ticketDigest = createHmac("sha256", ticketDigestKey)
+    .update("veloria:game-ticket:v1\0", "utf8").update(ticket, "utf8").digest();
+  await database.pool.execute(
+    `INSERT INTO game_tickets (
+       id, ticket_digest, account_id, auth_version, purpose, audience, environment,
+       expires_at, consumed_at, created_at
+     ) VALUES (?, ?, ?, 1, 'admission', 'skymp:test:veloria-one', 'test', ?, NULL, ?)`,
+    [uuidToBuffer(ticketId), ticketDigest, uuidToBuffer(accountId), new Date(now.getTime() + 50_000), new Date(now.getTime() - 10_000)],
+  );
+  await database.pool.execute(
+    `CREATE TABLE reference_adapter_cursors (
+       stream_id BINARY(16) NOT NULL PRIMARY KEY,
+       last_sequence BIGINT UNSIGNED NOT NULL
+     )`,
+  );
+  await database.pool.execute(
+    `CREATE TABLE reference_adapter_aggregate (
+       character_id BINARY(16) NOT NULL PRIMARY KEY,
+       mutations BIGINT UNSIGNED NOT NULL DEFAULT 0
+     )`,
+  );
+  await database.pool.execute(
+    "INSERT INTO reference_adapter_aggregate (character_id, mutations) VALUES (?, 0)",
+    [uuidToBuffer(accountId)],
+  );
+}
+
+beforeAll(async () => {
+  database = await startMariaDb();
+  redisContainer = await new GenericContainer("redis:7.4-alpine")
+    .withExposedPorts(6379)
+    .withWaitStrategy(Wait.forLogMessage(/Ready to accept connections/u))
+    .start();
+  const redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
+  const connectedRedis = new Redis(redisUrl, {
+    enableOfflineQueue: false,
+    lazyConnect: true,
+    maxRetriesPerRequest: 1,
+  });
+  await connectedRedis.connect();
+  redis = new IoredisStore(redisUrl, () => connectedRedis);
+  await runMigrations(database.pool);
+  await seedAuthority();
+}, 180_000);
+
+afterAll(async () => {
+  await redis?.close().catch(() => {});
+  await redisContainer?.stop();
+  await database?.stop();
+});
+
+describe("reference adapter against disposable authority services", () => {
+  it("survives response loss and reconnect without duplicate aggregate mutation", async () => {
+    expect(await redis.ping()).toBe(true);
+    const servers = new MySqlSkyMpServerMetadataProvider(database.pool);
+    const serverKeys: ServerKeyProvider = {
+      async getServerKeys(requestedServerId) {
+        return requestedServerId === serverId
+          ? { serverId, current: { version: "v1", secret: requestSecret } }
+          : null;
+      },
+    };
+    const clock = { now: () => new Date(now) };
+    const random = { bytes: (length: number) => randomBytes(length), uuidV7 };
+    const credentials = new BridgeChannelCredentialService({
+      repository: new MySqlChannelCredentialRepository(database.pool), servers, clock, random,
+    });
+    const replay = new ReplayService(new MySqlReplayRepository(database.pool));
+    const actionService = new MySqlSkyMpActionService({
+      pool: database.pool,
+      redis,
+      rateLimitStore: redis,
+      clock,
+      random,
+      channelKeys,
+    });
+    const app = await buildApp({
+      mode: "test",
+      dependencies: { redis, clock, random },
+      skyMpAuthentication: { serverKeys, servers },
+      authoritativeSkyMpAdmission: {
+        databasePool: database.pool,
+        ticketDigestKey,
+        audience: "skymp:test:veloria-one",
+      },
+      skyMpActions: actionService,
+      skyMpEventChannels: {
+        issue: credentials,
+        credentials,
+        acknowledgements: new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool)),
+        replay,
+      },
+    });
+    const http = new FastifyHttpTransport(app);
+    const events = new ReplayBackedEventTransport();
+    const adapter = createReferenceSkyMpAdapter({
+      serverId,
+      keyVersion: "v1",
+      requestSecret,
+      channelKeys,
+      http,
+      events,
+      durableStore: new MySqlAdapterSequenceStore(database.pool),
+      clock,
+      random: { nonce: () => randomBytes(24).toString("base64url"), uuidV7 },
+    });
+
+    try {
+      const binding = await adapter.admit(ticket, "actor:task-nine");
+      const action = await adapter.submit(binding.bindingId, {
+        actionType: "bridge.observation.v1",
+        actionVersion: 1,
+        targets: [{ type: "world", reference: "world:task-nine" }],
+        worldInstance: "world:task-nine",
+        observedAt: now.toISOString(),
+        intent: { observationKind: "presence" },
+      });
+      expect(action).toMatchObject({ code: "accepted", result: { observed: true, aggregateVersion: "1" } });
+      expect(http.actionBodies).toHaveLength(2);
+      expect(http.actionBodies[1]).toEqual(http.actionBodies[0]);
+      expect(http.actionNonces[1]).not.toBe(http.actionNonces[0]);
+
+      const authoritative = await replay.loadPage({
+        serverId,
+        streamId: binding.eventStreamId,
+        expectedSequence: "1",
+        limit: 100,
+      });
+      expect(authoritative).toHaveLength(1);
+      const handler = {
+        async applyEvent() {
+          await database.pool.execute(
+            "UPDATE reference_adapter_aggregate SET mutations = mutations + 1 WHERE character_id = ?",
+            [uuidToBuffer(accountId)],
+          );
+        },
+        async applySnapshot() { throw new Error("unexpected_snapshot"); },
+      };
+      const firstChannel = await adapter.connectEvents(binding, handler);
+      await events.deliver(0, authoritative[0]!);
+      await firstChannel.close();
+      await adapter.connectEvents(binding, handler);
+      await events.deliver(1, authoritative[0]!);
+
+      const [state] = await database.pool.execute<RowDataPacket[]>(
+        `SELECT aggregate.mutations, adapter_cursor.last_sequence, ticket.consumed_at,
+           binding.state AS binding_state,
+           (SELECT COUNT(*) FROM action_requests) AS actions,
+           (SELECT COUNT(*) FROM outbox_events) AS events
+         FROM reference_adapter_aggregate aggregate
+         JOIN reference_adapter_cursors adapter_cursor ON adapter_cursor.stream_id = ?
+         JOIN game_tickets ticket ON ticket.id = ?
+         JOIN game_connections binding ON binding.id = ?
+         WHERE aggregate.character_id = ?`,
+        [uuidToBuffer(binding.eventStreamId), uuidToBuffer(ticketId), uuidToBuffer(binding.bindingId), uuidToBuffer(accountId)],
+      );
+      expect(state[0]).toMatchObject({
+        mutations: "1",
+        last_sequence: "1",
+        consumed_at: now,
+        binding_state: "active",
+        actions: "1",
+        events: "1",
+      });
+
+      await adapter.close(binding.bindingId);
+      const [closed] = await database.pool.execute<RowDataPacket[]>(
+        "SELECT state FROM game_connections WHERE id = ?",
+        [uuidToBuffer(binding.bindingId)],
+      );
+      expect(closed).toEqual([{ state: "closed" }]);
+    } finally {
+      await app.close();
+    }
+  }, 180_000);
+});
