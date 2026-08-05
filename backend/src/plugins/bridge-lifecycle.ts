@@ -16,6 +16,7 @@ function isBridgeMutation(method: string, target: string): boolean {
   return path === "/internal/skymp/v1/actions"
     || path === "/internal/skymp/v1/admissions/consume"
     || path === "/internal/skymp/v1/channels"
+    || path === "/internal/skymp/v1/events/recovery/ack"
     || /^\/internal\/skymp\/v1\/connections\/[^/]+\/close$/u.test(path ?? "");
 }
 
@@ -49,7 +50,12 @@ export function installBridgeSignalHandlers(options: {
   close(): Promise<void>;
   exit(code: number): void;
   beginShutdown?(): Promise<void>;
+  shutdownTimeoutMs?: number;
 }): void {
+  const timeout = options.shutdownTimeoutMs ?? 15_000;
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 15_000) {
+    throw new Error("bridge_signal_handler_invalid");
+  }
   let signalled = false;
   const handle = () => {
     if (signalled) {
@@ -57,9 +63,14 @@ export function installBridgeSignalHandlers(options: {
       return;
     }
     signalled = true;
+    const timer = setTimeout(() => options.exit(1), timeout);
+    timer.unref();
     const draining = Promise.resolve(options.beginShutdown?.());
     const closing = options.close();
-    void Promise.all([draining, closing]).catch(() => options.exit(1));
+    void Promise.all([draining, closing]).then(() => clearTimeout(timer), () => {
+      clearTimeout(timer);
+      options.exit(1);
+    });
   };
   const subscribe = options.signals.on?.bind(options.signals) ?? options.signals.once?.bind(options.signals);
   if (!subscribe) throw new Error("bridge_signal_handler_invalid");

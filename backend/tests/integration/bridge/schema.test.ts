@@ -45,10 +45,11 @@ describe("SkyMP bridge schema", () => {
       WHERE table_schema = DATABASE() AND table_name IN (
         'skymp_servers', 'game_connections', 'action_requests', 'character_event_streams',
         'outbox_events', 'event_consumer_cursors', 'bridge_channel_credentials',
-        'bridge_worker_leases', 'bridge_snapshots', 'security_nonces', 'gameplay_audit'
+        'bridge_worker_leases', 'bridge_snapshots', 'bridge_snapshot_recoveries',
+        'security_nonces', 'gameplay_audit'
       )
     `);
-    expect(tables).toHaveLength(11);
+    expect(tables).toHaveLength(12);
     expect(tables.every((table) => table.engine === "InnoDB" && table.table_collation.startsWith("utf8mb4_"))).toBe(true);
 
     const [columns] = await connection.query<mysql.RowDataPacket[]>(`
@@ -57,7 +58,8 @@ describe("SkyMP bridge schema", () => {
       WHERE table_schema = DATABASE() AND table_name IN (
         'skymp_servers', 'game_connections', 'action_requests', 'character_event_streams',
         'outbox_events', 'event_consumer_cursors', 'bridge_channel_credentials',
-        'bridge_worker_leases', 'bridge_snapshots', 'security_nonces', 'gameplay_audit'
+        'bridge_worker_leases', 'bridge_snapshots', 'bridge_snapshot_recoveries',
+        'security_nonces', 'gameplay_audit'
       )
     `);
     const columnTypes = columns.map((column) => String(column.data_type).toLowerCase());
@@ -79,6 +81,7 @@ describe("SkyMP bridge schema", () => {
     expect(columns.filter((column) => [
       "id", "server_id", "account_id", "character_id", "game_ticket_id", "idempotency_key",
       "correlation_id", "stream_id", "delivery_lease_owner", "owner_id",
+      "snapshot_id",
     ].includes(String(column.column_name)) && column.column_name !== "aggregate_id")
       .every((column) => column.column_type === "binary(16)")).toBe(true);
 
@@ -86,7 +89,8 @@ describe("SkyMP bridge schema", () => {
       SELECT table_name, index_name, non_unique, seq_in_index, column_name
       FROM information_schema.statistics
       WHERE table_schema = DATABASE() AND table_name IN (
-        'game_connections', 'action_requests', 'outbox_events', 'bridge_snapshots'
+        'game_connections', 'action_requests', 'outbox_events', 'bridge_snapshots',
+        'bridge_snapshot_recoveries'
       )
       ORDER BY table_name, index_name, seq_in_index
     `);
@@ -100,6 +104,7 @@ describe("SkyMP bridge schema", () => {
     expect(uniqueKeys).toContainEqual(["server_id", "idempotency_key"]);
     expect(uniqueKeys).toContainEqual(["stream_id", "sequence_number"]);
     expect(uniqueKeys).toContainEqual(["stream_id", "snapshot_version"]);
+    expect(uniqueKeys).toContainEqual(["server_id", "stream_id"]);
     expect(statistics.some((row) => row.index_name === "ix_outbox_events_delivery")).toBe(true);
     expect(statistics.some((row) => row.index_name === "ix_outbox_events_correlation")).toBe(true);
     expect(statistics.filter((row) => row.index_name === "ix_outbox_events_claim")).toEqual([
@@ -125,6 +130,7 @@ describe("SkyMP bridge schema", () => {
         AND kcu.table_name IN (
           'game_connections', 'action_requests', 'character_event_streams', 'outbox_events',
           'event_consumer_cursors', 'bridge_channel_credentials', 'bridge_snapshots',
+          'bridge_snapshot_recoveries',
           'security_nonces', 'gameplay_audit'
         )
       ORDER BY BINARY kcu.table_name, BINARY kcu.column_name
@@ -133,6 +139,9 @@ describe("SkyMP bridge schema", () => {
       { table_name: "action_requests", column_name: "character_id", referenced_table_name: "accounts", referenced_column_name: "id", delete_rule: "RESTRICT" },
       { table_name: "action_requests", column_name: "server_id", referenced_table_name: "skymp_servers", referenced_column_name: "id", delete_rule: "RESTRICT" },
       { table_name: "bridge_channel_credentials", column_name: "server_id", referenced_table_name: "skymp_servers", referenced_column_name: "id", delete_rule: "RESTRICT" },
+      { table_name: "bridge_snapshot_recoveries", column_name: "server_id", referenced_table_name: "skymp_servers", referenced_column_name: "id", delete_rule: "RESTRICT" },
+      { table_name: "bridge_snapshot_recoveries", column_name: "snapshot_id", referenced_table_name: "bridge_snapshots", referenced_column_name: "id", delete_rule: "RESTRICT" },
+      { table_name: "bridge_snapshot_recoveries", column_name: "stream_id", referenced_table_name: "character_event_streams", referenced_column_name: "id", delete_rule: "RESTRICT" },
       { table_name: "bridge_snapshots", column_name: "stream_id", referenced_table_name: "character_event_streams", referenced_column_name: "id", delete_rule: "RESTRICT" },
       { table_name: "character_event_streams", column_name: "character_id", referenced_table_name: "accounts", referenced_column_name: "id", delete_rule: "RESTRICT" },
       { table_name: "event_consumer_cursors", column_name: "server_id", referenced_table_name: "skymp_servers", referenced_column_name: "id", delete_rule: "RESTRICT" },

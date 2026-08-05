@@ -11,6 +11,7 @@ import {
   SerializedChannelOperations,
 } from "../../src/bridge/events/channel-session.js";
 import { ReplayService, type ReplayRepository } from "../../src/bridge/events/replay.js";
+import type { SnapshotProvider } from "../../src/bridge/events/snapshot-provider.js";
 import { ChannelCredentialError } from "../../src/bridge/security/channel-credentials.js";
 import { registerBridgeEventRoutes } from "../../src/routes/bridge-websocket.js";
 
@@ -251,6 +252,69 @@ describe("SkyMP WebSocket route", () => {
     const untrusted = await app.inject({ method: "GET", url, remoteAddress: "203.0.113.8", headers: { "x-forwarded-proto": "https" } });
     expect(trusted.statusCode).toBe(401);
     expect(untrusted.statusCode).toBe(426);
+  });
+
+  it("continues and explicitly acknowledges durable snapshot recovery over authenticated HTTP", async () => {
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    app.addHook("preValidation", async (request) => {
+      Object.defineProperty(request, "skyMpServer", {
+        value: { id: serverId },
+        enumerable: false,
+      });
+    });
+    const acknowledgements: object[] = [];
+    const snapshots = {
+      recover: async () => { throw new Error("unexpected_recover"); },
+      continueRecovery: async () => ({
+        events: [],
+        recoveryId: "01989c70-0000-7000-8000-000000000901",
+        deliveredThroughSequence: "105",
+        requiresAcknowledgement: true as const,
+      }),
+      acknowledge: async (input: object) => {
+        acknowledgements.push(input);
+        return "105";
+      },
+    } as unknown as SnapshotProvider;
+    await registerBridgeEventRoutes(app, {
+      mode: "test",
+      clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+      credentials: new OneTimeCredentials(),
+      acknowledgements: new AcknowledgementService(new EmptyAcks()),
+      replay: new ReplayService(new EmptyReplay()),
+      snapshots,
+    });
+    const streamId = "01989c70-0000-7000-8000-000000000101";
+    const page = await app.inject({
+      method: "GET",
+      url: `/internal/skymp/v1/events?streamId=${streamId}&expectedSequence=106`,
+    });
+    expect(page.statusCode).toBe(200);
+    expect(page.json()).toMatchObject({
+      recoveryId: "01989c70-0000-7000-8000-000000000901",
+      deliveredThroughSequence: "105",
+      requiresAcknowledgement: true,
+    });
+    const ack = await app.inject({
+      method: "POST",
+      url: "/internal/skymp/v1/events/recovery/ack",
+      headers: { "content-type": "application/json" },
+      payload: {
+        version: 1,
+        recoveryId: "01989c70-0000-7000-8000-000000000901",
+        streamId,
+        throughSequence: "105",
+      },
+    });
+    expect(ack.statusCode).toBe(200);
+    expect(ack.json()).toEqual({ version: 1, streamId, acknowledgedSequence: "105" });
+    expect(acknowledgements).toEqual([expect.objectContaining({
+      serverId,
+      streamId,
+      recoveryId: "01989c70-0000-7000-8000-000000000901",
+      throughSequence: "105",
+    })]);
   });
 });
 

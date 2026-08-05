@@ -395,6 +395,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         repository: new MySqlSnapshotRepository(pool, channelKeys),
         replay: new MySqlSnapshotReplay(pool),
         verifier: new SnapshotMacVerifier(channelKeys),
+        clock: dependencies.clock,
+        random: dependencies.random,
       }),
       quarantine,
     };

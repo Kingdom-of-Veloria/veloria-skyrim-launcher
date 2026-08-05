@@ -132,6 +132,11 @@ export async function claimEvents(
            AND preceding.sequence_number < candidate.sequence_number
            AND preceding.delivery_state <> 'delivered'
        )
+       AND NOT EXISTS (
+         SELECT 1 FROM bridge_snapshot_recoveries snapshot_recovery
+         WHERE snapshot_recovery.stream_id = candidate.stream_id
+           AND snapshot_recovery.expires_at > UTC_TIMESTAMP(6)
+       )
        ${consumerPredicate}
      ORDER BY candidate.available_at, candidate.stream_id, candidate.sequence_number, candidate.id
      LIMIT ? FOR UPDATE SKIP LOCKED`,

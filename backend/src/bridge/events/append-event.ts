@@ -115,6 +115,11 @@ export async function appendEvent(
     if (error instanceof AuthoritativeEventPersistenceError) throw error;
     throw new AuthoritativeEventPersistenceError("event_stream_unavailable");
   }
+  const [recoveryRows] = await connection.execute<RowDataPacket[]>(
+    "SELECT recovery_state FROM bridge_stream_recovery WHERE stream_id = ? LIMIT 1 FOR UPDATE",
+    [uuidBuffer(snapshot.streamId)],
+  );
+  if (recoveryRows.length !== 0) throw new AuthoritativeEventPersistenceError("event_stream_unavailable");
   const sequence = sequenceFromRow(rows[0].next_sequence);
   if (sequence === maximumUnsignedBigInt) throw new AuthoritativeEventPersistenceError("event_stream_exhausted");
   const sequenceText = sequence.toString();

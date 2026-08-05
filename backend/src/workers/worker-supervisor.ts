@@ -77,9 +77,12 @@ export class WorkerSupervisor {
     const drainsSettled = Promise.allSettled(this.options.workers.map(async (worker) => await worker.drain(deadline)))
       .then(() => {});
     await Promise.race([drainsSettled, timeoutReached]);
+    const resourcesSettled = Promise.allSettled([
+      Promise.resolve().then(async () => await this.options.sockets.closeAll(1013, "temporarily_unavailable")),
+      this.options.redis.close(),
+      this.options.pool?.end() ?? Promise.resolve(),
+    ]).then(() => {});
+    await Promise.race([resourcesSettled, timeoutReached]);
     if (timer) clearTimeout(timer);
-    await Promise.resolve(this.options.sockets.closeAll(1013, "temporarily_unavailable")).catch(() => {});
-    await this.options.redis.close().catch(() => {});
-    await this.options.pool?.end().catch(() => {});
   }
 }

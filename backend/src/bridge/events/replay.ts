@@ -9,6 +9,7 @@ export interface ReplayRepository {
   canConsume(input: { serverId: string; streamId: string }): Promise<boolean>;
   getCursor(input: { serverId: string; streamId: string }): Promise<bigint>;
   getRecoveryState?(streamId: string): Promise<"quarantined" | "closed" | null>;
+  hasActiveSnapshotRecovery?(input: { serverId: string; streamId: string }): Promise<boolean>;
   readPage(input: {
     serverId: string;
     streamId: string;
@@ -52,6 +53,7 @@ export class ReplayService {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new ReplayError("replay_invalid");
     if (!await this.repository.canConsume(input)) throw new ReplayError("replay_denied");
     if (await this.repository.getRecoveryState?.(input.streamId)) throw new ReplayError("replay_gap");
+    if (await this.repository.hasActiveSnapshotRecovery?.(input)) throw new ReplayError("replay_gap");
     const cursor = await this.repository.getCursor(input);
     if (expected > cursor + 1n) throw new ReplayError("replay_gap");
     const page = await this.repository.readPage({ ...input, expectedSequence: expected, limit });
@@ -85,7 +87,7 @@ export class ReplayService {
   }
 }
 
-function eventFromRow(row: RowDataPacket): AuthoritativeEvent {
+export function authoritativeEventFromRow(row: RowDataPacket): AuthoritativeEvent {
   const payload = typeof row.payload === "string" ? JSON.parse(row.payload) as unknown : row.payload;
   const event = {
     eventId: bufferToUuid(row.id as Uint8Array),
@@ -139,6 +141,15 @@ export class MySqlReplayRepository implements ReplayRepository {
     return state;
   }
 
+  async hasActiveSnapshotRecovery(input: { serverId: string; streamId: string }): Promise<boolean> {
+    const [rows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT 1 AS active FROM bridge_snapshot_recoveries
+       WHERE server_id = ? AND stream_id = ? AND expires_at > UTC_TIMESTAMP(6) LIMIT 1`,
+      [uuidToBuffer(input.serverId), uuidToBuffer(input.streamId)],
+    );
+    return rows.length === 1;
+  }
+
   async readPage(input: {
     serverId: string;
     streamId: string;
@@ -161,7 +172,7 @@ export class MySqlReplayRepository implements ReplayRepository {
        ORDER BY sequence_number LIMIT ?`,
       [uuidToBuffer(input.streamId), input.expectedSequence.toString(), input.limit],
     );
-    return { events: rows.map(eventFromRow), nextSequence: BigInt(String(streamRows[0].next_sequence)) };
+    return { events: rows.map(authoritativeEventFromRow), nextSequence: BigInt(String(streamRows[0].next_sequence)) };
   }
 
   async listConsumerStreams(serverId: string): Promise<Array<{ streamId: string; acknowledgedSequence: bigint }>> {

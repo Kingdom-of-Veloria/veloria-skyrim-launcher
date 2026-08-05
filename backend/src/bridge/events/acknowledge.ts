@@ -97,16 +97,35 @@ export class MySqlAcknowledgementRepository implements AcknowledgementRepository
     claims?: readonly ClaimedAuthoritativeEvent[];
   }): Promise<void> {
     await withTransaction(this.pool, async (connection) => {
-      const [access] = await connection.execute<RowDataPacket[]>(
-        `SELECT 1 AS allowed
-         FROM character_event_streams stream
-         JOIN game_connections binding ON binding.character_id = stream.character_id
-         WHERE stream.id = ? AND binding.server_id = ? AND binding.state = 'active'
-           AND binding.expires_at > UTC_TIMESTAMP(6)
+      const [servers] = await connection.execute<RowDataPacket[]>(
+        "SELECT id FROM skymp_servers WHERE id = ? LIMIT 1 FOR UPDATE",
+        [uuidToBuffer(input.serverId)],
+      );
+      if (!servers[0]) throw new AcknowledgementError();
+      const [bindings] = await connection.execute<RowDataPacket[]>(
+        `SELECT id FROM game_connections
+         WHERE character_id = (SELECT character_id FROM character_event_streams WHERE id = ?)
+           AND server_id = ? AND state = 'active' AND expires_at > UTC_TIMESTAMP(6)
          LIMIT 1 FOR UPDATE`,
         [uuidToBuffer(input.streamId), uuidToBuffer(input.serverId)],
       );
-      if (!access[0]) throw new AcknowledgementError();
+      if (!bindings[0]) throw new AcknowledgementError();
+      const [streams] = await connection.execute<RowDataPacket[]>(
+        "SELECT id FROM character_event_streams WHERE id = ? LIMIT 1 FOR UPDATE",
+        [uuidToBuffer(input.streamId)],
+      );
+      if (!streams[0]) throw new AcknowledgementError();
+      await connection.execute(
+        `DELETE FROM bridge_snapshot_recoveries
+         WHERE server_id = ? AND stream_id = ? AND expires_at <= ?`,
+        [uuidToBuffer(input.serverId), uuidToBuffer(input.streamId), input.updatedAt],
+      );
+      const [snapshotRecovery] = await connection.execute<RowDataPacket[]>(
+        `SELECT 1 AS active FROM bridge_snapshot_recoveries
+         WHERE server_id = ? AND stream_id = ? LIMIT 1 FOR UPDATE`,
+        [uuidToBuffer(input.serverId), uuidToBuffer(input.streamId)],
+      );
+      if (snapshotRecovery[0]) throw new AcknowledgementError();
       for (const claim of input.claims ?? []) {
         if (
           claim.event.streamId !== input.streamId ||

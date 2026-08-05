@@ -98,6 +98,11 @@ export class MySqlQuarantineRepository implements QuarantineRepository {
 
   async quarantine(input: PoisonFailureInput): Promise<void> {
     await withTransaction(this.pool, async (connection) => {
+      const [streams] = await connection.execute<RowDataPacket[]>(
+        "SELECT id FROM character_event_streams WHERE id = ? LIMIT 1 FOR UPDATE",
+        [uuidToBuffer(input.streamId)],
+      );
+      if (streams.length !== 1) throw new QuarantineRecoveryError();
       const [result] = await connection.execute<ResultSetHeader>(
         `UPDATE outbox_events SET delivery_state = 'quarantined', quarantined_at = ?,
            delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
@@ -108,6 +113,10 @@ export class MySqlQuarantineRepository implements QuarantineRepository {
           uuidToBuffer(input.leaseOwner), uuidToBuffer(input.leaseToken), input.deliveryAttempts],
       );
       if (result.affectedRows !== 1) throw new QuarantineRecoveryError();
+      await connection.execute(
+        "DELETE FROM bridge_snapshot_recoveries WHERE stream_id = ?",
+        [uuidToBuffer(input.streamId)],
+      );
       await connection.execute(
         `INSERT INTO bridge_stream_recovery (
            stream_id, poisoned_event_id, poisoned_sequence, delivery_attempts, recovery_state,
@@ -130,16 +139,21 @@ export class MySqlQuarantineRepository implements QuarantineRepository {
   }
 
   async reconcileExpired(failedAt: Date): Promise<number> {
-    return await withTransaction(this.pool, async (connection) => {
-      const [rows] = await connection.execute<RowDataPacket[]>(
+    const [rows] = await this.pool.execute<RowDataPacket[]>(
         `SELECT id, stream_id, sequence_number, delivery_attempts
          FROM outbox_events
          WHERE delivery_state = 'leased' AND delivery_attempts >= 5
            AND delivery_lease_expires_at <= UTC_TIMESTAMP(6)
-         ORDER BY delivery_lease_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED`,
-      );
-      let reconciled = 0;
-      for (const row of rows) {
+         ORDER BY delivery_lease_expires_at, id LIMIT 100`,
+    );
+    let reconciled = 0;
+    for (const row of rows) {
+      reconciled += await withTransaction(this.pool, async (connection) => {
+        const [streams] = await connection.execute<RowDataPacket[]>(
+          "SELECT id FROM character_event_streams WHERE id = ? LIMIT 1 FOR UPDATE",
+          [row.stream_id],
+        );
+        if (streams.length !== 1) return 0;
         const [updated] = await connection.execute<ResultSetHeader>(
           `UPDATE outbox_events SET delivery_state = 'quarantined', quarantined_at = ?,
              delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
@@ -147,7 +161,8 @@ export class MySqlQuarantineRepository implements QuarantineRepository {
              AND delivery_attempts = ? AND delivery_lease_expires_at <= UTC_TIMESTAMP(6)`,
           [failedAt, row.id, row.stream_id, Number(row.delivery_attempts)],
         );
-        if (updated.affectedRows !== 1) continue;
+        if (updated.affectedRows !== 1) return 0;
+        await connection.execute("DELETE FROM bridge_snapshot_recoveries WHERE stream_id = ?", [row.stream_id]);
         await connection.execute(
           `INSERT INTO bridge_stream_recovery (
              stream_id, poisoned_event_id, poisoned_sequence, delivery_attempts, recovery_state,
@@ -155,14 +170,19 @@ export class MySqlQuarantineRepository implements QuarantineRepository {
            ) VALUES (?, ?, ?, ?, 'quarantined', NULL, NULL, NULL, ?, NULL, ?)`,
           [row.stream_id, row.id, String(row.sequence_number), Number(row.delivery_attempts), failedAt, failedAt],
         );
-        reconciled += 1;
-      }
-      return reconciled;
-    });
+        return 1;
+      });
+    }
+    return reconciled;
   }
 
   async recover(input: QuarantineRecoveryInput): Promise<void> {
     await withTransaction(this.pool, async (connection) => {
+      const [streams] = await connection.execute<RowDataPacket[]>(
+        "SELECT id FROM character_event_streams WHERE id = ? LIMIT 1 FOR UPDATE",
+        [uuidToBuffer(input.streamId)],
+      );
+      if (streams.length !== 1) throw new QuarantineRecoveryError();
       const [rows] = await connection.execute<RowDataPacket[]>(
         `SELECT event.id, event.stream_id, event.sequence_number, event.schema_version,
             event.created_at, recovery.recovery_state

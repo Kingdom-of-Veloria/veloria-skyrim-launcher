@@ -287,6 +287,26 @@ describe("serialized outbox lifecycle", () => {
     expect(poolEnded).toBe(1);
   });
 
+  it("enforces one deadline across uncooperative sockets, Redis, and MySQL", async () => {
+    const started: string[] = [];
+    const never = async () => await new Promise<void>(() => {});
+    const supervisor = new WorkerSupervisor({
+      workers: [{ start: () => {}, drain: async () => true }],
+      sockets: { closeAll: async () => { started.push("sockets"); await never(); } },
+      redis: { close: async () => { started.push("redis"); await never(); } },
+      pool: { end: async () => { started.push("pool"); await never(); } },
+      drainTimeoutMs: 5,
+    });
+
+    const outcome = await Promise.race([
+      supervisor.shutdown().then(() => "shutdown" as const),
+      new Promise<"test_timeout">((resolve) => setTimeout(() => resolve("test_timeout"), 100)),
+    ]);
+
+    expect(outcome).toBe("shutdown");
+    expect(started.sort()).toEqual(["pool", "redis", "sockets"]);
+  });
+
   it("treats the second termination signal as an immediate unclean exit", async () => {
     const handlers = new Map<string, () => void>();
     const close = vi.fn(async () => {});
@@ -322,6 +342,22 @@ describe("serialized outbox lifecycle", () => {
     await Promise.resolve();
   });
 
+  it("exits fail-closed when the whole first-signal shutdown exceeds its deadline", async () => {
+    const handlers = new Map<string, () => void>();
+    const exit = vi.fn();
+    installBridgeSignalHandlers({
+      signals: { on: (signal, handler) => { handlers.set(signal, handler); } },
+      beginShutdown: async () => await new Promise<void>(() => {}),
+      close: async () => await new Promise<void>(() => {}),
+      exit,
+      shutdownTimeoutMs: 5,
+    });
+
+    handlers.get("SIGTERM")?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(exit).toHaveBeenCalledWith(1);
+  });
+
   it("wires the lifecycle into Fastify so shutdown rejects admissions and actions before handlers run", async () => {
     let handled = 0;
     const redis = { setIfAbsent: async () => true, get: async () => null, delete: async () => {},
@@ -340,10 +376,11 @@ describe("serialized outbox lifecycle", () => {
     });
 
     await app.bridgeLifecycle?.beginShutdown();
-    const [action, admission, channel, close] = await Promise.all([
+    const [action, admission, channel, recoveryAck, close] = await Promise.all([
       app.inject({ method: "POST", url: "/internal/skymp/v1/actions", payload: {} }),
       app.inject({ method: "POST", url: "/internal/skymp/v1/admissions/consume", payload: {} }),
       app.inject({ method: "POST", url: "/internal/skymp/v1/channels", payload: {} }),
+      app.inject({ method: "POST", url: "/internal/skymp/v1/events/recovery/ack", payload: {} }),
       app.inject({
         method: "POST",
         url: "/internal/skymp/v1/connections/01989c70-0000-7000-8000-000000000601/close",
@@ -355,6 +392,7 @@ describe("serialized outbox lifecycle", () => {
     expect(action.json()).toEqual({ code: "temporarily_unavailable" });
     expect(admission.statusCode).toBe(503);
     expect(channel.statusCode).toBe(503);
+    expect(recoveryAck.statusCode).toBe(503);
     expect(close.statusCode).toBe(503);
     expect(handled).toBe(0);
     await app.close();

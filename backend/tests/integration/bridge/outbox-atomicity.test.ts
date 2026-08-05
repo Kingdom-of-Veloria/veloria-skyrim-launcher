@@ -16,7 +16,8 @@ import {
   completeEventLease,
   releaseEventLease,
 } from "../../../src/bridge/events/claim-events.js";
-import { verifyAuthoritativeEventV1, type ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
+import { signAuthoritativeEventV2, verifyAuthoritativeEventV1, type ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
+import { MySqlQuarantineRepository } from "../../../src/bridge/events/quarantine.js";
 import type { ActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
 import type { ActionRateLimitStore } from "../../../src/bridge/security/action-rate-limit.js";
 import type { AuthenticatedSkyMpServer } from "../../../src/bridge/security/hmac.js";
@@ -145,6 +146,54 @@ function authenticated(body: ActionEnvelopeV1, nonce: string): AuthenticatedSkyM
   return Object.freeze(server);
 }
 
+function actionService() {
+  return new MySqlSkyMpActionService({
+    pool: database.pool,
+    redis: new HintRedis(),
+    rateLimitStore,
+    clock: { now: () => new Date(now) },
+    random: { bytes: (length) => Buffer.alloc(length, 0x51), uuidV7: uuid },
+    channelKeys,
+  });
+}
+
+async function quarantineFirstEvent(binding: Awaited<ReturnType<typeof createBinding>>) {
+  const event = await withTransaction(database.pool, (connection) => append(connection, binding.streamId, binding.accountId));
+  await database.pool.execute(
+    "UPDATE outbox_events SET delivery_attempts = 4 WHERE id = ?",
+    [uuidToBuffer(event.eventId)],
+  );
+  const leaseOwner = uuid();
+  const [claim] = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+    leaseOwner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+  }));
+  if (!claim) throw new Error("synthetic_claim_missing");
+  const repository = new MySqlQuarantineRepository(database.pool, channelKeys);
+  await repository.quarantine({
+    streamId: binding.streamId,
+    eventId: event.eventId,
+    leaseOwner,
+    leaseToken: claim.leaseToken,
+    deliveryAttempts: 5,
+    failedAt: now,
+  });
+  return { event, repository };
+}
+
+async function mutationCounts(binding: Awaited<ReturnType<typeof createBinding>>) {
+  const [rows] = await database.pool.query<RowDataPacket[]>(
+    `SELECT
+       (SELECT COUNT(*) FROM action_requests WHERE character_id = ?) AS actions,
+       (SELECT COUNT(*) FROM gameplay_audit WHERE character_id = ?) AS audits,
+       (SELECT COUNT(*) FROM outbox_events WHERE stream_id = ?) AS events,
+       (SELECT next_sequence FROM character_event_streams WHERE id = ?) AS next_sequence`,
+    [uuidToBuffer(binding.accountId), uuidToBuffer(binding.accountId),
+      uuidToBuffer(binding.streamId), uuidToBuffer(binding.streamId)],
+  );
+  return { actions: Number(rows[0]?.actions), audits: Number(rows[0]?.audits),
+    events: Number(rows[0]?.events), nextSequence: String(rows[0]?.next_sequence) };
+}
+
 beforeAll(async () => {
   database = await startMariaDb();
   await runMigrations(database.pool);
@@ -170,6 +219,54 @@ beforeEach(async () => {
 });
 
 describe("transactional authoritative outbox", () => {
+  it.each(["quarantined", "closed"] as const)(
+    "rolls back the real action transaction while its stream is %s",
+    async (state) => {
+      const binding = await createBinding();
+      const { repository } = await quarantineFirstEvent(binding);
+      if (state === "closed") {
+        await repository.recover({ streamId: binding.streamId, action: "close", operatorId: "operator:controller-fix",
+          correlationId: uuid(), recoveredAt: now });
+      }
+      const before = await mutationCounts(binding);
+      const request = envelope(binding.bindingId, binding.actorReference);
+
+      await expect(actionService().execute({ envelope: request, server: authenticated(request, `controller-${state}-nonce`) }))
+        .rejects.toMatchObject({ code: "temporarily_unavailable" });
+      expect(await mutationCounts(binding)).toEqual(before);
+    },
+  );
+
+  it.each(["release", "replace"] as const)(
+    "allows the real action transaction only after an audited %s recovery",
+    async (action) => {
+      const binding = await createBinding();
+      const { event, repository } = await quarantineFirstEvent(binding);
+      if (action === "release") {
+        await repository.recover({ streamId: binding.streamId, action, operatorId: "operator:controller-fix",
+          correlationId: uuid(), recoveredAt: now });
+      } else {
+        const replacement = await signAuthoritativeEventV2({
+          eventId: event.eventId,
+          streamId: event.streamId,
+          sequence: event.sequence,
+          schemaVersion: 2,
+          eventType: "bridge.observation.accepted.v2",
+          createdAt: event.createdAt,
+          payload: { ...event.payload, version: 2, replacesSchemaVersion: 1 },
+        }, channelKeys);
+        await repository.recover({ streamId: binding.streamId, action, operatorId: "operator:controller-fix",
+          correlationId: uuid(), recoveredAt: now, poisonedSchemaVersion: 1,
+          replacementSchemaVersion: 2, replacement });
+      }
+      const request = envelope(binding.bindingId, binding.actorReference);
+
+      await expect(actionService().execute({ envelope: request, server: authenticated(request, `controller-${action}-nonce`) }))
+        .resolves.toMatchObject({ replayed: false });
+      expect(await mutationCounts(binding)).toEqual({ actions: 1, audits: 1, events: 2, nextSequence: "3" });
+    },
+  );
+
   it("allocates gap-free monotonic sequences under real concurrent appends", async () => {
     const stream = await createStream();
     const events = await Promise.all(Array.from({ length: 6 }, () => withTransaction(

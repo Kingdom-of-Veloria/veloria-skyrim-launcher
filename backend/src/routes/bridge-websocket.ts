@@ -32,6 +32,22 @@ const replayResponse = Type.Object({
   expectedSequence: Type.String({ pattern: sequencePattern }),
   events: Type.Array(Type.Unknown(), { maxItems: 100 }),
   snapshot: Type.Optional(Type.Unknown()),
+  recoveryId: Type.Optional(Type.String({ pattern: uuidPattern })),
+  deliveredThroughSequence: Type.Optional(Type.String({ pattern: "^(0|[1-9][0-9]{0,19})$" })),
+  requiresAcknowledgement: Type.Optional(Type.Literal(true)),
+}, { additionalProperties: false });
+
+const recoveryAcknowledgement = Type.Object({
+  version: Type.Literal(1),
+  recoveryId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  throughSequence: Type.String({ minLength: 1, maxLength: 20, pattern: "^(0|[1-9][0-9]{0,19})$" }),
+}, { additionalProperties: false });
+
+const recoveryAcknowledgementResponse = Type.Object({
+  version: Type.Literal(1),
+  streamId: Type.String({ pattern: uuidPattern }),
+  acknowledgedSequence: Type.String({ pattern: "^(0|[1-9][0-9]{0,19})$" }),
 }, { additionalProperties: false });
 
 type UpgradeIdentity = Awaited<ReturnType<typeof authorizeChannelUpgrade>>;
@@ -190,6 +206,15 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         const server = request.skyMpServer;
         if (!server) return reply.code(401).send({ code: "skymp_auth_failed" });
         try {
+          const continuation = await options.snapshots?.continueRecovery?.({ serverId: server.id, ...request.query });
+          if (continuation) {
+            return reply.code(200).send({
+              version: 1,
+              streamId: request.query.streamId,
+              expectedSequence: request.query.expectedSequence,
+              ...continuation,
+            });
+          }
           const events = await options.replay.loadPage({ serverId: server.id, ...request.query });
           return reply.code(200).send({
             version: 1,
@@ -207,13 +232,53 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
                 version: 1,
                 streamId: request.query.streamId,
                 expectedSequence: request.query.expectedSequence,
-                snapshot: recovery.snapshot,
-                events: recovery.events,
+                ...recovery,
               });
             } catch { /* Preserve the stable replay_gap boundary. */ }
           }
           if (code === "replay_gap") return reply.code(409).send({ code });
           return reply.code(503).send({ code: "replay_unavailable" });
+        }
+      },
+    );
+
+    routes.post<{ Body: Static<typeof recoveryAcknowledgement> }>(
+      "/internal/skymp/v1/events/recovery/ack",
+      {
+        config: { skyMpAuthenticated: true, skyMpJsonBody: true },
+        schema: {
+          body: recoveryAcknowledgement,
+          response: {
+            200: recoveryAcknowledgementResponse,
+            401: errorSchema("skymp_auth_failed"),
+            403: errorSchema("snapshot_denied"),
+            409: errorSchema("snapshot_invalid"),
+            426: errorSchema("secure_transport_required"),
+            503: Type.Union([errorSchema("snapshot_unavailable"), errorSchema("skymp_auth_failed")]),
+          },
+        },
+      },
+      async (request, reply) => {
+        if (!secure(request, options.mode)) return reply.code(426).send({ code: "secure_transport_required" });
+        const server = request.skyMpServer;
+        if (!server) return reply.code(401).send({ code: "skymp_auth_failed" });
+        if (!options.snapshots?.acknowledge) return reply.code(503).send({ code: "snapshot_unavailable" });
+        try {
+          const acknowledgedSequence = await options.snapshots.acknowledge({
+            serverId: server.id,
+            streamId: request.body.streamId,
+            recoveryId: request.body.recoveryId,
+            throughSequence: request.body.throughSequence,
+            acknowledgedAt: options.clock.now(),
+          });
+          return reply.code(200).send({ version: 1, streamId: request.body.streamId, acknowledgedSequence });
+        } catch (error) {
+          const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+          if (code === "snapshot_denied") return reply.code(403).send({ code });
+          if (code === "snapshot_invalid" || code === "snapshot_stale") {
+            return reply.code(409).send({ code: "snapshot_invalid" });
+          }
+          return reply.code(503).send({ code: "snapshot_unavailable" });
         }
       },
     );
