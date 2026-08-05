@@ -6,14 +6,17 @@ import { v7 as uuidV7 } from "uuid";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../../../src/app.js";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
+import { appendEvent } from "../../../src/bridge/events/append-event.js";
 import { AcknowledgementService, MySqlAcknowledgementRepository } from "../../../src/bridge/events/acknowledge.js";
 import type { AuthoritativeEvent } from "../../../src/bridge/events/event-contract.js";
 import type { ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
 import { MySqlReplayRepository, ReplayService } from "../../../src/bridge/events/replay.js";
+import { acknowledgeEventSequence } from "../../../src/bridge/repositories/events.js";
 import { MySqlSkyMpServerMetadataProvider } from "../../../src/bridge/repositories/servers.js";
 import { BridgeChannelCredentialService, MySqlChannelCredentialRepository } from "../../../src/bridge/security/channel-credentials.js";
 import type { ServerKeyProvider } from "../../../src/bridge/security/server-keys.js";
 import { runMigrations } from "../../../src/db/migrate.js";
+import { withTransaction } from "../../../src/db/transaction.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
 import {
   createReferenceSkyMpAdapter,
@@ -80,6 +83,8 @@ class ReplayBackedEventTransport implements ReferenceEventTransport {
     closed: boolean;
   }> = [];
 
+  constructor(private readonly onSend?: (frame: string) => void | Promise<void>) {}
+
   async connect(input: {
     target: string;
     headers: Readonly<Record<string, string>>;
@@ -91,7 +96,10 @@ class ReplayBackedEventTransport implements ReferenceEventTransport {
     const retained = { onFrame: input.onFrame, sent: [] as string[], closed: false };
     this.connections.push(retained);
     return {
-      send: async (frame) => { retained.sent.push(frame); },
+      send: async (frame) => {
+        retained.sent.push(frame);
+        await this.onSend?.(frame);
+      },
       close: async () => { retained.closed = true; },
     };
   }
@@ -316,7 +324,13 @@ describe("reference adapter against disposable authority services", () => {
       },
     });
     const http = new FastifyHttpTransport(app);
-    const events = new ReplayBackedEventTransport();
+    const events = new ReplayBackedEventTransport(async (frame) => {
+      const parsed = JSON.parse(frame) as { type?: unknown; streamId?: unknown; sequence?: unknown };
+      if (parsed.type !== "ack" || typeof parsed.streamId !== "string" || typeof parsed.sequence !== "string") return;
+      await withTransaction(database.pool, async (connection) => await acknowledgeEventSequence(
+        connection, serverId, parsed.streamId as string, BigInt(parsed.sequence as string), now,
+      ));
+    });
     const adapter = createReferenceSkyMpAdapter<PoolConnection>({
       serverId,
       keyVersion: "v1",
@@ -406,6 +420,49 @@ describe("reference adapter against disposable authority services", () => {
         events: "1",
         pending_actions: "0",
       });
+
+      await withTransaction(database.pool, async (connection) => {
+        for (let sequence = 2; sequence <= 105; sequence += 1) {
+          await appendEvent(connection, {
+            streamId: binding.eventStreamId,
+            eventType: "bridge.observation.accepted.v1",
+            correlationId: uuidV7(),
+            payload: {
+              version: 1,
+              actionType: "bridge.observation.v1",
+              bindingId: binding.bindingId,
+              characterId: binding.character.id,
+              observationKind: "presence",
+            },
+          }, { clock, random, channelKeys });
+        }
+      });
+      await events.connections[2]!.onFrame(JSON.stringify({ type: "error", version: 1, code: "replay_gap" }));
+      const firstReplayPage = await replay.loadPage({
+        serverId, streamId: binding.eventStreamId, expectedSequence: "2", limit: 100,
+      });
+      expect(firstReplayPage).toHaveLength(100);
+      for (const event of firstReplayPage) await events.deliver(2, event);
+      const remainder = await replay.loadPage({
+        serverId, streamId: binding.eventStreamId, expectedSequence: "102", limit: 100,
+      });
+      expect(remainder).toHaveLength(4);
+      for (const event of remainder) await events.deliver(2, event);
+      const replayRequests = events.connections[2]!.sent
+        .map((frame) => JSON.parse(frame) as { type: string; expectedSequence?: string })
+        .filter((frame) => frame.type === "replay_request");
+      expect(replayRequests).toEqual([
+        { type: "replay_request", version: 1, streamId: binding.eventStreamId, expectedSequence: "2" },
+        { type: "replay_request", version: 1, streamId: binding.eventStreamId, expectedSequence: "102" },
+      ]);
+      const [pagedState] = await database.pool.execute<RowDataPacket[]>(
+        `SELECT aggregate.mutations, adapter_cursor.last_sequence
+         FROM reference_adapter_aggregate aggregate
+         JOIN reference_adapter_cursors adapter_cursor ON adapter_cursor.stream_id = ?
+         WHERE aggregate.character_id = ?`,
+        [uuidToBuffer(binding.eventStreamId), uuidToBuffer(accountId)],
+      );
+      expect(pagedState).toEqual([{ mutations: "105", last_sequence: "105" }]);
 
       await adapter.close(binding.bindingId);
       const [closed] = await database.pool.execute<RowDataPacket[]>(

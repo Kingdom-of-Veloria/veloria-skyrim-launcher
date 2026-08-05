@@ -185,6 +185,13 @@ async function signedEvent(sequence: number) {
   }, channelKeys);
 }
 
+async function signedEvents(first: number, last: number) {
+  return await Promise.all(Array.from(
+    { length: last - first + 1 },
+    async (_value, index) => await signedEvent(first + index),
+  ));
+}
+
 function recordingHandler(log: string[] = []): AuthoritativeEventHandler {
   return {
     async applyEvent(event) { log.push(`event:${event.sequence}`); },
@@ -365,6 +372,12 @@ describe("reference SkyMP authoritative event application", () => {
     await client.connectEvents(binding, recordingHandler(log));
     const connection = events.connections[0]!;
     const one = await signedEvent(1);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1,
+      streamId,
+      expectedSequence: "2",
+      events: [await signedEvent(2)],
+    }));
     await connection.emit({ type: "event", version: 1, event: one });
     await connection.emit({ type: "event", version: 1, event: one });
     await connection.emit({ type: "event", version: 1, event: await signedEvent(3) });
@@ -491,6 +504,10 @@ describe("reference SkyMP authoritative event application", () => {
       });
       return jsonResponse(200, { version: 1, streamId, acknowledgedSequence: "5" });
     });
+    http.steps.push(async (request) => {
+      expect(request.target).toContain("expectedSequence=6");
+      return jsonResponse(200, { version: 1, streamId, expectedSequence: "6", events: [] });
+    });
     await client.connectEvents(binding, {
       async applyEvent(event) { order.push(`event:${event.sequence}`); },
       async applySnapshot(value) { order.push(`snapshot:${value.throughSequence}`); },
@@ -499,6 +516,159 @@ describe("reference SkyMP authoritative event application", () => {
 
     expect(order).toEqual(["recovery:loaded", "snapshot:5", "recovery:ack"]);
     expect(durableStore.writes).toEqual([{ streamId, sequence: "5" }]);
+  });
+
+  it("continues snapshot recovery through a full page, remainder, and empty terminal page", async () => {
+    const log: string[] = [];
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    const snapshot = await signSnapshotV1({
+      schemaVersion: 1,
+      streamId,
+      throughSequence: "5",
+      aggregateVersion: "5",
+      payload: { version: 1, observations: 5 },
+    }, channelKeys);
+    const recoveryId = ids[3]!;
+    const pages = [
+      { expected: "1", delivered: "5", snapshot, events: [] },
+      { expected: "6", delivered: "105", events: await signedEvents(6, 105) },
+      { expected: "106", delivered: "107", events: await signedEvents(106, 107) },
+    ];
+    for (const page of pages) {
+      http.steps.push(async (request) => {
+        expect(request.target).toContain(`expectedSequence=${page.expected}`);
+        return jsonResponse(200, {
+          version: 1,
+          streamId,
+          expectedSequence: page.expected,
+          ...(page.snapshot ? { snapshot: page.snapshot } : {}),
+          events: page.events,
+          recoveryId,
+          deliveredThroughSequence: page.delivered,
+          requiresAcknowledgement: true,
+        });
+      });
+      http.steps.push(async (request) => {
+        expect(JSON.parse(request.body.toString("utf8"))).toMatchObject({
+          recoveryId, streamId, throughSequence: page.delivered,
+        });
+        return jsonResponse(200, {
+          version: 1, streamId, acknowledgedSequence: page.delivered,
+        });
+      });
+    }
+    http.steps.push(async (request) => {
+      expect(request.target).toContain("expectedSequence=108");
+      return jsonResponse(200, { version: 1, streamId, expectedSequence: "108", events: [] });
+    });
+    await client.connectEvents(binding, recordingHandler(log));
+    await events.connections[0]!.emit({ type: "error", version: 1, code: "replay_gap" });
+
+    expect(log[0]).toBe("snapshot:5");
+    expect(log.slice(1)).toEqual(Array.from({ length: 102 }, (_value, index) => `event:${index + 6}`));
+    expect(durableStore.cursors.get(streamId)).toBe("107");
+    expect(http.steps).toEqual([]);
+  });
+
+  it("requests every full ordinary socket replay page without overlapping", async () => {
+    const log: string[] = [];
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, expectedSequence: "1", events: await signedEvents(1, 100),
+    }));
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, expectedSequence: "101", events: await signedEvents(101, 105),
+    }));
+    await client.connectEvents(binding, recordingHandler(log));
+    const connection = events.connections[0]!;
+    await connection.emit({ type: "error", version: 1, code: "replay_gap" });
+    for (const event of await signedEvents(1, 100)) {
+      await connection.emit({ type: "event", version: 1, event });
+    }
+    for (const event of await signedEvents(101, 105)) {
+      await connection.emit({ type: "event", version: 1, event });
+    }
+
+    expect(log).toHaveLength(105);
+    expect(durableStore.cursors.get(streamId)).toBe("105");
+    expect(connection.sent.map((frame) => JSON.parse(frame)).filter((frame) => frame.type === "replay_request"))
+      .toEqual([
+        { type: "replay_request", version: 1, streamId, expectedSequence: "1" },
+        { type: "replay_request", version: 1, streamId, expectedSequence: "101" },
+      ]);
+    expect(http.steps).toEqual([]);
+  });
+
+  it("resumes an acknowledged snapshot recovery from the durable cursor after reconnect", async () => {
+    const log: string[] = [];
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    const snapshot = await signSnapshotV1({
+      schemaVersion: 1, streamId, throughSequence: "5", aggregateVersion: "5",
+      payload: { version: 1, observations: 5 },
+    }, channelKeys);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, expectedSequence: "1", snapshot, events: [],
+      recoveryId: ids[3], deliveredThroughSequence: "5", requiresAcknowledgement: true,
+    }));
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, acknowledgedSequence: "5",
+    }));
+    http.steps.push(async () => { throw new Error("synthetic_disconnect_mid_recovery"); });
+    await client.connectEvents(binding, recordingHandler(log));
+    await events.connections[0]!.emit({ type: "error", version: 1, code: "replay_gap" });
+    expect(events.connections[0]!.closes).toEqual([{ code: 1008, reason: "authoritative_event_invalid" }]);
+    expect(durableStore.cursors.get(streamId)).toBe("5");
+
+    channelStep(http, Buffer.alloc(32, 0x54).toString("base64url"));
+    http.steps.push(async (request) => {
+      expect(request.target).toContain("expectedSequence=6");
+      return jsonResponse(200, {
+        version: 1, streamId, expectedSequence: "6", events: [await signedEvent(6)],
+        recoveryId: ids[3], deliveredThroughSequence: "6", requiresAcknowledgement: true,
+      });
+    });
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, acknowledgedSequence: "6",
+    }));
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1, streamId, expectedSequence: "7", events: [],
+    }));
+    await client.connectEvents(binding, recordingHandler(log));
+    await events.connections[1]!.emit({ type: "error", version: 1, code: "replay_gap" });
+
+    expect(log).toEqual(["snapshot:5", "event:6"]);
+    expect(durableStore.cursors.get(streamId)).toBe("6");
+  });
+
+  it("fails closed when a recovery page makes no durable progress", async () => {
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1,
+      streamId,
+      expectedSequence: "1",
+      events: [],
+      recoveryId: ids[3],
+      deliveredThroughSequence: "0",
+      requiresAcknowledgement: true,
+    }));
+    await client.connectEvents(binding, recordingHandler());
+    await events.connections[0]!.emit({ type: "error", version: 1, code: "replay_gap" });
+
+    expect(durableStore.writes).toEqual([]);
+    expect(events.connections[0]!.closes).toEqual([{ code: 1008, reason: "snapshot_invalid" }]);
+    expect(http.requests.filter((request) => request.target.includes("recovery/ack"))).toEqual([]);
   });
 
   it("reconnects from the durable cursor without duplicate aggregate mutation and closes the binding", async () => {
