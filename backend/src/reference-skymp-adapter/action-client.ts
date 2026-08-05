@@ -18,6 +18,25 @@ export interface ActionIntent<TIntent> {
 
 export type ActionResult<TResult> = ActionResultV1<TResult>;
 
+export interface PreparedActionIntent<TIntent = unknown> {
+  readonly handle: string;
+  readonly bindingId: string;
+  readonly __intent?: TIntent;
+}
+
+export interface PendingActionRecord {
+  handle: string;
+  bindingId: string;
+  correlationId: string;
+  exactBody: Uint8Array;
+}
+
+export interface PendingActionStore {
+  save(record: PendingActionRecord): Promise<void>;
+  load(handle: string): Promise<PendingActionRecord | undefined>;
+  delete(handle: string): Promise<void>;
+}
+
 function exactAction(value: unknown): value is ActionIntent<{ observationKind: "presence" | "interaction" | "world_state" }> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -45,9 +64,10 @@ export class ActionClient {
     http: ReferenceHttpTransport;
     random: Pick<ReferenceAdapterRandom, "uuidV7">;
     bindings: Map<string, RetainedAdmissionBinding>;
+    pendingActions: PendingActionStore;
   }) {}
 
-  async submit<TIntent, TResult>(bindingId: string, action: ActionIntent<TIntent>): Promise<ActionResult<TResult>> {
+  async prepare<TIntent>(bindingId: string, action: ActionIntent<TIntent>): Promise<PreparedActionIntent<TIntent>> {
     const retained = this.options.bindings.get(bindingId);
     if (!retained) throw new Error("binding_not_found");
     if (!exactAction(action)) {
@@ -76,6 +96,31 @@ export class ActionClient {
       intent: { observationKind: action.intent.observationKind },
     };
     const exactBody = stableJsonBytes(envelope);
+    await this.options.pendingActions.save({
+      handle: idempotencyKey,
+      bindingId,
+      correlationId,
+      exactBody,
+    });
+    return Object.freeze({ handle: idempotencyKey, bindingId });
+  }
+
+  async submit<TIntent, TResult>(
+    bindingId: string,
+    action: ActionIntent<TIntent> | PreparedActionIntent<TIntent>,
+  ): Promise<ActionResult<TResult>> {
+    const prepared = exactPreparedAction(action)
+      ? action
+      : await this.prepare(bindingId, action);
+    if (prepared.bindingId !== bindingId || !this.options.bindings.has(bindingId)) {
+      throw new Error("binding_not_found");
+    }
+    const pending = await this.options.pendingActions.load(prepared.handle);
+    if (!pending || pending.bindingId !== bindingId || pending.handle !== prepared.handle
+      || !uuidV7Pattern.test(pending.handle) || !uuidV7Pattern.test(pending.correlationId)) {
+      throw new Error("prepared_action_not_found");
+    }
+    const exactBody = Buffer.from(pending.exactBody);
     let response;
     try {
       response = await this.options.http.request(this.options.signer.sign(
@@ -86,11 +131,22 @@ export class ActionClient {
         "POST", "/internal/skymp/v1/actions", exactBody,
       ));
     }
-    if (response.statusCode !== 200) throw responseError(response);
+    if (response.statusCode !== 200) {
+      await this.options.pendingActions.delete(prepared.handle);
+      throw responseError(response);
+    }
     const parsed = decodeJsonResponse(response);
-    if (!isBridgeObservationActionResultV1(parsed) || parsed.correlationId !== correlationId) {
+    if (!isBridgeObservationActionResultV1(parsed) || parsed.correlationId !== pending.correlationId) {
       throw new Error("action_response_invalid");
     }
+    await this.options.pendingActions.delete(prepared.handle);
     return parsed as ActionResult<TResult>;
   }
+}
+
+function exactPreparedAction(value: unknown): value is PreparedActionIntent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 2 && typeof record.handle === "string"
+    && uuidV7Pattern.test(record.handle) && typeof record.bindingId === "string";
 }

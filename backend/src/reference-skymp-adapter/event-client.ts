@@ -74,7 +74,7 @@ function recoveryPage(value: unknown, binding: AdmissionBinding, expectedSequenc
   return value as unknown as RecoveryPage;
 }
 
-export class EventClient {
+export class EventClient<TTransaction = unknown> {
   readonly #channels = new Map<string, { channel: EventChannel; close(reason: string): Promise<void> }>();
 
   constructor(private readonly options: {
@@ -82,10 +82,10 @@ export class EventClient {
     http: ReferenceHttpTransport;
     events: ReferenceEventTransport;
     channelKeys: ChannelKeyProvider;
-    durableStore: DurableSequenceStore;
+    durableStore: DurableSequenceStore<TTransaction>;
   }) {}
 
-  async connect(binding: AdmissionBinding, handler: AuthoritativeEventHandler): Promise<EventChannel> {
+  async connect(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel> {
     await this.#channels.get(binding.bindingId)?.close("channel_replaced");
     const credentialResponse = await this.options.http.request(this.options.signer.sign(
       "POST", "/internal/skymp/v1/channels", stableJsonBytes({}),
@@ -100,6 +100,7 @@ export class EventClient {
     });
     let connection: ReferenceEventConnection | undefined;
     let closed = false;
+    let replayExpected: string | undefined;
     let tail = Promise.resolve();
     const closeInvalid = async (reason: string) => {
       if (closed) return;
@@ -110,7 +111,7 @@ export class EventClient {
     const onFrame = (frame: string | Uint8Array) => {
       const operation = tail.then(async () => {
         if (closed) return;
-        await this.handleFrame(binding, applier, connection!, frame);
+        replayExpected = await this.handleFrame(binding, applier, connection!, frame, replayExpected);
       });
       tail = operation.catch(async (error) => {
         const reason = error instanceof Error && error.message === "snapshot_invalid"
@@ -150,10 +151,11 @@ export class EventClient {
 
   private async handleFrame(
     binding: AdmissionBinding,
-    applier: EventApplier,
+    applier: EventApplier<TTransaction>,
     connection: ReferenceEventConnection,
     encoded: string | Uint8Array,
-  ): Promise<void> {
+    replayExpected: string | undefined,
+  ): Promise<string | undefined> {
     let frame: unknown;
     try {
       const body = typeof encoded === "string" ? encoded : Buffer.from(encoded).toString("utf8");
@@ -166,31 +168,45 @@ export class EventClient {
       if (frame.event.streamId !== binding.eventStreamId) throw new Error("authoritative_event_invalid");
       const result = await applier.applyEvent(frame.event);
       if (result.outcome === "gap") {
+        if (replayExpected !== undefined) return replayExpected;
         await connection.send(JSON.stringify({
           type: "replay_request", version: 1, streamId: frame.event.streamId,
           expectedSequence: result.expectedSequence,
         }));
-        return;
+        return result.expectedSequence;
       }
       await connection.send(JSON.stringify({
         type: "ack", version: 1, streamId: frame.event.streamId, sequence: result.sequence,
       }));
-      return;
+      return replayExpected !== undefined && result.sequence === replayExpected ? undefined : replayExpected;
     }
     if (Value.Check(ErrorFrameV1Schema, frame) && frame.code === "replay_gap") {
-      await this.recover(binding, applier);
-      return;
+      await this.recover(binding, applier, connection);
+      return undefined;
     }
     throw new Error("authoritative_event_invalid");
   }
 
-  private async recover(binding: AdmissionBinding, applier: EventApplier): Promise<void> {
+  private async recover(
+    binding: AdmissionBinding,
+    applier: EventApplier<TTransaction>,
+    connection: ReferenceEventConnection,
+  ): Promise<void> {
     const expectedSequence = await applier.expectedSequence(binding.eventStreamId);
     const target = `/internal/skymp/v1/events?streamId=${binding.eventStreamId}&expectedSequence=${expectedSequence}&limit=100`;
     const response = await this.options.http.request(this.options.signer.sign("GET", target, Buffer.alloc(0)));
     if (response.statusCode !== 200) throw responseError(response);
     const page = recoveryPage(decodeJsonResponse(response), binding, expectedSequence);
     if (!page) throw new Error("snapshot_invalid");
+    if (page.events.some((event) => event.streamId !== binding.eventStreamId)) {
+      throw new Error("authoritative_event_invalid");
+    }
+    if (!page.snapshot && !page.requiresAcknowledgement && page.events.length > 0) {
+      await connection.send(JSON.stringify({
+        type: "replay_request", version: 1, streamId: binding.eventStreamId, expectedSequence,
+      }));
+      return;
+    }
     if (page.snapshot) await applier.applySnapshot(page.snapshot, binding.eventStreamId);
     for (const event of page.events) {
       const result = await applier.applyEvent(event);

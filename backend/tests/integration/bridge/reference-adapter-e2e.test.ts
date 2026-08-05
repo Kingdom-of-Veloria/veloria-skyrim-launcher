@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import type { Pool, RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { Redis } from "ioredis";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { v7 as uuidV7 } from "uuid";
@@ -18,6 +18,8 @@ import { uuidToBuffer } from "../../../src/db/uuid.js";
 import {
   createReferenceSkyMpAdapter,
   type DurableSequenceStore,
+  type PendingActionRecord,
+  type PendingActionStore,
   type ReferenceEventConnection,
   type ReferenceEventTransport,
   type ReferenceHttpRequest,
@@ -47,7 +49,7 @@ let redis: IoredisStore;
 class FastifyHttpTransport implements ReferenceHttpTransport {
   readonly actionBodies: Buffer[] = [];
   readonly actionNonces: string[] = [];
-  #lostFirstActionResponse = false;
+  #lostActionResponses = 0;
 
   constructor(private readonly app: Awaited<ReturnType<typeof buildApp>>) {}
 
@@ -61,8 +63,8 @@ class FastifyHttpTransport implements ReferenceHttpTransport {
     if (request.target === "/internal/skymp/v1/actions") {
       this.actionBodies.push(Buffer.from(request.body));
       this.actionNonces.push(request.headers["x-kov-nonce"]!);
-      if (!this.#lostFirstActionResponse) {
-        this.#lostFirstActionResponse = true;
+      if (this.#lostActionResponses < 2) {
+        this.#lostActionResponses += 1;
         expect(response.statusCode).toBe(200);
         throw new Error("synthetic_response_lost_after_commit");
       }
@@ -99,7 +101,7 @@ class ReplayBackedEventTransport implements ReferenceEventTransport {
   }
 }
 
-class MySqlAdapterSequenceStore implements DurableSequenceStore {
+class MySqlAdapterSequenceStore implements DurableSequenceStore<PoolConnection> {
   constructor(private readonly pool: Pool) {}
 
   async load(streamId: string): Promise<string | undefined> {
@@ -110,11 +112,86 @@ class MySqlAdapterSequenceStore implements DurableSequenceStore {
     return rows[0] ? String(rows[0].last_sequence) : undefined;
   }
 
-  async save(streamId: string, sequence: string): Promise<void> {
+  async transact<TResult>(
+    streamId: string,
+    operation: (
+      transaction: PoolConnection,
+      currentSequence: string,
+    ) => Promise<{ result: TResult; appliedSequence?: string }>,
+  ): Promise<TResult> {
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      await connection.execute(
+        "INSERT IGNORE INTO reference_adapter_cursors (stream_id, last_sequence) VALUES (?, 0)",
+        [uuidToBuffer(streamId)],
+      );
+      const [rows] = await connection.execute<RowDataPacket[]>(
+        "SELECT last_sequence FROM reference_adapter_cursors WHERE stream_id = ? FOR UPDATE",
+        [uuidToBuffer(streamId)],
+      );
+      const outcome = await operation(connection, String(rows[0]!.last_sequence));
+      if (outcome.appliedSequence !== undefined) {
+        await connection.execute(
+          "UPDATE reference_adapter_cursors SET last_sequence = ? WHERE stream_id = ?",
+          [outcome.appliedSequence, uuidToBuffer(streamId)],
+        );
+      }
+      await connection.commit();
+      return outcome.result;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+}
+
+class MySqlPendingActionStore implements PendingActionStore {
+  constructor(private readonly pool: Pool) {}
+
+  async save(record: PendingActionRecord): Promise<void> {
     await this.pool.execute(
-      `INSERT INTO reference_adapter_cursors (stream_id, last_sequence) VALUES (?, ?)
-       ON DUPLICATE KEY UPDATE last_sequence = GREATEST(last_sequence, VALUES(last_sequence))`,
-      [uuidToBuffer(streamId), sequence],
+      `INSERT INTO reference_adapter_pending_actions
+         (handle_id, binding_id, correlation_id, exact_body)
+       VALUES (?, ?, ?, ?)`,
+      [uuidToBuffer(record.handle), uuidToBuffer(record.bindingId),
+        uuidToBuffer(record.correlationId), Buffer.from(record.exactBody)],
+    );
+  }
+
+  async load(handle: string): Promise<PendingActionRecord | undefined> {
+    const [rows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT LOWER(CONCAT(
+          HEX(SUBSTR(handle_id, 1, 4)), '-', HEX(SUBSTR(handle_id, 5, 2)), '-',
+          HEX(SUBSTR(handle_id, 7, 2)), '-', HEX(SUBSTR(handle_id, 9, 2)), '-',
+          HEX(SUBSTR(handle_id, 11, 6)))) AS handle,
+        LOWER(CONCAT(
+          HEX(SUBSTR(binding_id, 1, 4)), '-', HEX(SUBSTR(binding_id, 5, 2)), '-',
+          HEX(SUBSTR(binding_id, 7, 2)), '-', HEX(SUBSTR(binding_id, 9, 2)), '-',
+          HEX(SUBSTR(binding_id, 11, 6)))) AS binding_id,
+        LOWER(CONCAT(
+          HEX(SUBSTR(correlation_id, 1, 4)), '-', HEX(SUBSTR(correlation_id, 5, 2)), '-',
+          HEX(SUBSTR(correlation_id, 7, 2)), '-', HEX(SUBSTR(correlation_id, 9, 2)), '-',
+          HEX(SUBSTR(correlation_id, 11, 6)))) AS correlation_id,
+        exact_body
+       FROM reference_adapter_pending_actions WHERE handle_id = ?`,
+      [uuidToBuffer(handle)],
+    );
+    const row = rows[0];
+    return row ? {
+      handle: String(row.handle),
+      bindingId: String(row.binding_id),
+      correlationId: String(row.correlation_id),
+      exactBody: Buffer.from(row.exact_body as Uint8Array),
+    } : undefined;
+  }
+
+  async delete(handle: string): Promise<void> {
+    await this.pool.execute(
+      "DELETE FROM reference_adapter_pending_actions WHERE handle_id = ?",
+      [uuidToBuffer(handle)],
     );
   }
 }
@@ -127,6 +204,14 @@ async function seedAuthority(): Promise<void> {
      ) VALUES (?, 'test', 'active', 'Task Nine Synthetic', 'v1', NULL,
        '{"version":1,"allowed":["admission","actions","events"]}', ?, ?)`,
     [uuidToBuffer(serverId), now, now],
+  );
+  await database.pool.execute(
+    `CREATE TABLE reference_adapter_pending_actions (
+       handle_id BINARY(16) NOT NULL PRIMARY KEY,
+       binding_id BINARY(16) NOT NULL,
+       correlation_id BINARY(16) NOT NULL,
+       exact_body BLOB NOT NULL
+     )`,
   );
   await database.pool.execute(
     `INSERT INTO accounts (
@@ -232,7 +317,7 @@ describe("reference adapter against disposable authority services", () => {
     });
     const http = new FastifyHttpTransport(app);
     const events = new ReplayBackedEventTransport();
-    const adapter = createReferenceSkyMpAdapter({
+    const adapter = createReferenceSkyMpAdapter<PoolConnection>({
       serverId,
       keyVersion: "v1",
       requestSecret,
@@ -240,13 +325,14 @@ describe("reference adapter against disposable authority services", () => {
       http,
       events,
       durableStore: new MySqlAdapterSequenceStore(database.pool),
+      pendingActions: new MySqlPendingActionStore(database.pool),
       clock,
       random: { nonce: () => randomBytes(24).toString("base64url"), uuidV7 },
     });
 
     try {
       const binding = await adapter.admit(ticket, "actor:task-nine");
-      const action = await adapter.submit(binding.bindingId, {
+      const prepared = await adapter.prepare(binding.bindingId, {
         actionType: "bridge.observation.v1",
         actionVersion: 1,
         targets: [{ type: "world", reference: "world:task-nine" }],
@@ -254,10 +340,15 @@ describe("reference adapter against disposable authority services", () => {
         observedAt: now.toISOString(),
         intent: { observationKind: "presence" },
       });
+      await expect(adapter.submit(binding.bindingId, prepared))
+        .rejects.toThrow("synthetic_response_lost_after_commit");
+      const action = await adapter.submit(binding.bindingId, prepared);
       expect(action).toMatchObject({ code: "accepted", result: { observed: true, aggregateVersion: "1" } });
-      expect(http.actionBodies).toHaveLength(2);
+      expect(http.actionBodies).toHaveLength(3);
       expect(http.actionBodies[1]).toEqual(http.actionBodies[0]);
+      expect(http.actionBodies[2]).toEqual(http.actionBodies[0]);
       expect(http.actionNonces[1]).not.toBe(http.actionNonces[0]);
+      expect(new Set(http.actionNonces).size).toBe(3);
 
       const authoritative = await replay.loadPage({
         serverId,
@@ -266,26 +357,39 @@ describe("reference adapter against disposable authority services", () => {
         limit: 100,
       });
       expect(authoritative).toHaveLength(1);
+      const crashingHandler = {
+        async applyEvent(_event: AuthoritativeEvent, transaction: PoolConnection) {
+          await transaction.execute(
+            "UPDATE reference_adapter_aggregate SET mutations = mutations + 1 WHERE character_id = ?",
+            [uuidToBuffer(accountId)],
+          );
+          throw new Error("synthetic_crash_before_cursor_commit");
+        },
+        async applySnapshot() { throw new Error("unexpected_snapshot"); },
+      };
+      await adapter.connectEvents(binding, crashingHandler);
+      await events.deliver(0, authoritative[0]!);
+      expect(events.connections[0]!.closed).toBe(true);
       const handler = {
-        async applyEvent() {
-          await database.pool.execute(
+        async applyEvent(_event: AuthoritativeEvent, transaction: PoolConnection) {
+          await transaction.execute(
             "UPDATE reference_adapter_aggregate SET mutations = mutations + 1 WHERE character_id = ?",
             [uuidToBuffer(accountId)],
           );
         },
         async applySnapshot() { throw new Error("unexpected_snapshot"); },
       };
-      const firstChannel = await adapter.connectEvents(binding, handler);
-      await events.deliver(0, authoritative[0]!);
-      await firstChannel.close();
       await adapter.connectEvents(binding, handler);
       await events.deliver(1, authoritative[0]!);
+      await adapter.connectEvents(binding, handler);
+      await events.deliver(2, authoritative[0]!);
 
       const [state] = await database.pool.execute<RowDataPacket[]>(
         `SELECT aggregate.mutations, adapter_cursor.last_sequence, ticket.consumed_at,
            binding.state AS binding_state,
            (SELECT COUNT(*) FROM action_requests) AS actions,
-           (SELECT COUNT(*) FROM outbox_events) AS events
+           (SELECT COUNT(*) FROM outbox_events) AS events,
+           (SELECT COUNT(*) FROM reference_adapter_pending_actions) AS pending_actions
          FROM reference_adapter_aggregate aggregate
          JOIN reference_adapter_cursors adapter_cursor ON adapter_cursor.stream_id = ?
          JOIN game_tickets ticket ON ticket.id = ?
@@ -300,6 +404,7 @@ describe("reference adapter against disposable authority services", () => {
         binding_state: "active",
         actions: "1",
         events: "1",
+        pending_actions: "0",
       });
 
       await adapter.close(binding.bindingId);

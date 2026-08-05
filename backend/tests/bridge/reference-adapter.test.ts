@@ -7,6 +7,8 @@ import {
   createReferenceSkyMpAdapter,
   type AuthoritativeEventHandler,
   type DurableSequenceStore,
+  type PendingActionRecord,
+  type PendingActionStore,
   type ReferenceEventConnection,
   type ReferenceEventTransport,
   type ReferenceHttpRequest,
@@ -61,10 +63,35 @@ class MemoryDurableStore implements DurableSequenceStore {
     return this.cursors.get(stream);
   }
 
-  async save(stream: string, sequence: string): Promise<void> {
-    this.writes.push({ streamId: stream, sequence });
-    this.cursors.set(stream, sequence);
+  async transact<TResult>(
+    stream: string,
+    operation: (transaction: undefined, currentSequence: string) => Promise<{
+      result: TResult;
+      appliedSequence?: string;
+    }>,
+  ): Promise<TResult> {
+    const outcome = await operation(undefined, this.cursors.get(stream) ?? "0");
+    if (outcome.appliedSequence !== undefined) {
+      this.writes.push({ streamId: stream, sequence: outcome.appliedSequence });
+      this.cursors.set(stream, outcome.appliedSequence);
+    }
+    return outcome.result;
   }
+}
+
+class MemoryPendingActionStore implements PendingActionStore {
+  readonly records = new Map<string, PendingActionRecord>();
+
+  async save(record: PendingActionRecord): Promise<void> {
+    this.records.set(record.handle, { ...record, exactBody: Buffer.from(record.exactBody) });
+  }
+
+  async load(handle: string): Promise<PendingActionRecord | undefined> {
+    const record = this.records.get(handle);
+    return record ? { ...record, exactBody: Buffer.from(record.exactBody) } : undefined;
+  }
+
+  async delete(handle: string): Promise<void> { this.records.delete(handle); }
 }
 
 class SyntheticConnection implements ReferenceEventConnection {
@@ -108,6 +135,7 @@ function harness() {
     http,
     events,
     durableStore,
+    pendingActions: new MemoryPendingActionStore(),
     clock: { now: () => new Date(now) },
     random: {
       nonce: () => `adapter-random-nonce-${String(++nonceIndex).padStart(4, "0")}`,
@@ -254,6 +282,44 @@ describe("reference SkyMP admission and actions", () => {
     expect(envelope.correlationId).toMatch(/^[0-9a-f-]{14}7[0-9a-f-]+$/u);
   });
 
+  it("reuses a prepared intent after two ambiguous response losses", async () => {
+    const { client, http } = harness();
+    admitStep(http);
+    await client.admit(ticket, "actor:river-01");
+    const action = {
+      actionType: "bridge.observation.v1" as const,
+      actionVersion: 1 as const,
+      targets: [{ type: "world" as const, reference: "world:veloria" }],
+      worldInstance: "world:veloria",
+      observedAt: now.toISOString(),
+      intent: { observationKind: "presence" as const },
+    };
+    const prepared = await client.prepare(bindingId, action);
+    http.steps.push(
+      async () => { throw new Error("synthetic_response_lost_one"); },
+      async () => { throw new Error("synthetic_response_lost_two"); },
+    );
+    await expect(client.submit(bindingId, prepared)).rejects.toThrow("synthetic_response_lost_two");
+    http.steps.push(async (request) => {
+      const envelope = JSON.parse(request.body.toString("utf8")) as { correlationId: string };
+      return jsonResponse(200, {
+        version: 1,
+        code: "accepted",
+        actionType: "bridge.observation.v1",
+        actionVersion: 1,
+        correlationId: envelope.correlationId,
+        result: { observed: true, aggregateVersion: "1" },
+      });
+    });
+    await expect(client.submit(bindingId, prepared)).resolves.toMatchObject({ code: "accepted" });
+
+    const attempts = http.requests.filter((request) => request.target === "/internal/skymp/v1/actions");
+    expect(attempts).toHaveLength(3);
+    expect(attempts[1]!.body).toEqual(attempts[0]!.body);
+    expect(attempts[2]!.body).toEqual(attempts[0]!.body);
+    expect(new Set(attempts.map((request) => request.headers["x-kov-nonce"])).size).toBe(3);
+  });
+
   it("rejects client-supplied trusted IDs and actor identity fields before transport", async () => {
     const { client, http } = harness();
     admitStep(http);
@@ -302,6 +368,7 @@ describe("reference SkyMP authoritative event application", () => {
     await connection.emit({ type: "event", version: 1, event: one });
     await connection.emit({ type: "event", version: 1, event: one });
     await connection.emit({ type: "event", version: 1, event: await signedEvent(3) });
+    await connection.emit({ type: "event", version: 1, event: await signedEvent(4) });
 
     expect(log).toEqual(["event:1"]);
     expect(durableStore.writes).toEqual([{ streamId, sequence: "1" }]);
@@ -313,6 +380,80 @@ describe("reference SkyMP authoritative event application", () => {
     await connection.emit({ type: "event", version: 1, event: await signedEvent(2) });
     await connection.emit({ type: "event", version: 1, event: await signedEvent(3) });
     expect(log).toEqual(["event:1", "event:2", "event:3"]);
+  });
+
+  it("rejects a MAC-valid recovered event from another stream", async () => {
+    const log: string[] = [];
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    const otherStream = "01989c90-0000-7000-8000-000000000399";
+    const crossStream = await signAuthoritativeEventV1({
+      eventId: "01989c90-0000-7000-8000-000000000599",
+      streamId: otherStream,
+      sequence: "1",
+      schemaVersion: 1,
+      eventType: "bridge.observation.accepted.v1",
+      createdAt: new Date(now.getTime() + 1_000).toISOString(),
+      payload: {
+        version: 1,
+        actionType: "bridge.observation.v1",
+        aggregateVersion: "1",
+        bindingId,
+        characterId,
+        observationKind: "presence",
+      },
+    }, channelKeys);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1,
+      streamId,
+      expectedSequence: "1",
+      events: [crossStream],
+    }));
+    await client.connectEvents(binding, recordingHandler(log));
+    await events.connections[0]!.emit({ type: "error", version: 1, code: "replay_gap" });
+
+    expect(log).toEqual([]);
+    expect(durableStore.writes).toEqual([]);
+    expect(events.connections[0]!.closes).toEqual([{ code: 1008, reason: "authoritative_event_invalid" }]);
+  });
+
+  it("routes ordinary recovery through socket replay and ACKs only after durable application", async () => {
+    const order: string[] = [];
+    const { client, http, events, durableStore } = harness();
+    admitStep(http);
+    const binding = await client.admit(ticket, "actor:river-01");
+    channelStep(http);
+    http.steps.push(async () => jsonResponse(200, {
+      version: 1,
+      streamId,
+      expectedSequence: "1",
+      events: [await signedEvent(1)],
+    }));
+    await client.connectEvents(binding, {
+      async applyEvent(event) { order.push(`event:${event.sequence}`); },
+      async applySnapshot(snapshot) { order.push(`snapshot:${snapshot.throughSequence}`); },
+    });
+    const connection = events.connections[0]!;
+    const originalSend = connection.send.bind(connection);
+    connection.send = async (frame: string) => {
+      order.push(`ack:${durableStore.cursors.get(streamId) ?? "none"}`);
+      await originalSend(frame);
+    };
+    await connection.emit({ type: "error", version: 1, code: "replay_gap" });
+
+    expect(order).toEqual(["ack:none"]);
+    expect(connection.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "replay_request", version: 1, streamId, expectedSequence: "1" },
+    ]);
+    await connection.emit({ type: "event", version: 1, event: await signedEvent(1) });
+
+    expect(order).toEqual(["ack:none", "event:1", "ack:1"]);
+    expect(connection.sent.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "replay_request", version: 1, streamId, expectedSequence: "1" },
+      { type: "ack", version: 1, streamId, sequence: "1" },
+    ]);
   });
 
   it("verifies and applies a signed snapshot, durably advances, then acknowledges recovery", async () => {

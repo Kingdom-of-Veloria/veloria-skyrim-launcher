@@ -2,7 +2,13 @@ import { randomBytes } from "node:crypto";
 import { v7 as uuidV7 } from "uuid";
 import type { ChannelKeyProvider } from "../bridge/events/event-mac.js";
 import { stableJsonBytes } from "../bridge/protocol/action-result.js";
-import { ActionClient, type ActionIntent, type ActionResult } from "./action-client.js";
+import {
+  ActionClient,
+  type ActionIntent,
+  type ActionResult,
+  type PendingActionStore,
+  type PreparedActionIntent,
+} from "./action-client.js";
 import { AdmissionClient, type AdmissionBinding, type RetainedAdmissionBinding } from "./admission-client.js";
 import type { AuthoritativeEventHandler, DurableSequenceStore } from "./event-applier.js";
 import { EventClient, type EventChannel, type ReferenceEventTransport } from "./event-client.js";
@@ -13,24 +19,29 @@ import {
   type ReferenceHttpTransport,
 } from "./http-signer.js";
 
-export interface SkyMpBridgeClient {
+export interface SkyMpBridgeClient<TTransaction = unknown> {
   admit(ticket: string, actorRef: string): Promise<AdmissionBinding>;
-  submit<TIntent, TResult>(bindingId: string, action: ActionIntent<TIntent>): Promise<ActionResult<TResult>>;
-  connectEvents(binding: AdmissionBinding, handler: AuthoritativeEventHandler): Promise<EventChannel>;
+  prepare<TIntent>(bindingId: string, action: ActionIntent<TIntent>): Promise<PreparedActionIntent<TIntent>>;
+  submit<TIntent, TResult>(
+    bindingId: string,
+    action: ActionIntent<TIntent> | PreparedActionIntent<TIntent>,
+  ): Promise<ActionResult<TResult>>;
+  connectEvents(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel>;
   close(bindingId: string): Promise<void>;
 }
 
-export function createReferenceSkyMpAdapter(options: {
+export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
   serverId: string;
   keyVersion: string;
   requestSecret: Uint8Array;
   channelKeys: ChannelKeyProvider;
   http: ReferenceHttpTransport;
   events: ReferenceEventTransport;
-  durableStore: DurableSequenceStore;
+  durableStore: DurableSequenceStore<TTransaction>;
+  pendingActions: PendingActionStore;
   clock?: { now(): Date };
   random?: ReferenceAdapterRandom;
-}): SkyMpBridgeClient {
+}): SkyMpBridgeClient<TTransaction> {
   const random = options.random ?? {
     nonce: () => randomBytes(24).toString("base64url"),
     uuidV7,
@@ -44,7 +55,9 @@ export function createReferenceSkyMpAdapter(options: {
   });
   const bindings = new Map<string, RetainedAdmissionBinding>();
   const admission = new AdmissionClient({ signer, http: options.http, bindings });
-  const actions = new ActionClient({ signer, http: options.http, random, bindings });
+  const actions = new ActionClient({
+    signer, http: options.http, random, bindings, pendingActions: options.pendingActions,
+  });
   const eventClient = new EventClient({
     signer,
     http: options.http,
@@ -55,6 +68,8 @@ export function createReferenceSkyMpAdapter(options: {
 
   return Object.freeze({
     admit: async (ticket: string, actorRef: string) => await admission.admit(ticket, actorRef),
+    prepare: async <TIntent>(bindingId: string, action: ActionIntent<TIntent>) =>
+      await actions.prepare(bindingId, action),
     submit: async <TIntent, TResult>(bindingId: string, action: ActionIntent<TIntent>) =>
       await actions.submit<TIntent, TResult>(bindingId, action),
     connectEvents: async (binding: AdmissionBinding, handler: AuthoritativeEventHandler) => {
@@ -82,6 +97,12 @@ export type {
   ReferenceHttpTransport,
 } from "./http-signer.js";
 export type { AdmissionBinding } from "./admission-client.js";
-export type { ActionIntent, ActionResult } from "./action-client.js";
+export type {
+  ActionIntent,
+  ActionResult,
+  PendingActionRecord,
+  PendingActionStore,
+  PreparedActionIntent,
+} from "./action-client.js";
 export type { AuthoritativeEventHandler, DurableSequenceStore } from "./event-applier.js";
 export type { EventChannel, ReferenceEventConnection, ReferenceEventTransport } from "./event-client.js";
