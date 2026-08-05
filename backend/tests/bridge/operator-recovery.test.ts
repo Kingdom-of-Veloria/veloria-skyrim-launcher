@@ -1,0 +1,93 @@
+import { readFile } from "node:fs/promises";
+import { describe, expect, it } from "vitest";
+import Fastify from "fastify";
+import { registerBridgeOperationsRoutes, type BridgeOperations } from "../../src/routes/internal/bridge-operations.js";
+
+const correlationId = "01989c50-0000-7000-8000-000000000104";
+const serverId = "01989c50-0000-7000-8000-000000000105";
+const streamId = "01989c50-0000-7000-8000-000000000106";
+
+function operations(): BridgeOperations & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    authenticate: async (capability) => capability === "operator-capability-32-bytes-long" ? { operatorId: "operator:one" } : null,
+    audit: async (entry) => { calls.push(`audit:${entry.phase}:${entry.outcome}:${entry.reason}:${entry.correlationId}`); },
+    disableServer: async () => { calls.push("disable"); },
+    rotateServerKeyMetadata: async () => { calls.push("rotate"); },
+    inspectQuarantine: async () => ({ state: "quarantined", deliveryAttempts: 5 }),
+    releaseQuarantine: async () => { calls.push("release"); },
+    inspectCursor: async () => ({ acknowledgedSequence: "12" }),
+    disconnectChannel: async () => { calls.push("disconnect"); return true; },
+  };
+}
+
+async function appFor(service: BridgeOperations, mode: "test" | "production" = "test") {
+  const app = Fastify();
+  await registerBridgeOperationsRoutes(app, { mode, operations: service, clock: { now: () => new Date("2026-08-04T12:00:00.000Z") } });
+  await app.ready();
+  return app;
+}
+
+const headers = {
+  authorization: "BridgeOperator operator-capability-32-bytes-long",
+  "x-operator-reason": "approved maintenance window",
+  "x-correlation-id": correlationId,
+};
+
+describe("private bridge operator recovery", () => {
+  it("uses separate operator authentication, fails closed, and audits rejected attempts", async () => {
+    const service = operations();
+    const app = await appFor(service);
+    const response = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers: { ...headers, authorization: "BridgeOperator wrong" } });
+    expect(response.statusCode).toBe(401);
+    expect(service.calls).toEqual([
+      expect.stringContaining("audit:attempt:rejected"),
+      expect.stringContaining("audit:outcome:rejected"),
+    ]);
+    expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+    await app.close();
+  });
+
+  it("requires reason and correlation ID and audits attempt and accepted outcome", async () => {
+    const service = operations();
+    const app = await appFor(service);
+    const response = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers });
+    expect(response.statusCode).toBe(204);
+    expect(service.calls).toEqual([
+      expect.stringContaining("audit:attempt:accepted:approved maintenance window"),
+      "disable",
+      expect.stringContaining("audit:outcome:accepted:approved maintenance window"),
+    ]);
+    const missingReason = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers: { authorization: headers.authorization, "x-correlation-id": correlationId } });
+    expect(missingReason.statusCode).toBe(400);
+    await app.close();
+  });
+
+  it("covers key metadata rotation, quarantine inspection/release, cursor inspection, and forced disconnect", async () => {
+    const service = operations();
+    const app = await appFor(service);
+    expect((await app.inject({ method: "PUT", url: `/internal/operations/bridge/v1/servers/${serverId}/key-versions`, headers, payload: { currentKeyVersion: "v2", nextKeyVersion: "v3" } })).statusCode).toBe(204);
+    expect((await app.inject({ method: "GET", url: `/internal/operations/bridge/v1/quarantine/${streamId}`, headers })).json()).toEqual({ state: "quarantined", deliveryAttempts: 5 });
+    expect((await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/quarantine/${streamId}/release`, headers })).statusCode).toBe(204);
+    expect((await app.inject({ method: "GET", url: `/internal/operations/bridge/v1/cursors/${serverId}/${streamId}`, headers })).json()).toEqual({ acknowledgedSequence: "12" });
+    expect((await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/channels/${serverId}/disconnect`, headers })).statusCode).toBe(204);
+    expect(service.calls).toEqual(expect.arrayContaining(["rotate", "release", "disconnect"]));
+    await app.close();
+  });
+
+  it("requires trusted HTTPS proxy attestation in production", async () => {
+    const service = operations();
+    const app = await appFor(service, "production");
+    const response = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers: { ...headers, "x-forwarded-proto": "https" }, remoteAddress: "203.0.113.8" });
+    expect(response.statusCode).toBe(403);
+    await app.close();
+  });
+
+  it("documents a two-person production recovery procedure", async () => {
+    const runbook = await readFile(new URL("../../docs/skymp-bridge-operator-recovery.md", import.meta.url), "utf8");
+    expect(runbook).toMatch(/two-person/i);
+    expect(runbook).toMatch(/approver/i);
+    expect(runbook).toMatch(/correlation ID/i);
+  });
+});

@@ -81,6 +81,7 @@ import {
   MySqlSnapshotRepository,
   SnapshotMacVerifier,
 } from "./bridge/events/snapshot-provider.js";
+import { registerBridgeOperationsRoutes, type BridgeOperations } from "./routes/internal/bridge-operations.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -124,6 +125,9 @@ export interface BuildAppOptions {
     sockets: { closeAll(code: number, reason: string): void | Promise<void> };
     pool?: { end(): Promise<void> };
     drainTimeoutMs?: number;
+  };
+  bridgeOperations?: {
+    operations: BridgeOperations;
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
   passwordService?: PasswordService;
@@ -661,6 +665,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         liveChannels: skyMpEventChannels.liveChannels,
         snapshots: skyMpEventChannels.snapshots,
         quarantine: skyMpEventChannels.quarantine,
+      });
+    }
+    if (options.bridgeOperations) {
+      await registerBridgeOperationsRoutes(app, {
+        mode: options.mode,
+        operations: options.bridgeOperations.operations,
+        clock: dependencies.clock,
       });
     }
     if (recoveryService && allowedOrigins) {
