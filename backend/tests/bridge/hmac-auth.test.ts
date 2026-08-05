@@ -535,6 +535,7 @@ describe("Fastify SkyMP authentication plugins", () => {
     expect(unavailable.json()).toEqual({ code: "skymp_auth_failed" });
     expect(unavailable.body).not.toContain("secret");
     expect(unavailable.body).not.toContain("synthetic.invalid");
+    expect(app.bridgeMetrics.snapshot().find(({ name }) => name === "hmac_rejection_total")?.value).toBeUndefined();
 
     await app.close();
     await app.close();

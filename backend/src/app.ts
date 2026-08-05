@@ -68,6 +68,7 @@ import { registerSkyMpChannelRoute } from "./routes/internal/skymp-channel.js";
 import { registerBridgeEventRoutes, type BridgeEventRoutesOptions } from "./routes/bridge-websocket.js";
 import { createBridgeLifecyclePlugin } from "./plugins/bridge-lifecycle.js";
 import { ActiveSocketRegistry, WorkerSupervisor, type SupervisedWorker } from "./workers/worker-supervisor.js";
+import { BridgeHealthProbeWorker } from "./workers/bridge-health-probe.js";
 import {
   LiveEventChannelRegistry,
   MySqlOutboxDispatchCycle,
@@ -380,6 +381,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const pool = options.authoritativeSkyMpAuthentication?.databasePool;
     const channelKeysFile = options.authoritativeSkyMpAuthentication?.channelKeysFile;
     if (!pool || !productionRedis || !channelKeysFile) throw new Error("bridge_dependencies_required");
+    productionWorkers.push(new BridgeHealthProbeWorker({
+      redis: productionRedis,
+      pool,
+      telemetry: bridgeMetrics,
+      environment: options.mode,
+      intervalMs: 5_000,
+    }));
     skyMpActions = new MySqlSkyMpActionService({
       pool,
       redis: productionRedis,
@@ -430,8 +438,6 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         quarantine,
         ownerId,
         clock: dependencies.clock,
-        telemetry: bridgeMetrics,
-        environment: options.mode,
       });
       productionWorkers.push(new OutboxDispatcher({
         leaseName: "skymp-events",
@@ -730,17 +736,6 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         const worker = new PasswordRecoveryRequestWorker({ dispatcher, intervalMs });
         worker.start();
         app.addHook("onClose", async () => { await worker.stop(); });
-      }
-    }
-    if (productionRedis) {
-      bridgeMetrics.observe("redis_health", await productionRedis.ping().catch(() => false) ? 1 : 0, { environment: options.mode });
-    }
-    if (options.authoritativeSkyMpAuthentication) {
-      try {
-        await options.authoritativeSkyMpAuthentication.databasePool.query("SELECT 1 AS healthy");
-        bridgeMetrics.observe("mysql_health", 1, { environment: options.mode });
-      } catch {
-        bridgeMetrics.observe("mysql_health", 0, { environment: options.mode });
       }
     }
     await options.registerRoutes?.(app);

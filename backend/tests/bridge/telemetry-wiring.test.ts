@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { InProcessBridgeMetrics } from "../../src/bridge/observability/metrics.js";
 import { ReplayService } from "../../src/bridge/events/replay.js";
 import { PoisonEventQuarantine } from "../../src/bridge/events/quarantine.js";
-import { BoundedWebSocketQueue } from "../../src/workers/outbox-dispatcher.js";
+import { BoundedWebSocketQueue, LiveEventChannelRegistry, MySqlOutboxDispatchCycle } from "../../src/workers/outbox-dispatcher.js";
 
 describe("production bridge telemetry wiring", () => {
   it("records replay and quarantine through the real services", async () => {
@@ -30,5 +30,20 @@ describe("production bridge telemetry wiring", () => {
     });
     await expect(queue.send("too-large")).rejects.toMatchObject({ code: "slow_consumer" });
     expect(metrics.snapshot()).toEqual([expect.objectContaining({ name: "slow_consumer_total", value: 1 })]);
+  });
+
+  it("does not query outbox statistics in the authoritative dispatch cycle", async () => {
+    let databaseQueries = 0;
+    const cycle = new MySqlOutboxDispatchCycle({
+      pool: { execute: async () => { databaseQueries += 1; throw new Error("statistics_must_not_gate_delivery"); } } as never,
+      liveChannels: new LiveEventChannelRegistry(),
+      acknowledgements: {} as never,
+      quarantine: { reconcileExpired: async () => 0 } as never,
+      ownerId: "01989c50-0000-7000-8000-000000000104",
+      clock: { now: () => new Date("2026-08-05T00:00:00.000Z") },
+    });
+
+    await expect(cycle.run(new AbortController().signal)).resolves.toBeUndefined();
+    expect(databaseQueries).toBe(0);
   });
 });

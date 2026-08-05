@@ -54,22 +54,9 @@ export class MySqlOutboxDispatchCycle {
     batchSize?: number;
     eventLeaseSeconds?: number;
     claimBatch?: (serverId: string) => Promise<ClaimedAuthoritativeEvent[]>;
-    telemetry?: BridgeTelemetry;
-    environment?: "development" | "test" | "production";
   }) {}
 
   async run(signal: AbortSignal): Promise<void> {
-    if (this.options.telemetry) {
-      const [rows] = await this.options.pool.execute<RowDataPacket[]>(
-        `SELECT COUNT(*) AS depth,
-           COALESCE(TIMESTAMPDIFF(MICROSECOND, MIN(created_at), UTC_TIMESTAMP(6)) / 1000000, 0) AS age
-         FROM outbox_events WHERE delivery_state IN ('pending', 'leased')`,
-      );
-      const environment = this.options.environment ?? "development";
-      this.options.telemetry.observe("outbox_depth", Number(rows[0]?.depth ?? 0), { environment });
-      this.options.telemetry.observe("outbox_age_seconds", Number(rows[0]?.age ?? 0), { environment });
-      this.options.telemetry.observe("mysql_health", 1, { environment });
-    }
     await this.options.quarantine.reconcileExpired(this.options.clock.now());
     for (const serverId of this.options.liveChannels.serverIds()) {
       if (signal.aborted) return;
