@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ResultSetHeader, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { bufferToUuid } from "../../db/uuid.js";
 import { redactedConnection, uuidBuffer } from "../repositories/boundary.js";
-import { isAuthoritativeEventV1, type AuthoritativeEventV1 } from "./event-contract.js";
+import { isAuthoritativeEvent, type AuthoritativeEvent } from "./event-contract.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -20,10 +20,11 @@ export interface ClaimEventsInput {
   leaseDurationSeconds: number;
   limit: number;
   maximumAttempts: number;
+  consumerServerId?: string;
 }
 
 export interface ClaimedAuthoritativeEvent {
-  event: AuthoritativeEventV1;
+  event: AuthoritativeEvent;
   leaseOwner: string;
   leaseToken: string;
   leaseExpiresAt: Date;
@@ -55,6 +56,7 @@ function validateClaim(input: ClaimEventsInput): void {
     !Number.isSafeInteger(input.leaseDurationSeconds) || input.leaseDurationSeconds < 1 || input.leaseDurationSeconds > 300 ||
     !Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 100 ||
     !Number.isSafeInteger(input.maximumAttempts) || input.maximumAttempts < 1 || input.maximumAttempts > 100
+    || (input.consumerServerId !== undefined && !uuidPattern.test(input.consumerServerId))
   ) return fail();
 }
 
@@ -73,7 +75,7 @@ function uuid(value: unknown): string {
   }
 }
 
-function mapCandidate(row: RowDataPacket): { event: AuthoritativeEventV1; deliveryAttempts: number } {
+function mapCandidate(row: RowDataPacket): { event: AuthoritativeEvent; deliveryAttempts: number } {
   if (
     !(row.created_at instanceof Date) || !(row.payload_digest instanceof Uint8Array) ||
     !(row.event_mac instanceof Uint8Array) || row.payload_digest.byteLength !== 32 || row.event_mac.byteLength !== 32 ||
@@ -92,7 +94,7 @@ function mapCandidate(row: RowDataPacket): { event: AuthoritativeEventV1; delive
     mac: Buffer.from(row.event_mac).toString("base64url"),
   };
   const attempts = Number(row.delivery_attempts) + 1;
-  if (!isAuthoritativeEventV1(event) || !Number.isSafeInteger(attempts) || attempts < 1) return fail();
+  if (!isAuthoritativeEvent(event) || !Number.isSafeInteger(attempts) || attempts < 1) return fail();
   return { event, deliveryAttempts: attempts };
 }
 
@@ -102,6 +104,15 @@ export async function claimEvents(
 ): Promise<ClaimedAuthoritativeEvent[]> {
   validateClaim(input);
   const connection = redactedConnection(suppliedConnection);
+  const consumerPredicate = input.consumerServerId === undefined ? "" : `
+       AND EXISTS (
+         SELECT 1 FROM character_event_streams stream
+         JOIN game_connections binding ON binding.character_id = stream.character_id
+         JOIN skymp_servers server ON server.id = binding.server_id
+         WHERE stream.id = candidate.stream_id AND binding.server_id = ?
+           AND binding.state = 'active' AND binding.expires_at > UTC_TIMESTAMP(6)
+           AND server.status = 'active'
+       )`;
   const [rows] = await connection.execute<RowDataPacket[]>(
     `SELECT id, stream_id, sequence_number, event_type, schema_version, payload, payload_digest,
         event_key_version, event_mac, delivery_attempts, created_at
@@ -121,9 +132,11 @@ export async function claimEvents(
            AND preceding.sequence_number < candidate.sequence_number
            AND preceding.delivery_state <> 'delivered'
        )
+       ${consumerPredicate}
      ORDER BY candidate.available_at, candidate.stream_id, candidate.sequence_number, candidate.id
      LIMIT ? FOR UPDATE SKIP LOCKED`,
-    [input.maximumAttempts, input.limit],
+    [input.maximumAttempts,
+      ...(input.consumerServerId === undefined ? [] : [uuidBuffer(input.consumerServerId)]), input.limit],
   );
   const candidates = rows.map(mapCandidate);
   if (candidates.length === 0) return [];

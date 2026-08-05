@@ -6,10 +6,11 @@ import type {
   BridgeEnvironment,
   ChannelScope,
 } from "../security/channel-credentials.js";
-import { AuthoritativeEventV1Schema, type AuthoritativeEventV1 } from "./event-contract.js";
+import { AuthoritativeEventSchema, type AuthoritativeEvent } from "./event-contract.js";
 import type { AcknowledgementService } from "./acknowledge.js";
 import type { ReplayService } from "./replay.js";
 import type { ClaimedAuthoritativeEvent } from "./claim-events.js";
+import type { PoisonEventQuarantine } from "./quarantine.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const sequencePattern = "^[1-9][0-9]{0,19}$";
@@ -18,7 +19,7 @@ const isoPattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-
 export const EventFrameV1Schema = Type.Object({
   type: Type.Literal("event"),
   version: Type.Literal(1),
-  event: AuthoritativeEventV1Schema,
+  event: AuthoritativeEventSchema,
 }, { additionalProperties: false });
 
 export const AckFrameV1Schema = Type.Object({
@@ -166,15 +167,25 @@ export class SerializedChannelOperations {
   constructor(private readonly onFailure: (error: unknown) => void | Promise<void>) {}
 
   enqueue(operation: () => void | Promise<void>): Promise<void> {
+    const pending = this.enqueuePending(operation);
+    return pending.then(() => {}, () => {});
+  }
+
+  enqueueReporting(operation: () => void | Promise<void>): Promise<void> {
+    return this.enqueuePending(operation);
+  }
+
+  private enqueuePending(operation: () => void | Promise<void>): Promise<void> {
     const pending = this.#tail.then(async () => {
       if (!this.#failed) await operation();
+      else throw new ChannelFrameError();
     });
     this.#tail = pending.catch(async (error) => {
       if (this.#failed) return;
       this.#failed = true;
       await this.onFailure(error);
     }).catch(() => {});
-    return this.#tail;
+    return pending;
   }
 }
 
@@ -195,6 +206,7 @@ export class EventChannelSession {
     serverId: string;
     acknowledgements: AcknowledgementService;
     replay: ReplayService;
+    quarantine?: Pick<PoisonEventQuarantine, "recordFailure">;
     send(frame: string): void | Promise<void>;
     clock: BridgeClock;
   }) {}
@@ -269,14 +281,14 @@ export class EventChannelSession {
     await this.sendError("frame_invalid");
   }
 
-  async deliver(events: readonly AuthoritativeEventV1[]): Promise<void> {
+  async deliver(events: readonly AuthoritativeEvent[]): Promise<void> {
     await this.sendEvents(events);
   }
 
   async deliverClaimed(claims: readonly ClaimedAuthoritativeEvent[]): Promise<void> {
     for (const claim of claims) {
-      this.#pendingClaims.set(claim.event.eventId, claim);
       await this.sendEvents([claim.event]);
+      this.#pendingClaims.set(claim.event.eventId, claim);
     }
   }
 
@@ -285,10 +297,25 @@ export class EventChannelSession {
     this.#closed = true;
     const claims = [...this.#pendingClaims.values()];
     this.#pendingClaims.clear();
-    await this.dependencies.acknowledgements.release(claims);
+    const retryable: ClaimedAuthoritativeEvent[] = [];
+    for (const claim of claims) {
+      if (claim.deliveryAttempts >= 5 && this.dependencies.quarantine) {
+        await this.dependencies.quarantine.recordFailure({
+          streamId: claim.event.streamId,
+          eventId: claim.event.eventId,
+          leaseOwner: claim.leaseOwner,
+          leaseToken: claim.leaseToken,
+          deliveryAttempts: claim.deliveryAttempts,
+          failedAt: this.dependencies.clock.now(),
+        });
+      } else {
+        retryable.push(claim);
+      }
+    }
+    await this.dependencies.acknowledgements.release(retryable);
   }
 
-  private async sendEvents(events: readonly AuthoritativeEventV1[]): Promise<void> {
+  private async sendEvents(events: readonly AuthoritativeEvent[]): Promise<void> {
     for (const event of events) {
       const sequence = BigInt(event.sequence);
       let previous = this.#deliveredThrough.get(event.streamId);

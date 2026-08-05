@@ -4,11 +4,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isProxy } from "node:util/types";
 import {
+  canonicalPayloadBytesV2,
   canonicalPayloadBytesV1,
   hasExactOwnDataProperties,
+  isAuthoritativeEventV2,
   isAuthoritativeEventV1,
+  type AuthoritativeEventTypeV2,
   type AuthoritativeEventTypeV1,
+  type AuthoritativeEventV2,
   type AuthoritativeEventV1,
+  type BridgeObservationAcceptedPayloadV2,
   type BridgeObservationAcceptedPayloadV1,
 } from "./event-contract.js";
 
@@ -38,6 +43,7 @@ export interface ChannelKeyProvider {
 }
 
 export type UnsignedAuthoritativeEventV1 = Omit<AuthoritativeEventV1, "payloadSha256" | "keyVersion" | "mac">;
+export type UnsignedAuthoritativeEventV2 = Omit<AuthoritativeEventV2, "payloadSha256" | "keyVersion" | "mac">;
 
 export interface AuthoritativeEventMacFieldsV1 {
   eventId: string;
@@ -45,6 +51,16 @@ export interface AuthoritativeEventMacFieldsV1 {
   sequence: string;
   schemaVersion: 1;
   eventType: AuthoritativeEventTypeV1;
+  createdAt: string;
+  payloadSha256: string;
+}
+
+export interface AuthoritativeEventMacFieldsV2 {
+  eventId: string;
+  streamId: string;
+  sequence: string;
+  schemaVersion: 2;
+  eventType: AuthoritativeEventTypeV2;
   createdAt: string;
   payloadSha256: string;
 }
@@ -277,6 +293,111 @@ export async function verifyAuthoritativeEventV1(
     const supplied = Buffer.from(normalized.mac, "base64url");
     if (supplied.byteLength !== 32 || supplied.toString("base64url") !== normalized.mac) return false;
     const expected = Buffer.from(macFor(normalized, key.secret), "base64url");
+    return expected.byteLength === supplied.byteLength && timingSafeEqual(expected, supplied);
+  } catch {
+    return false;
+  }
+}
+
+function validMacFieldsV2(input: AuthoritativeEventMacFieldsV2): boolean {
+  return uuidPattern.test(input.eventId) && uuidPattern.test(input.streamId) && validDecimal(input.sequence) &&
+    input.schemaVersion === 2 && input.eventType === "bridge.observation.accepted.v2" &&
+    isoPattern.test(input.createdAt) && !Number.isNaN(new Date(input.createdAt).getTime()) &&
+    digestPattern.test(input.payloadSha256);
+}
+
+export function canonicalizeAuthoritativeEventV2(input: AuthoritativeEventMacFieldsV2): string {
+  if (!validMacFieldsV2(input)) return fail();
+  return [
+    "KOV-EVENT-V2",
+    input.eventId,
+    input.streamId,
+    input.sequence,
+    String(input.schemaVersion),
+    input.eventType,
+    input.createdAt,
+    input.payloadSha256,
+  ].join("\n");
+}
+
+export function payloadSha256V2(
+  eventType: AuthoritativeEventTypeV2,
+  payload: BridgeObservationAcceptedPayloadV2,
+): string {
+  return createHash("sha256").update(canonicalPayloadBytesV2(eventType, payload)).digest("hex");
+}
+
+function macForV2(input: AuthoritativeEventMacFieldsV2, secret: Uint8Array): string {
+  return createHmac("sha256", secret).update(canonicalizeAuthoritativeEventV2(input), "utf8").digest("base64url");
+}
+
+function normalizeV2(input: UnsignedAuthoritativeEventV2): UnsignedAuthoritativeEventV2 {
+  return {
+    eventId: input.eventId,
+    streamId: input.streamId,
+    sequence: input.sequence,
+    schemaVersion: input.schemaVersion,
+    eventType: input.eventType,
+    createdAt: input.createdAt,
+    payload: {
+      version: input.payload.version,
+      actionType: input.payload.actionType,
+      aggregateVersion: input.payload.aggregateVersion,
+      bindingId: input.payload.bindingId,
+      characterId: input.payload.characterId,
+      observationKind: input.payload.observationKind,
+      replacesSchemaVersion: input.payload.replacesSchemaVersion,
+    },
+  };
+}
+
+export async function signAuthoritativeEventV2(
+  input: UnsignedAuthoritativeEventV2,
+  provider: ChannelKeyProvider,
+): Promise<AuthoritativeEventV2> {
+  try {
+    if (!hasExactOwnDataProperties(input, unsignedEventKeys)) return fail();
+    const normalized = normalizeV2(input);
+    const payloadSha256 = payloadSha256V2(normalized.eventType, normalized.payload);
+    const keys = checkedKeys(await provider.getChannelKeys());
+    const fields: AuthoritativeEventMacFieldsV2 = {
+      eventId: normalized.eventId,
+      streamId: normalized.streamId,
+      sequence: normalized.sequence,
+      schemaVersion: normalized.schemaVersion,
+      eventType: normalized.eventType,
+      createdAt: normalized.createdAt,
+      payloadSha256,
+    };
+    const event: AuthoritativeEventV2 = {
+      ...normalized,
+      payloadSha256,
+      keyVersion: keys.current.version,
+      mac: macForV2(fields, keys.current.secret),
+    };
+    if (!isAuthoritativeEventV2(event)) return fail();
+    return event;
+  } catch {
+    return fail();
+  }
+}
+
+export async function verifyAuthoritativeEventV2(
+  event: unknown,
+  provider: ChannelKeyProvider,
+): Promise<boolean> {
+  try {
+    if (!isAuthoritativeEventV2(event)) return false;
+    const normalized = { ...normalizeV2(event), payloadSha256: event.payloadSha256,
+      keyVersion: event.keyVersion, mac: event.mac };
+    if (payloadSha256V2(normalized.eventType, normalized.payload) !== normalized.payloadSha256) return false;
+    const keys = checkedKeys(await provider.getChannelKeys());
+    const key = keys.current.version === normalized.keyVersion ? keys.current
+      : keys.next?.version === normalized.keyVersion ? keys.next : undefined;
+    if (!key || !base64UrlPattern.test(normalized.mac)) return false;
+    const supplied = Buffer.from(normalized.mac, "base64url");
+    if (supplied.byteLength !== 32 || supplied.toString("base64url") !== normalized.mac) return false;
+    const expected = Buffer.from(macForV2(normalized, key.secret), "base64url");
     return expected.byteLength === supplied.byteLength && timingSafeEqual(expected, supplied);
   } catch {
     return false;

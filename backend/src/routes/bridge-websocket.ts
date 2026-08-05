@@ -12,7 +12,11 @@ import {
   SerializedChannelOperations,
 } from "../bridge/events/channel-session.js";
 import type { ReplayService } from "../bridge/events/replay.js";
+import type { SnapshotProvider } from "../bridge/events/snapshot-provider.js";
+import type { PoisonEventQuarantine } from "../bridge/events/quarantine.js";
 import type { BridgeChannelCredentialService, BridgeEnvironment } from "../bridge/security/channel-credentials.js";
+import { BoundedWebSocketQueue, SlowConsumerError, type LiveEventChannelRegistry } from "../workers/outbox-dispatcher.js";
+import type { ActiveSocketRegistry } from "../workers/worker-supervisor.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const sequencePattern = "^[1-9][0-9]{0,19}$";
@@ -27,6 +31,7 @@ const replayResponse = Type.Object({
   streamId: Type.String({ pattern: uuidPattern }),
   expectedSequence: Type.String({ pattern: sequencePattern }),
   events: Type.Array(Type.Unknown(), { maxItems: 100 }),
+  snapshot: Type.Optional(Type.Unknown()),
 }, { additionalProperties: false });
 
 type UpgradeIdentity = Awaited<ReturnType<typeof authorizeChannelUpgrade>>;
@@ -73,7 +78,13 @@ export interface BridgeEventRoutesOptions {
   credentials: Pick<BridgeChannelCredentialService, "reserve">;
   acknowledgements: AcknowledgementService;
   replay: ReplayService;
+  snapshots?: SnapshotProvider;
+  quarantine?: Pick<PoisonEventQuarantine, "recordFailure">;
   registry?: ActiveChannelRegistry;
+  socketRegistry?: ActiveSocketRegistry;
+  accepting?: () => boolean;
+  liveChannels?: LiveEventChannelRegistry;
+  outboundQueue?: { maximumMessages: number; maximumBytes: number };
 }
 
 export async function registerBridgeEventRoutes(app: FastifyInstance, options: BridgeEventRoutesOptions): Promise<void> {
@@ -83,6 +94,10 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
     options: {
       maxPayload: 65_536,
       verifyClient: (info: { req: IncomingMessage }, callback: VerifyClientCallback) => {
+        if (options.accepting?.() === false) {
+          callback(false, 503, "temporarily_unavailable", { "Cache-Control": "no-store" });
+          return;
+        }
         const serverId = singleRawHeader(info.req, "x-kov-server-id");
         const authorization = singleRawHeader(info.req, "authorization");
         if (!serverId || !authorization) {
@@ -115,10 +130,12 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         }).then(async (authorized) => {
           identity = authorized;
           await new Promise<void>((resolve) => setImmediate(resolve));
-          if (aborted || info.req.socket.destroyed) {
+          if (aborted || info.req.socket.destroyed || options.accepting?.() === false) {
             identity.lease.close();
             await identity.credentialReservation.release();
-            callback(false, 400, "upgrade_aborted", { "Cache-Control": "no-store" });
+            callback(false, options.accepting?.() === false ? 503 : 400,
+              options.accepting?.() === false ? "temporarily_unavailable" : "upgrade_aborted",
+              { "Cache-Control": "no-store" });
             return;
           }
           const pendingIdentity = identity;
@@ -183,6 +200,18 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         } catch (error) {
           const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
           if (code === "replay_denied") return reply.code(403).send({ code });
+          if (code === "replay_gap" && options.snapshots) {
+            try {
+              const recovery = await options.snapshots.recover({ serverId: server.id, ...request.query });
+              return reply.code(200).send({
+                version: 1,
+                streamId: request.query.streamId,
+                expectedSequence: request.query.expectedSequence,
+                snapshot: recovery.snapshot,
+                events: recovery.events,
+              });
+            } catch { /* Preserve the stable replay_gap boundary. */ }
+          }
           if (code === "replay_gap") return reply.code(409).send({ code });
           return reply.code(503).send({ code: "replay_unavailable" });
         }
@@ -194,6 +223,7 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
       {
         websocket: true,
         preValidation: async (request, reply) => {
+          if (options.accepting?.() === false) return reply.code(503).send({ code: "temporarily_unavailable" });
           if (!secure(request, options.mode)) return reply.code(426).send({ code: "secure_transport_required" });
           const serverId = singleRawHeader(request.raw, "x-kov-server-id");
           const authorization = singleRawHeader(request.raw, "authorization");
@@ -206,22 +236,38 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           socket.close(1008, "channel_denied");
           return;
         }
+        if (options.accepting?.() === false) {
+          identity.lease.close();
+          void identity.credentialReservation.release().catch(() => {});
+          socket.close(1013, "temporarily_unavailable");
+          return;
+        }
+        const untrackSocket = options.socketRegistry?.track(socket);
+        const outboundQueue = new BoundedWebSocketQueue({
+          socket,
+          maximumMessages: options.outboundQueue?.maximumMessages ?? 100,
+          maximumBytes: options.outboundQueue?.maximumBytes ?? 1_048_576,
+        });
         const session = new EventChannelSession({
           serverId: identity.serverId,
           acknowledgements: options.acknowledgements,
           replay: options.replay,
-          send: (frame) => socket.send(frame),
+          quarantine: options.quarantine,
+          send: (frame) => outboundQueue.send(frame),
           clock: options.clock,
         });
         let cleaned = false;
+        let unregisterLiveChannel: (() => void) | undefined;
         const cleanup = async () => {
           if (cleaned) return;
           cleaned = true;
+          untrackSocket?.();
+          unregisterLiveChannel?.();
           identity.lease.close();
           await session.close();
         };
-        const operations = new SerializedChannelOperations(async () => {
-          socket.close(1011, "temporarily_unavailable");
+        const operations = new SerializedChannelOperations(async (error) => {
+          if (!(error instanceof SlowConsumerError)) socket.close(1011, "temporarily_unavailable");
           await cleanup();
         });
         const close = () => { void cleanup().catch(() => {}); };
@@ -242,6 +288,12 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         void operations.enqueue(async () => {
           await identity.credentialReservation.commit();
           await session.resume();
+          unregisterLiveChannel = options.liveChannels?.register(identity.serverId, {
+            deliverClaimed: async (claims) => await operations.enqueueReporting(
+              async () => await session.deliverClaimed(claims),
+            ),
+            close: (code, reason) => socket.close(code, reason),
+          });
         });
       },
     );

@@ -50,13 +50,13 @@ class MemoryAcks implements AcknowledgementRepository {
   }
 }
 
-function claim(sequence: number): ClaimedAuthoritativeEvent {
+function claim(sequence: number, deliveryAttempts = 1): ClaimedAuthoritativeEvent {
   return {
     event: event(sequence),
     leaseOwner: "01989c70-0000-7000-8000-000000000401",
     leaseToken: `01989c70-0000-7000-8000-${String(500 + sequence).padStart(12, "0")}`,
     leaseExpiresAt: new Date("2026-08-04T12:01:00.000Z"),
-    deliveryAttempts: 1,
+    deliveryAttempts,
   };
 }
 
@@ -214,5 +214,38 @@ describe("authoritative event delivery", () => {
     await disconnected.deliverClaimed([claim(3)]);
     await disconnected.close();
     expect(acknowledgements.released).toEqual([event(3).eventId]);
+  });
+
+  it("keeps a transport-failed claim fenced for dispatcher quarantine", async () => {
+    const acknowledgements = new MemoryAcks();
+    const session = new EventChannelSession({
+      serverId,
+      acknowledgements: new AcknowledgementService(acknowledgements),
+      replay: new ReplayService(new MemoryReplay()),
+      send: async () => { throw new Error("synthetic_transport_failure"); },
+      clock: { now: () => new Date() },
+    });
+
+    await expect(session.deliverClaimed([claim(1)])).rejects.toThrow("synthetic_transport_failure");
+    await session.close();
+    expect(acknowledgements.released).toEqual([]);
+  });
+
+  it("quarantines a fifth delivery that disconnects before acknowledgement", async () => {
+    const acknowledgements = new MemoryAcks();
+    const quarantined: string[] = [];
+    const session = new EventChannelSession({
+      serverId,
+      acknowledgements: new AcknowledgementService(acknowledgements),
+      replay: new ReplayService(new MemoryReplay()),
+      quarantine: { recordFailure: async (input) => { quarantined.push(input.eventId); return true; } },
+      send: () => {},
+      clock: { now: () => new Date("2026-08-04T12:05:00.000Z") },
+    });
+    await session.deliverClaimed([claim(1, 5)]);
+    await session.close();
+
+    expect(quarantined).toEqual([event(1).eventId]);
+    expect(acknowledgements.released).toEqual([]);
   });
 });

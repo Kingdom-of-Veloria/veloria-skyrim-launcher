@@ -390,7 +390,7 @@ describe("transactional authoritative outbox", () => {
       await legacy.stop();
       await rm(firstThirteen, { recursive: true, force: true });
     }
-  });
+  }, 180_000);
 
   it("requeues and clears every pre-token active lease during migration", async () => {
     const legacy = await startMariaDb();
@@ -455,7 +455,7 @@ describe("transactional authoritative outbox", () => {
       await legacy.stop();
       await rm(firstFourteen, { recursive: true, force: true });
     }
-  });
+  }, 180_000);
 
   it("uses SKIP LOCKED leases, reclaims expiry, enforces owners, and terminalizes completion", async () => {
     const firstStream = await createStream();

@@ -1,0 +1,68 @@
+import type { FastifyPluginAsync } from "fastify";
+import type { WorkerSupervisor } from "../workers/worker-supervisor.js";
+
+export interface BridgeLifecycleController {
+  readonly closing: boolean;
+  beginShutdown(): Promise<void>;
+}
+
+declare module "fastify" {
+  interface FastifyInstance { bridgeLifecycle?: BridgeLifecycleController; }
+}
+
+function isBridgeMutation(method: string, target: string): boolean {
+  if (method !== "POST") return false;
+  const path = target.split("?", 1)[0];
+  return path === "/internal/skymp/v1/actions"
+    || path === "/internal/skymp/v1/admissions/consume"
+    || path === "/internal/skymp/v1/channels"
+    || /^\/internal\/skymp\/v1\/connections\/[^/]+\/close$/u.test(path ?? "");
+}
+
+export function createBridgeLifecyclePlugin(supervisor: WorkerSupervisor): {
+  plugin: FastifyPluginAsync;
+  controller: BridgeLifecycleController;
+} {
+  const controller: BridgeLifecycleController = {
+    get closing() { return supervisor.closing; },
+    beginShutdown: () => supervisor.shutdown(),
+  };
+  const plugin: FastifyPluginAsync = async (app) => {
+    app.decorate("bridgeLifecycle", controller);
+    app.addHook("onRequest", async (request, reply) => {
+      if (supervisor.closing && isBridgeMutation(request.method, request.raw.url ?? request.url)) {
+        return reply.code(503).header("Cache-Control", "no-store").send({ code: "temporarily_unavailable" });
+      }
+    });
+    app.addHook("onClose", async () => { await supervisor.shutdown(); });
+    supervisor.start();
+  };
+  Object.defineProperty(plugin, Symbol.for("skip-override"), { value: true });
+  return { plugin, controller };
+}
+
+export function installBridgeSignalHandlers(options: {
+  signals: {
+    on?(signal: "SIGTERM" | "SIGINT", handler: () => void): unknown;
+    once?(signal: "SIGTERM" | "SIGINT", handler: () => void): unknown;
+  };
+  close(): Promise<void>;
+  exit(code: number): void;
+  beginShutdown?(): Promise<void>;
+}): void {
+  let signalled = false;
+  const handle = () => {
+    if (signalled) {
+      options.exit(1);
+      return;
+    }
+    signalled = true;
+    const draining = Promise.resolve(options.beginShutdown?.());
+    const closing = options.close();
+    void Promise.all([draining, closing]).catch(() => options.exit(1));
+  };
+  const subscribe = options.signals.on?.bind(options.signals) ?? options.signals.once?.bind(options.signals);
+  if (!subscribe) throw new Error("bridge_signal_handler_invalid");
+  subscribe("SIGTERM", handle);
+  subscribe("SIGINT", handle);
+}

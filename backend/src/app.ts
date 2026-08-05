@@ -66,6 +66,21 @@ import { MySqlReplayRepository, ReplayService } from "./bridge/events/replay.js"
 import { ActiveChannelRegistry } from "./bridge/events/channel-session.js";
 import { registerSkyMpChannelRoute } from "./routes/internal/skymp-channel.js";
 import { registerBridgeEventRoutes, type BridgeEventRoutesOptions } from "./routes/bridge-websocket.js";
+import { createBridgeLifecyclePlugin } from "./plugins/bridge-lifecycle.js";
+import { ActiveSocketRegistry, WorkerSupervisor, type SupervisedWorker } from "./workers/worker-supervisor.js";
+import {
+  LiveEventChannelRegistry,
+  MySqlOutboxDispatchCycle,
+  MySqlWorkerLeaseRepository,
+  OutboxDispatcher,
+} from "./workers/outbox-dispatcher.js";
+import { MySqlQuarantineRepository, PoisonEventQuarantine } from "./bridge/events/quarantine.js";
+import {
+  AuthoritativeSnapshotProvider,
+  MySqlSnapshotReplay,
+  MySqlSnapshotRepository,
+  SnapshotMacVerifier,
+} from "./bridge/events/snapshot-provider.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -103,6 +118,12 @@ export interface BuildAppOptions {
     databasePool: Pool;
     ticketDigestKey: Uint8Array;
     audience: string;
+  };
+  bridgeLifecycle?: {
+    workers: readonly SupervisedWorker[];
+    sockets: { closeAll(code: number, reason: string): void | Promise<void> };
+    pool?: { end(): Promise<void> };
+    drainTimeoutMs?: number;
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
   passwordService?: PasswordService;
@@ -316,10 +337,12 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(options.dependencies ?? {}),
     ...(productionRedis ? { redis: productionRedis } : {}),
   });
+  const activeSockets = new ActiveSocketRegistry();
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
   let skyMpActions = options.skyMpActions;
   let skyMpEventChannels = options.skyMpEventChannels;
+  const productionWorkers: SupervisedWorker[] = [];
   if (options.authoritativeSkyMpAdmission) {
     try {
       skyMpAdmission = new MySqlSkyMpAdmissionService({
@@ -357,13 +380,43 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       clock: dependencies.clock,
       random: dependencies.random,
     });
+    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(pool));
+    const liveChannels = new LiveEventChannelRegistry();
+    const channelKeys = new FileChannelKeyProvider(options.authoritativeSkyMpAuthentication.channelKeysFile);
+    const quarantine = new PoisonEventQuarantine(new MySqlQuarantineRepository(pool, channelKeys));
     skyMpEventChannels = {
       issue: credentialService,
       credentials: credentialService,
-      acknowledgements: new AcknowledgementService(new MySqlAcknowledgementRepository(pool)),
+      acknowledgements,
       replay: new ReplayService(new MySqlReplayRepository(pool)),
       registry: new ActiveChannelRegistry(1),
+      liveChannels,
+      snapshots: new AuthoritativeSnapshotProvider({
+        repository: new MySqlSnapshotRepository(pool, channelKeys),
+        replay: new MySqlSnapshotReplay(pool),
+        verifier: new SnapshotMacVerifier(channelKeys),
+      }),
+      quarantine,
     };
+    if (options.mode === "production") {
+      const ownerId = dependencies.random.uuidV7();
+      const cycle = new MySqlOutboxDispatchCycle({
+        pool,
+        liveChannels,
+        acknowledgements,
+        quarantine,
+        ownerId,
+        clock: dependencies.clock,
+      });
+      productionWorkers.push(new OutboxDispatcher({
+        leaseName: "skymp-events",
+        ownerId,
+        leases: new MySqlWorkerLeaseRepository(pool),
+        cycle: async (signal) => await cycle.run(signal),
+        intervalMs: 250,
+        leaseDurationSeconds: 30,
+      }));
+    }
   }
   const registrationRateLimiter = options.accountApi?.rateLimiter
     ?? (productionRedis ? new RedisRegistrationRateLimiter(productionRedis) : undefined);
@@ -487,9 +540,37 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   app.decorate("bridgeDependencies", dependencies);
   app.decorate("passwordService", passwordService);
-  app.addHook("onClose", async () => {
-    await dependencies.redis.close();
-  });
+  const productionLifecycle = options.mode === "production" && options.authoritativeSkyMpAuthentication
+    ? {
+        workers: productionWorkers,
+        sockets: activeSockets,
+        pool: options.authoritativeSkyMpAuthentication.databasePool,
+      }
+    : undefined;
+  const lifecycle = options.bridgeLifecycle ?? productionLifecycle;
+  if (lifecycle) {
+    const sockets = options.bridgeLifecycle
+      ? {
+          closeAll: async (code: number, reason: string) => {
+            await Promise.allSettled([
+              activeSockets.closeAll(code, reason),
+              Promise.resolve(options.bridgeLifecycle?.sockets.closeAll(code, reason)),
+            ]);
+          },
+        }
+      : activeSockets;
+    const supervisor = new WorkerSupervisor({
+      ...lifecycle,
+      sockets,
+      redis: dependencies.redis,
+      clock: dependencies.clock,
+    });
+    await app.register(createBridgeLifecyclePlugin(supervisor).plugin);
+  } else {
+    app.addHook("onClose", async () => {
+      await dependencies.redis.close();
+    });
+  }
   try {
     await app.register(rawBodyDigestPlugin);
     let allowedOrigins: ReadonlySet<string> | undefined;
@@ -516,7 +597,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         clock: dependencies.clock,
         expectedEnvironment: options.mode === "production" ? "production" : "development",
       });
-      app.addHook("onClose", async () => { await databasePool.end(); });
+      if (!lifecycle) app.addHook("onClose", async () => { await databasePool.end(); });
     }
     await app.register(healthRoute);
     if (registrationService) {
@@ -573,6 +654,11 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         acknowledgements: skyMpEventChannels.acknowledgements,
         replay: skyMpEventChannels.replay,
         registry: skyMpEventChannels.registry,
+        socketRegistry: activeSockets,
+        accepting: () => app.bridgeLifecycle?.closing !== true,
+        liveChannels: skyMpEventChannels.liveChannels,
+        snapshots: skyMpEventChannels.snapshots,
+        quarantine: skyMpEventChannels.quarantine,
       });
     }
     if (recoveryService && allowedOrigins) {

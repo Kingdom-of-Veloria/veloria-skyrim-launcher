@@ -73,6 +73,7 @@ describe("unified account migrations", () => {
       { version: 15, name: "015_authoritative_event_lease_fencing.sql" },
       { version: 16, name: "016_bridge_channel_binding.sql" },
       { version: 17, name: "017_bridge_channel_reservations.sql" },
+      { version: 18, name: "018_bridge_event_recovery.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -335,6 +336,8 @@ describe("unified account migrations", () => {
       "bridge_channel_credentials.id", "bridge_channel_credentials.server_id", "bridge_channel_credentials.reservation_token",
       "bridge_worker_leases.owner_id",
       "bridge_snapshots.id", "bridge_snapshots.stream_id",
+      "bridge_stream_recovery.stream_id", "bridge_stream_recovery.poisoned_event_id",
+      "bridge_stream_recovery.correlation_id",
       "security_nonces.id", "security_nonces.server_id",
       "gameplay_audit.id", "gameplay_audit.server_id", "gameplay_audit.account_id", "gameplay_audit.character_id", "gameplay_audit.correlation_id",
     ].sort();
@@ -415,6 +418,7 @@ describe("unified account migrations", () => {
         { version: 15, name: "015_authoritative_event_lease_fencing.sql", checksum_length: 32 },
         { version: 16, name: "016_bridge_channel_binding.sql", checksum_length: 32 },
         { version: 17, name: "017_bridge_channel_reservations.sql", checksum_length: 32 },
+        { version: 18, name: "018_bridge_event_recovery.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();
