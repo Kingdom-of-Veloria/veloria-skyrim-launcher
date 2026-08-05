@@ -1,6 +1,6 @@
 # Authoritative Economy Transfer Design
 
-**Status:** Approved design gate; written specification awaiting user review
+**Status:** Approved written specification
 **Date:** 2026-08-05
 **Project:** Kingdoms of Veloria
 **Scope:** Rebaselined Phase 2 Task 11, `economy.transfer.v1`
