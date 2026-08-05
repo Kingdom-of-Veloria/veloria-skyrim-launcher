@@ -102,9 +102,12 @@ describe("private bridge operator recovery", () => {
 
   it("requires trusted HTTPS proxy attestation in production", async () => {
     const service = operations();
+    let authenticationCalls = 0;
+    service.authenticate = async () => { authenticationCalls += 1; return { operatorId: "operator:one" }; };
     const app = await appFor(service, "production");
     const response = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers: { ...headers, "x-forwarded-proto": "https" }, remoteAddress: "203.0.113.8" });
     expect(response.statusCode).toBe(403);
+    expect(authenticationCalls).toBe(0);
     await app.close();
   });
 

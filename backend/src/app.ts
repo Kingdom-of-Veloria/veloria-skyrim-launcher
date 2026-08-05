@@ -353,6 +353,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     ...(options.dependencies ?? {}),
     ...(productionRedis ? { redis: productionRedis } : {}),
   });
+  const bridgeMetrics = new InProcessBridgeMetrics();
   const activeSockets = new ActiveSocketRegistry();
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
@@ -401,12 +402,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const liveChannels = new LiveEventChannelRegistry();
     productionLiveChannels = liveChannels;
     const channelKeys = new FileChannelKeyProvider(options.authoritativeSkyMpAuthentication.channelKeysFile);
-    const quarantine = new PoisonEventQuarantine(new MySqlQuarantineRepository(pool, channelKeys));
+    const quarantine = new PoisonEventQuarantine(new MySqlQuarantineRepository(pool, channelKeys), {
+      telemetry: bridgeMetrics, environment: options.mode,
+    });
     skyMpEventChannels = {
       issue: credentialService,
       credentials: credentialService,
       acknowledgements,
-      replay: new ReplayService(new MySqlReplayRepository(pool)),
+      replay: new ReplayService(new MySqlReplayRepository(pool), { telemetry: bridgeMetrics, environment: options.mode }),
       registry: new ActiveChannelRegistry(1),
       liveChannels,
       snapshots: new AuthoritativeSnapshotProvider({
@@ -427,6 +430,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         quarantine,
         ownerId,
         clock: dependencies.clock,
+        telemetry: bridgeMetrics,
+        environment: options.mode,
       });
       productionWorkers.push(new OutboxDispatcher({
         leaseName: "skymp-events",
@@ -560,7 +565,6 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   app.decorate("bridgeDependencies", dependencies);
   app.decorate("passwordService", passwordService);
-  const bridgeMetrics = new InProcessBridgeMetrics();
   app.decorate("bridgeMetrics", bridgeMetrics);
   const productionLifecycle = options.mode === "production" && options.authoritativeSkyMpAuthentication
     ? {
@@ -608,6 +612,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         redis: dependencies.redis,
         clock: dependencies.clock,
         expectedEnvironment: "test",
+        telemetry: bridgeMetrics,
       });
     }
     if (options.authoritativeSkyMpAuthentication) {
@@ -618,6 +623,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         redis: dependencies.redis,
         clock: dependencies.clock,
         expectedEnvironment: options.mode === "production" ? "production" : "development",
+        telemetry: bridgeMetrics,
       });
       if (!lifecycle) app.addHook("onClose", async () => { await databasePool.end(); });
     }
@@ -662,10 +668,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       await registerGameTicketRoute(app, gameTicketService);
     }
     if (skyMpAdmission) {
-      await registerSkyMpAdmissionRoutes(app, skyMpAdmission);
+      await registerSkyMpAdmissionRoutes(app, skyMpAdmission, { telemetry: bridgeMetrics, environment: options.mode });
     }
     if (skyMpActions) {
-      await registerSkyMpActionRoutes(app, skyMpActions);
+      await registerSkyMpActionRoutes(app, skyMpActions, { telemetry: bridgeMetrics, environment: options.mode });
     }
     if (skyMpEventChannels) {
       await registerSkyMpChannelRoute(app, skyMpEventChannels.issue, options.mode);
@@ -681,6 +687,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         liveChannels: skyMpEventChannels.liveChannels,
         snapshots: skyMpEventChannels.snapshots,
         quarantine: skyMpEventChannels.quarantine,
+        telemetry: bridgeMetrics,
       });
     }
     const bridgeOperations = options.bridgeOperations?.operations ?? (options.authoritativeBridgeOperations && productionLiveChannels
@@ -723,6 +730,17 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         const worker = new PasswordRecoveryRequestWorker({ dispatcher, intervalMs });
         worker.start();
         app.addHook("onClose", async () => { await worker.stop(); });
+      }
+    }
+    if (productionRedis) {
+      bridgeMetrics.observe("redis_health", await productionRedis.ping().catch(() => false) ? 1 : 0, { environment: options.mode });
+    }
+    if (options.authoritativeSkyMpAuthentication) {
+      try {
+        await options.authoritativeSkyMpAuthentication.databasePool.query("SELECT 1 AS healthy");
+        bridgeMetrics.observe("mysql_health", 1, { environment: options.mode });
+      } catch {
+        bridgeMetrics.observe("mysql_health", 0, { environment: options.mode });
       }
     }
     await options.registerRoutes?.(app);

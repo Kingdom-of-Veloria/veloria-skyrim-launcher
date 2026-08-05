@@ -4,6 +4,7 @@ import { withTransaction } from "../db/transaction.js";
 import { claimEvents, type ClaimedAuthoritativeEvent } from "../bridge/events/claim-events.js";
 import type { AcknowledgementService } from "../bridge/events/acknowledge.js";
 import type { PoisonEventQuarantine } from "../bridge/events/quarantine.js";
+import type { BridgeTelemetry } from "../bridge/observability/metrics.js";
 
 export interface LiveEventChannel {
   deliverClaimed(claims: readonly ClaimedAuthoritativeEvent[]): Promise<void>;
@@ -53,9 +54,22 @@ export class MySqlOutboxDispatchCycle {
     batchSize?: number;
     eventLeaseSeconds?: number;
     claimBatch?: (serverId: string) => Promise<ClaimedAuthoritativeEvent[]>;
+    telemetry?: BridgeTelemetry;
+    environment?: "development" | "test" | "production";
   }) {}
 
   async run(signal: AbortSignal): Promise<void> {
+    if (this.options.telemetry) {
+      const [rows] = await this.options.pool.execute<RowDataPacket[]>(
+        `SELECT COUNT(*) AS depth,
+           COALESCE(TIMESTAMPDIFF(MICROSECOND, MIN(created_at), UTC_TIMESTAMP(6)) / 1000000, 0) AS age
+         FROM outbox_events WHERE delivery_state IN ('pending', 'leased')`,
+      );
+      const environment = this.options.environment ?? "development";
+      this.options.telemetry.observe("outbox_depth", Number(rows[0]?.depth ?? 0), { environment });
+      this.options.telemetry.observe("outbox_age_seconds", Number(rows[0]?.age ?? 0), { environment });
+      this.options.telemetry.observe("mysql_health", 1, { environment });
+    }
     await this.options.quarantine.reconcileExpired(this.options.clock.now());
     for (const serverId of this.options.liveChannels.serverIds()) {
       if (signal.aborted) return;
@@ -295,6 +309,8 @@ export class BoundedWebSocketQueue {
     maximumMessages: number;
     maximumBytes: number;
     sendTimeoutMs?: number;
+    telemetry?: BridgeTelemetry;
+    environment?: "development" | "test" | "production";
   }) {
     if (!Number.isSafeInteger(options.maximumMessages) || options.maximumMessages < 1 || options.maximumMessages > 10_000
       || !Number.isSafeInteger(options.maximumBytes) || options.maximumBytes < 1 || options.maximumBytes > 16_777_216
@@ -355,6 +371,7 @@ export class BoundedWebSocketQueue {
   private closeSlowConsumer(): SlowConsumerError {
     const error = new SlowConsumerError();
     if (!this.#closed) {
+      this.options.telemetry?.observe("slow_consumer_total", 1, { environment: this.options.environment ?? "development" });
       this.#closed = true;
       if (this.#sendTimer) clearTimeout(this.#sendTimer);
       this.#sendTimer = undefined;

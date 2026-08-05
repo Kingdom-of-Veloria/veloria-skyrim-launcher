@@ -9,6 +9,7 @@ import {
 } from "../bridge/security/hmac.js";
 import type { ServerKeyProvider } from "../bridge/security/server-keys.js";
 import { applyCapturedBodySemantics, SkyMpBodyError } from "./raw-body-digest.js";
+import type { BridgeTelemetry } from "../bridge/observability/metrics.js";
 
 export interface SkyMpAuthPluginOptions {
   serverKeys: ServerKeyProvider;
@@ -16,6 +17,7 @@ export interface SkyMpAuthPluginOptions {
   redis: RedisStore;
   clock: BridgeClock;
   expectedEnvironment: "development" | "test" | "production";
+  telemetry?: BridgeTelemetry;
 }
 
 declare module "fastify" {
@@ -70,6 +72,14 @@ export const skyMpAuthPlugin: FastifyPluginAsync<SkyMpAuthPluginOptions> = async
         return reply.code(400).send({ code: "invalid_body" });
       }
     } catch (error) {
+      options.telemetry?.observe("hmac_rejection_total", 1, {
+        outcomeCode: "rejected", environment: options.expectedEnvironment,
+      });
+      if (error instanceof SkyMpAuthenticationError && error.code === "nonce_reused") {
+        options.telemetry?.observe("nonce_replay_total", 1, {
+          outcomeCode: "rejected", environment: options.expectedEnvironment,
+        });
+      }
       if (!(error instanceof SkyMpAuthenticationError)) {
         return reply.code(401).send({ code: "skymp_auth_failed" });
       }

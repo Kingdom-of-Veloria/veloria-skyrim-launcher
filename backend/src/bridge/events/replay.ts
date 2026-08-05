@@ -1,6 +1,7 @@
 import type { Pool, RowDataPacket } from "mysql2/promise";
 import { bufferToUuid, uuidToBuffer } from "../../db/uuid.js";
 import { isAuthoritativeEvent, type AuthoritativeEvent } from "./event-contract.js";
+import type { BridgeTelemetry } from "../observability/metrics.js";
 
 const positiveSequencePattern = /^[1-9][0-9]{0,19}$/u;
 const maxUint64 = 18_446_744_073_709_551_615n;
@@ -40,7 +41,9 @@ function parseSequence(value: string): bigint {
 }
 
 export class ReplayService {
-  constructor(private readonly repository: ReplayRepository) {}
+  constructor(private readonly repository: ReplayRepository, private readonly instrumentation?: {
+    telemetry: BridgeTelemetry; environment: "development" | "test" | "production";
+  }) {}
 
   async loadPage(input: {
     serverId: string;
@@ -65,6 +68,7 @@ export class ReplayService {
       sequence += 1n;
     }
     if (page.events.length === 0 && expected < page.nextSequence) throw new ReplayError("replay_gap");
+    this.instrumentation?.telemetry.observe("replay_total", 1, { environment: this.instrumentation.environment });
     return page.events;
   }
 

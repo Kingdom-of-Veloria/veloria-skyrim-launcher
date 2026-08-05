@@ -9,6 +9,10 @@ export type BridgeMetricLabels = Partial<Record<
   string
 >>;
 
+export interface BridgeTelemetry {
+  observe(name: BridgeMetricName, value: number, labels?: BridgeMetricLabels): void;
+}
+
 export interface BridgeMetricSample {
   readonly name: BridgeMetricName;
   readonly kind: "counter" | "gauge" | "histogram";

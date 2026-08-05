@@ -93,7 +93,6 @@ export async function registerBridgeOperationsRoutes(app: FastifyInstance, optio
 
     function emit(event: "operator_attempt" | "operator_outcome", outcomeCode: "accepted" | "rejected" | "failed", actionType: string, correlation: string): void {
       routes.log.info(createSafeBridgeLogRecord({ event, outcomeCode, actionType, environment: options.mode, correlationId: correlation }));
-      options.metrics?.observe("mysql_health", outcomeCode === "failed" ? 0 : 1, { environment: options.mode });
     }
 
     async function auditRejected(entry: Omit<OperatorAuditEntry, "phase" | "outcome">): Promise<void> {
@@ -109,14 +108,14 @@ export async function registerBridgeOperationsRoutes(app: FastifyInstance, optio
       const correlation = correlationId(request);
       const safeReason = why ?? "operator_request_invalid";
       const safeCorrelation = correlation ?? options.random.uuidV7();
+      if (!isSecure(request, options.mode)) {
+        await auditRejected({ operatorId: null, actionType, aggregateId, reason: safeReason, correlationId: safeCorrelation, occurredAt: now });
+        return reply.code(403).send({ code: "operator_transport_denied" });
+      }
       const capability = authorization(request);
       const operator = capability ? await options.operations.authenticate(capability).catch(() => null) : null;
       const validOperator = operator && /^operator:[A-Za-z0-9._-]{1,119}$/u.test(operator.operatorId) ? operator : null;
       const base = { operatorId: validOperator?.operatorId ?? null, actionType, aggregateId, reason: safeReason, correlationId: safeCorrelation, occurredAt: now };
-      if (!isSecure(request, options.mode)) {
-        await auditRejected(base);
-        return reply.code(403).send({ code: "operator_transport_denied" });
-      }
       if (!validOperator) {
         await auditRejected(base);
         return reply.code(401).send({ code: "operator_auth_failed" });

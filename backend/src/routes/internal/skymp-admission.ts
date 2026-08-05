@@ -1,6 +1,7 @@
 import { Type, type Static } from "@sinclair/typebox";
 import type { FastifyInstance } from "fastify";
 import type { SkyMpAdmissionService } from "../../bridge/admission/consume-ticket.js";
+import type { BridgeTelemetry } from "../../bridge/observability/metrics.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const ticket = Type.String({ minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$" });
@@ -38,6 +39,7 @@ function errorSchema(code: string) {
 export async function registerSkyMpAdmissionRoutes(
   app: FastifyInstance,
   service: SkyMpAdmissionService,
+  instrumentation?: { telemetry: BridgeTelemetry; environment: "development" | "test" | "production" },
 ): Promise<void> {
   await app.register(async (routes) => {
     routes.setErrorHandler((error, _request, reply) => {
@@ -78,12 +80,14 @@ export async function registerSkyMpAdmissionRoutes(
       async (request, reply) => {
         const server = request.skyMpServer;
         if (!server || !server.capabilities.includes("admission")) {
+          instrumentation?.telemetry.observe("admission_rejection_total", 1, { outcomeCode: "rejected", environment: instrumentation.environment });
           return reply.code(403).send({ code: "admission_denied" });
         }
         try {
           return reply.code(200).send(await service.consume({ ...request.body, server }));
         } catch (error) {
           if (codeProperty(error, "code") === "admission_denied") {
+            instrumentation?.telemetry.observe("admission_rejection_total", 1, { outcomeCode: "rejected", environment: instrumentation.environment });
             return reply.code(403).send({ code: "admission_denied" });
           }
           return reply.code(503).send({ code: "admission_unavailable" });

@@ -17,6 +17,7 @@ import type { PoisonEventQuarantine } from "../bridge/events/quarantine.js";
 import type { BridgeChannelCredentialService, BridgeEnvironment } from "../bridge/security/channel-credentials.js";
 import { BoundedWebSocketQueue, SlowConsumerError, type LiveEventChannelRegistry } from "../workers/outbox-dispatcher.js";
 import type { ActiveSocketRegistry } from "../workers/worker-supervisor.js";
+import type { BridgeTelemetry } from "../bridge/observability/metrics.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const sequencePattern = "^[1-9][0-9]{0,19}$";
@@ -101,6 +102,7 @@ export interface BridgeEventRoutesOptions {
   accepting?: () => boolean;
   liveChannels?: LiveEventChannelRegistry;
   outboundQueue?: { maximumMessages: number; maximumBytes: number };
+  telemetry?: BridgeTelemetry;
 }
 
 export async function registerBridgeEventRoutes(app: FastifyInstance, options: BridgeEventRoutesOptions): Promise<void> {
@@ -208,6 +210,7 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
         try {
           const continuation = await options.snapshots?.continueRecovery?.({ serverId: server.id, ...request.query });
           if (continuation) {
+            if (continuation.snapshot) options.telemetry?.observe("snapshot_total", 1, { outcomeCode: "accepted", environment: options.mode });
             return reply.code(200).send({
               version: 1,
               streamId: request.query.streamId,
@@ -228,6 +231,7 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           if (code === "replay_gap" && options.snapshots) {
             try {
               const recovery = await options.snapshots.recover({ serverId: server.id, ...request.query });
+              options.telemetry?.observe("snapshot_total", 1, { outcomeCode: "accepted", environment: options.mode });
               return reply.code(200).send({
                 version: 1,
                 streamId: request.query.streamId,
@@ -312,6 +316,8 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           socket,
           maximumMessages: options.outboundQueue?.maximumMessages ?? 100,
           maximumBytes: options.outboundQueue?.maximumBytes ?? 1_048_576,
+          telemetry: options.telemetry,
+          environment: options.mode,
         });
         const session = new EventChannelSession({
           serverId: identity.serverId,

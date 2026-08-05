@@ -6,6 +6,7 @@ import {
   BridgeObservationActionResultV1Schema,
   isCanonicalBridgeObservationActionResultV1Bytes,
 } from "../../bridge/protocol/action-result.js";
+import type { BridgeTelemetry } from "../../bridge/observability/metrics.js";
 
 function errorSchema(code: string) {
   return Type.Object({ code: Type.Literal(code) }, { additionalProperties: false });
@@ -16,7 +17,8 @@ function property(error: unknown, name: "code" | "retryAfterSeconds" | "validati
     ? (error as Record<string, unknown>)[name] : undefined;
 }
 
-export async function registerSkyMpActionRoutes(app: FastifyInstance, service: SkyMpActionService): Promise<void> {
+export async function registerSkyMpActionRoutes(app: FastifyInstance, service: SkyMpActionService,
+  instrumentation?: { telemetry: BridgeTelemetry; environment: "development" | "test" | "production"; now?: () => number }): Promise<void> {
   await app.register(async (routes) => {
     routes.setErrorHandler((error, _request, reply) => {
       const code = property(error, "code");
@@ -51,6 +53,7 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
         },
       },
       async (request, reply) => {
+        const started = instrumentation?.now?.() ?? performance.now();
         const server = request.skyMpServer;
         if (!server) return reply.code(401).send({ code: "skymp_auth_failed" });
         try {
@@ -63,7 +66,12 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
           const code = property(error, "code");
           if (code === "request_invalid" || code === "invalid_action") return reply.code(400).send({ code });
           if (code === "permission_denied") return reply.code(403).send({ code });
-          if (code === "conflict") return reply.code(409).send({ code });
+          if (code === "conflict") {
+            instrumentation?.telemetry.observe("idempotency_conflict_total", 1, {
+              actionType: "bridge.observation.v1", outcomeCode: "conflict", environment: instrumentation.environment,
+            });
+            return reply.code(409).send({ code });
+          }
           if (code === "rate_limited") {
             const retryAfter = property(error, "retryAfterSeconds");
             if (typeof retryAfter === "number" && Number.isSafeInteger(retryAfter) && retryAfter > 0) {
@@ -72,6 +80,10 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
             return reply.code(429).send({ code });
           }
           return reply.code(503).send({ code: "temporarily_unavailable" });
+        } finally {
+          instrumentation?.telemetry.observe("action_latency_ms", Math.max(0, (instrumentation.now?.() ?? performance.now()) - started), {
+            actionType: "bridge.observation.v1", environment: instrumentation.environment,
+          });
         }
       },
     );

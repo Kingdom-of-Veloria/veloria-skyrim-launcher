@@ -4,6 +4,7 @@ import { withTransaction } from "../../db/transaction.js";
 import { bufferToUuid, uuidToBuffer } from "../../db/uuid.js";
 import { isAuthoritativeEventV2, type AuthoritativeEventV2 } from "./event-contract.js";
 import { verifyAuthoritativeEventV2, type ChannelKeyProvider } from "./event-mac.js";
+import type { BridgeTelemetry } from "../observability/metrics.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -63,7 +64,9 @@ function validRecovery(input: QuarantineRecoveryInput): boolean {
 }
 
 export class PoisonEventQuarantine {
-  constructor(private readonly repository: QuarantineRepository) {}
+  constructor(private readonly repository: QuarantineRepository, private readonly instrumentation?: {
+    telemetry: BridgeTelemetry; environment: "development" | "test" | "production";
+  }) {}
 
   async recordFailure(input: PoisonFailureInput): Promise<boolean> {
     if (!uuidPattern.test(input.streamId) || !uuidPattern.test(input.eventId)
@@ -74,6 +77,7 @@ export class PoisonEventQuarantine {
     }
     if (input.deliveryAttempts < 5) return false;
     await this.repository.quarantine(input);
+    this.instrumentation?.telemetry.observe("quarantine_total", 1, { outcomeCode: "quarantined", environment: this.instrumentation.environment });
     return true;
   }
 
@@ -85,6 +89,7 @@ export class PoisonEventQuarantine {
   async recover(input: QuarantineRecoveryInput): Promise<void> {
     if (!validRecovery(input)) throw new QuarantineRecoveryError();
     await this.repository.recover(input);
+    this.instrumentation?.telemetry.observe("quarantine_total", 1, { outcomeCode: "accepted", environment: this.instrumentation.environment });
   }
 
   async reconcileExpired(failedAt: Date): Promise<number> {
