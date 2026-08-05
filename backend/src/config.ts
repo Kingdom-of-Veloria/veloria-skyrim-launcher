@@ -264,6 +264,7 @@ function loadBridgeConfig(env: NodeJS.ProcessEnv, isProduction: boolean): Bridge
     redisUrl: loadRedisUrl(env, isProduction),
     serverKeysFile: loadKeyFile(env, "SKYMP_SERVER_KEYS_FILE", isProduction),
     channelKeysFile: loadKeyFile(env, "SKYMP_CHANNEL_KEYS_FILE", isProduction),
+    operatorKeysFile: loadKeyFile(env, "SKYMP_OPERATOR_KEYS_FILE", isProduction),
     hmacClockSkewSeconds: loadExactWindow(
       env,
       "SKYMP_HMAC_CLOCK_SKEW_SECONDS",

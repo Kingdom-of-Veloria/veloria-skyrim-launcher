@@ -407,6 +407,10 @@ describe("Fastify SkyMP authentication plugins", () => {
         ticketDigestKey: Buffer.alloc(32, 0x61),
         audience: "skymp:production:veloria-one",
       },
+      authoritativeBridgeOperations: {
+        databasePool: databasePool as never,
+        operatorKeysFile: path.join(tmpdir(), "synthetic-skymp-operator-keys.json"),
+      },
     });
     expect(app.hasPlugin("kov-skymp-auth")).toBe(true);
     await app.close();
@@ -475,6 +479,10 @@ describe("Fastify SkyMP authentication plugins", () => {
         databasePool: databasePool as never,
         ticketDigestKey: Buffer.alloc(32, 0x62),
         audience: "skymp:production:veloria-one",
+      },
+      authoritativeBridgeOperations: {
+        databasePool: databasePool as never,
+        operatorKeysFile: path.join(directory, "operator-capabilities.json"),
       },
       registerRoutes: async (instance) => {
         instance.post(target, { config: { skyMpAuthenticated: true } }, async (request) => ({

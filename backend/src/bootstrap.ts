@@ -61,7 +61,8 @@ async function composeConfiguredApp(
 
   let pool: Pool | undefined;
   try {
-    if (!config.databaseCaCertPath || !config.bridge.serverKeysFile || !config.bridge.channelKeysFile || !config.bridge.redisUrl) {
+    if (!config.databaseCaCertPath || !config.bridge.serverKeysFile || !config.bridge.channelKeysFile
+      || !config.bridge.operatorKeysFile || !config.bridge.redisUrl) {
       throw new ServerBootstrapError();
     }
     const ca = await dependencies.readUtf8File(config.databaseCaCertPath);
@@ -141,6 +142,10 @@ async function composeConfiguredApp(
         databasePool: pool,
         ticketDigestKey: keys.gameTicketDigestKey,
         audience: config.gameTickets.audience,
+      },
+      authoritativeBridgeOperations: {
+        databasePool: pool,
+        operatorKeysFile: config.bridge.operatorKeysFile,
       },
     });
   } catch {

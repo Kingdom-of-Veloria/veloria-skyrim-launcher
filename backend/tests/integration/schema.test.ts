@@ -75,6 +75,7 @@ describe("unified account migrations", () => {
       { version: 17, name: "017_bridge_channel_reservations.sql" },
       { version: 18, name: "018_bridge_event_recovery.sql" },
       { version: 19, name: "019_snapshot_recovery_sessions.sql" },
+      { version: 20, name: "020_bridge_operator_audit.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -423,6 +424,7 @@ describe("unified account migrations", () => {
         { version: 17, name: "017_bridge_channel_reservations.sql", checksum_length: 32 },
         { version: 18, name: "018_bridge_event_recovery.sql", checksum_length: 32 },
         { version: 19, name: "019_snapshot_recovery_sessions.sql", checksum_length: 32 },
+        { version: 20, name: "020_bridge_operator_audit.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

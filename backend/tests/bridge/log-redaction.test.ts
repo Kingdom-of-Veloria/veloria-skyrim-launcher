@@ -41,4 +41,11 @@ describe("safe bridge logging", () => {
       expect(serialized).not.toContain(forbidden);
     }
   });
+
+  it("drops unregistered event, outcome, and action values", () => {
+    expect(createSafeBridgeLogRecord({
+      event: "attacker_event_123", outcomeCode: "attacker_outcome_123",
+      actionType: "attacker.action.123",
+    })).toEqual({});
+  });
 });

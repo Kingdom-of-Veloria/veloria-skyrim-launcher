@@ -1,6 +1,12 @@
 const environmentValues = new Set(["development", "test", "production"]);
 const statusValues = new Set(["active", "disabled", "draining"]);
-const scalarPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const events = new Set(["operator_action", "operator_attempt", "operator_outcome", "bridge_health"]);
+const outcomes = new Set(["accepted", "rejected", "failed", "conflict", "healthy", "unhealthy"]);
+const actions = new Set([
+  "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
+  "bridge.quarantine.inspect.v1", "bridge.quarantine.release.v1",
+  "bridge.cursor.inspect.v1", "bridge.channel.disconnect.v1",
+]);
 const correlationPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 export interface SafeBridgeLogRecord {
@@ -14,18 +20,11 @@ export interface SafeBridgeLogRecord {
   count?: number;
 }
 
-function safeScalar(value: unknown): string | undefined {
-  return typeof value === "string" && scalarPattern.test(value) ? value : undefined;
-}
-
 export function createSafeBridgeLogRecord(input: Readonly<Record<string, unknown>>): SafeBridgeLogRecord {
   const record: SafeBridgeLogRecord = {};
-  const event = safeScalar(input.event);
-  const outcomeCode = safeScalar(input.outcomeCode);
-  const actionType = safeScalar(input.actionType);
-  if (event) record.event = event;
-  if (outcomeCode) record.outcomeCode = outcomeCode;
-  if (actionType) record.actionType = actionType;
+  if (typeof input.event === "string" && events.has(input.event)) record.event = input.event;
+  if (typeof input.outcomeCode === "string" && outcomes.has(input.outcomeCode)) record.outcomeCode = input.outcomeCode;
+  if (typeof input.actionType === "string" && actions.has(input.actionType)) record.actionType = input.actionType;
   if (typeof input.environment === "string" && environmentValues.has(input.environment)) {
     record.environment = input.environment as SafeBridgeLogRecord["environment"];
   }

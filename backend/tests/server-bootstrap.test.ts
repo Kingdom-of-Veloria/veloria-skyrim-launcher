@@ -28,6 +28,7 @@ function productionConfig() {
     REDIS_URL: "rediss://cache.example.test:6380",
     SKYMP_SERVER_KEYS_FILE: path.join(externalDirectory, "server-keys.json"),
     SKYMP_CHANNEL_KEYS_FILE: path.join(externalDirectory, "channel-keys.json"),
+    SKYMP_OPERATOR_KEYS_FILE: path.join(externalDirectory, "operator-capabilities.json"),
     SKYMP_HMAC_CLOCK_SKEW_SECONDS: "30",
     SKYMP_NONCE_TTL_SECONDS: "120",
     ARGON2_MEMORY_COST_KIB: "19456",
@@ -221,6 +222,10 @@ describe("production server bootstrap", () => {
         databasePool: pool,
         serverKeysFile: config.bridge.serverKeysFile,
         redisUrl: config.bridge.redisUrl,
+      }),
+      authoritativeBridgeOperations: expect.objectContaining({
+        databasePool: pool,
+        operatorKeysFile: config.bridge.operatorKeysFile,
       }),
     })]);
     const passwordService = (appOptions[0] as { passwordService: {

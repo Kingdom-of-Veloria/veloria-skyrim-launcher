@@ -82,6 +82,9 @@ import {
   SnapshotMacVerifier,
 } from "./bridge/events/snapshot-provider.js";
 import { registerBridgeOperationsRoutes, type BridgeOperations } from "./routes/internal/bridge-operations.js";
+import { FileOperatorCapabilityProvider } from "./bridge/operations/operator-capabilities.js";
+import { MySqlBridgeOperations } from "./bridge/operations/mysql-bridge-operations.js";
+import { InProcessBridgeMetrics } from "./bridge/observability/metrics.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -93,6 +96,7 @@ declare module "fastify" {
   interface FastifyInstance {
     bridgeDependencies: BridgeDependencies;
     passwordService: PasswordService;
+    bridgeMetrics: InProcessBridgeMetrics;
   }
 }
 
@@ -128,6 +132,10 @@ export interface BuildAppOptions {
   };
   bridgeOperations?: {
     operations: BridgeOperations;
+  };
+  authoritativeBridgeOperations?: {
+    databasePool: Pool;
+    operatorKeysFile: string;
   };
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
   passwordService?: PasswordService;
@@ -282,6 +290,10 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.mode === "production" && !options.authoritativeSkyMpAuthentication) {
     throw new Error("bridge_dependencies_required");
   }
+  if (options.mode === "production" && (!options.authoritativeBridgeOperations
+    || options.authoritativeBridgeOperations.databasePool !== options.authoritativeSkyMpAuthentication?.databasePool)) {
+    throw new Error("bridge_dependencies_required");
+  }
   if (options.mode === "production" && options.dependencies?.redis) {
     throw new Error("bridge_dependencies_required");
   }
@@ -346,6 +358,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let skyMpAdmission = options.skyMpAdmission;
   let skyMpActions = options.skyMpActions;
   let skyMpEventChannels = options.skyMpEventChannels;
+  let productionLiveChannels: LiveEventChannelRegistry | undefined;
   const productionWorkers: SupervisedWorker[] = [];
   if (options.authoritativeSkyMpAdmission) {
     try {
@@ -386,6 +399,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     });
     const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(pool));
     const liveChannels = new LiveEventChannelRegistry();
+    productionLiveChannels = liveChannels;
     const channelKeys = new FileChannelKeyProvider(options.authoritativeSkyMpAuthentication.channelKeysFile);
     const quarantine = new PoisonEventQuarantine(new MySqlQuarantineRepository(pool, channelKeys));
     skyMpEventChannels = {
@@ -546,6 +560,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   });
   app.decorate("bridgeDependencies", dependencies);
   app.decorate("passwordService", passwordService);
+  const bridgeMetrics = new InProcessBridgeMetrics();
+  app.decorate("bridgeMetrics", bridgeMetrics);
   const productionLifecycle = options.mode === "production" && options.authoritativeSkyMpAuthentication
     ? {
         workers: productionWorkers,
@@ -667,11 +683,21 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         quarantine: skyMpEventChannels.quarantine,
       });
     }
-    if (options.bridgeOperations) {
+    const bridgeOperations = options.bridgeOperations?.operations ?? (options.authoritativeBridgeOperations && productionLiveChannels
+      ? new MySqlBridgeOperations({
+          pool: options.authoritativeBridgeOperations.databasePool,
+          capabilities: new FileOperatorCapabilityProvider(options.authoritativeBridgeOperations.operatorKeysFile),
+          random: dependencies.random,
+          liveChannels: productionLiveChannels,
+        })
+      : undefined);
+    if (bridgeOperations) {
       await registerBridgeOperationsRoutes(app, {
         mode: options.mode,
-        operations: options.bridgeOperations.operations,
+        operations: bridgeOperations,
         clock: dependencies.clock,
+        random: dependencies.random,
+        metrics: bridgeMetrics,
       });
     }
     if (recoveryService && allowedOrigins) {

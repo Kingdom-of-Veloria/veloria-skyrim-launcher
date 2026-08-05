@@ -2,6 +2,7 @@ export interface BridgeConfig {
   redisUrl: string | undefined;
   serverKeysFile: string | undefined;
   channelKeysFile: string | undefined;
+  operatorKeysFile: string | undefined;
   hmacClockSkewSeconds: 30;
   nonceTtlSeconds: 120;
 }

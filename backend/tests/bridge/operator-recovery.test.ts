@@ -13,18 +13,25 @@ function operations(): BridgeOperations & { calls: string[] } {
     calls,
     authenticate: async (capability) => capability === "operator-capability-32-bytes-long" ? { operatorId: "operator:one" } : null,
     audit: async (entry) => { calls.push(`audit:${entry.phase}:${entry.outcome}:${entry.reason}:${entry.correlationId}`); },
-    disableServer: async () => { calls.push("disable"); },
-    rotateServerKeyMetadata: async () => { calls.push("rotate"); },
-    inspectQuarantine: async () => ({ state: "quarantined", deliveryAttempts: 5 }),
-    releaseQuarantine: async () => { calls.push("release"); },
-    inspectCursor: async () => ({ acknowledgedSequence: "12" }),
-    disconnectChannel: async () => { calls.push("disconnect"); return true; },
+    disableServer: async (input) => { calls.push("disable"); await callsOutcome(input, "bridge.server.disable.v1"); },
+    rotateServerKeyMetadata: async (input) => { calls.push("rotate"); await callsOutcome(input, "bridge.server.key_metadata.rotate.v1"); },
+    inspectQuarantine: async (input) => { await callsOutcome(input, "bridge.quarantine.inspect.v1"); return { state: "quarantined", deliveryAttempts: 5 }; },
+    releaseQuarantine: async (input) => { calls.push("release"); await callsOutcome(input, "bridge.quarantine.release.v1"); },
+    inspectCursor: async (input) => { await callsOutcome(input, "bridge.cursor.inspect.v1"); return { acknowledgedSequence: "12" }; },
+    disconnectChannel: async (input) => { calls.push("disconnect"); await callsOutcome(input, "bridge.channel.disconnect.v1"); return true; },
   };
+  async function callsOutcome(input: { reason: string; correlationId: string; operatorId: string }, actionType: string) {
+    calls.push(`audit:outcome:accepted:${input.reason}:${input.correlationId}:${actionType}`);
+  }
 }
 
 async function appFor(service: BridgeOperations, mode: "test" | "production" = "test") {
   const app = Fastify();
-  await registerBridgeOperationsRoutes(app, { mode, operations: service, clock: { now: () => new Date("2026-08-04T12:00:00.000Z") } });
+  let sequence = 200;
+  await registerBridgeOperationsRoutes(app, { mode, operations: service,
+    clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
+    random: { bytes: (length) => new Uint8Array(length), uuidV7: () => `01989c50-0000-7000-8000-${String(sequence++).padStart(12, "0")}` },
+  });
   await app.ready();
   return app;
 }
@@ -61,13 +68,30 @@ describe("private bridge operator recovery", () => {
     ]);
     const missingReason = await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/servers/${serverId}/disable`, headers: { authorization: headers.authorization, "x-correlation-id": correlationId } });
     expect(missingReason.statusCode).toBe(400);
+    expect(service.calls.slice(-2)).toEqual([
+      expect.stringContaining("audit:attempt:rejected:operator_request_invalid"),
+      expect.stringContaining("audit:outcome:rejected:operator_request_invalid"),
+    ]);
+    await app.close();
+  });
+
+  it("audits Fastify schema rejection with a generated safe correlation ID", async () => {
+    const service = operations();
+    const app = await appFor(service);
+    const response = await app.inject({ method: "PUT", url: `/internal/operations/bridge/v1/servers/${serverId}/key-versions`, headers,
+      payload: { currentKeyVersion: "bad version", nextKeyVersion: "v3" } });
+    expect(response.statusCode).toBe(400);
+    expect(service.calls).toEqual([
+      expect.stringContaining("audit:attempt:accepted"),
+      expect.stringContaining("audit:outcome:rejected"),
+    ]);
     await app.close();
   });
 
   it("covers key metadata rotation, quarantine inspection/release, cursor inspection, and forced disconnect", async () => {
     const service = operations();
     const app = await appFor(service);
-    expect((await app.inject({ method: "PUT", url: `/internal/operations/bridge/v1/servers/${serverId}/key-versions`, headers, payload: { currentKeyVersion: "v2", nextKeyVersion: "v3" } })).statusCode).toBe(204);
+    expect((await app.inject({ method: "PUT", url: `/internal/operations/bridge/v1/servers/${serverId}/key-versions`, headers, payload: { expectedCurrentKeyVersion: "v1", currentKeyVersion: "v2", nextKeyVersion: "v3" } })).statusCode).toBe(204);
     expect((await app.inject({ method: "GET", url: `/internal/operations/bridge/v1/quarantine/${streamId}`, headers })).json()).toEqual({ state: "quarantined", deliveryAttempts: 5 });
     expect((await app.inject({ method: "POST", url: `/internal/operations/bridge/v1/quarantine/${streamId}/release`, headers })).statusCode).toBe(204);
     expect((await app.inject({ method: "GET", url: `/internal/operations/bridge/v1/cursors/${serverId}/${streamId}`, headers })).json()).toEqual({ acknowledgedSequence: "12" });

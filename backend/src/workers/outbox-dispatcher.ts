@@ -21,6 +21,14 @@ export class LiveEventChannelRegistry {
 
   serverIds(): readonly string[] { return [...this.#channels.keys()]; }
 
+  disconnect(serverId: string): boolean {
+    const channel = this.#channels.get(serverId);
+    if (!channel) return false;
+    this.#channels.delete(serverId);
+    try { channel.close(1012, "operator_disconnect"); } catch { /* The registry is already fenced. */ }
+    return true;
+  }
+
   async deliver(serverId: string, claims: readonly ClaimedAuthoritativeEvent[]): Promise<boolean> {
     const channel = this.#channels.get(serverId);
     if (!channel) return false;
