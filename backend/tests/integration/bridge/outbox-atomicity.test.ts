@@ -3,7 +3,7 @@ import { copyFile, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
 import { writeGameplayAudit } from "../../../src/bridge/audit/write-gameplay-audit.js";
@@ -16,6 +16,10 @@ import {
   completeEventLease,
   releaseEventLease,
 } from "../../../src/bridge/events/claim-events.js";
+import {
+  AcknowledgementService,
+  MySqlAcknowledgementRepository,
+} from "../../../src/bridge/events/acknowledge.js";
 import { signAuthoritativeEventV2, verifyAuthoritativeEventV1, type ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
 import { MySqlQuarantineRepository } from "../../../src/bridge/events/quarantine.js";
 import type { ActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
@@ -202,7 +206,7 @@ beforeAll(async () => {
       id, environment, status, public_name, current_key_version, next_key_version,
       capabilities, created_at, updated_at
     ) VALUES (?, 'test', 'active', 'Task Six', 'request-v1', NULL,
-      '{"version":1,"allowed":["actions"]}', ?, ?)`,
+      '{"version":1,"allowed":["actions","events"]}', ?, ?)`,
     [uuidToBuffer(serverId), now, now],
   );
 }, 180_000);
@@ -281,6 +285,60 @@ describe("transactional authoritative outbox", () => {
     );
     expect(rows.map((row) => BigInt(String(row.sequence_number)))).toEqual([1n, 2n, 3n, 4n, 5n, 6n]);
   });
+
+  it("locks server then binding then stream while a real action and acknowledgement run concurrently", async () => {
+    const binding = await createBinding();
+    await database.pool.execute(
+      "UPDATE game_connections SET expires_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE) WHERE id = ?",
+      [uuidToBuffer(binding.bindingId)],
+    );
+    const event = await withTransaction(database.pool, (connection) => append(
+      connection, binding.streamId, binding.accountId,
+    ));
+    const lockingSql: string[] = [];
+    const observedPool = {
+      getConnection: async () => {
+        const connection = await database.pool.getConnection();
+        return new Proxy(connection, {
+          get(target, property, receiver) {
+            if (property === "execute") {
+              return async (sql: string, parameters?: unknown[]) => {
+                if (sql.includes("FOR UPDATE")) lockingSql.push(sql);
+                return await target.execute(sql, parameters as never);
+              };
+            }
+            const value = Reflect.get(target, property, receiver) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        }) as PoolConnection;
+      },
+    } as Pool;
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(observedPool));
+
+    const [acknowledged, action] = await Promise.all([
+      acknowledgements.acknowledge({
+        serverId,
+        streamId: binding.streamId,
+        sequence: "1",
+        deliveredFrom: "1",
+        deliveredThrough: "1",
+        deliveredEvents: [{ mode: "replay", eventId: event.eventId, streamId: event.streamId, sequence: "1" }],
+        updatedAt: now,
+      }),
+      actionService().execute({ envelope: request, server: authenticated(request, "ack-action-lock-order-nonce") }),
+    ]);
+
+    expect(acknowledged).toBe("1");
+    expect(action).toMatchObject({ replayed: false });
+    expect(lockingSql.slice(0, 3).map((sql) => {
+      if (sql.includes("FROM skymp_servers")) return "server";
+      if (sql.includes("FROM game_connections")) return "binding";
+      if (sql.includes("FROM character_event_streams")) return "stream";
+      return "other";
+    })).toEqual(["server", "binding", "stream"]);
+    expect(lockingSql[1]).not.toContain("character_event_streams");
+  }, 30_000);
 
   it("keeps different streams independent while one stream lock is held", async () => {
     const first = await createStream();
@@ -586,7 +644,7 @@ describe("transactional authoritative outbox", () => {
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
       eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner,
       leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
-      retryDelaySeconds: 0,
+      disposition: "shutdown",
     }))).resolves.toBe(false);
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
       eventId: firstClaim[0]!.event.eventId, leaseOwner: wrongOwner,
@@ -604,7 +662,7 @@ describe("transactional authoritative outbox", () => {
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
       eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne,
       leaseToken: firstClaim[0]!.leaseToken, deliveryAttempts: firstClaim[0]!.deliveryAttempts,
-      retryDelaySeconds: 300,
+      disposition: "retry", retryDelayMilliseconds: 300_000,
     }))).resolves.toBe(false);
     await expect(withTransaction(database.pool, (connection) => completeEventLease(connection, {
       eventId: firstClaim[0]!.event.eventId, leaseOwner: ownerOne,
@@ -619,7 +677,7 @@ describe("transactional authoritative outbox", () => {
     await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
       eventId: reclaimed[0]!.event.eventId, leaseOwner: wrongOwner,
       leaseToken: reclaimed[0]!.leaseToken, deliveryAttempts: reclaimed[0]!.deliveryAttempts,
-      retryDelaySeconds: 0,
+      disposition: "shutdown",
     }))).resolves.toBe(true);
   });
 
@@ -642,7 +700,7 @@ describe("transactional authoritative outbox", () => {
       leaseOwner: owner,
       leaseToken: claims[0]!.leaseToken,
       deliveryAttempts: claims[0]!.deliveryAttempts,
-      retryDelaySeconds: 0,
+      disposition: "shutdown",
       transitionAt: new Date("2000-01-01T00:00:00.000Z"),
       availableAt: new Date("2000-01-01T00:00:00.000Z"),
     } as never))).resolves.toBe(false);
@@ -653,6 +711,107 @@ describe("transactional authoritative outbox", () => {
       deliveryAttempts: claims[1]!.deliveryAttempts,
       completedAt: new Date("2000-01-01T00:00:00.000Z"),
     } as never))).resolves.toBe(false);
+  });
+
+  it("persists a future retry with database time and does not reclaim it before it is due", async () => {
+    const stream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    const owner = uuid();
+    const claim = (await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+    })))[0]!;
+
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: claim.event.eventId,
+      leaseOwner: owner,
+      leaseToken: claim.leaseToken,
+      deliveryAttempts: claim.deliveryAttempts,
+      disposition: "retry",
+      retryDelayMilliseconds: 2_500,
+    }))).resolves.toBe(true);
+
+    const [scheduledRows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT delivery_state, delivery_attempts, delivery_lease_owner, delivery_lease_token,
+         delivery_lease_expires_at,
+         TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), available_at) AS remaining_microseconds
+       FROM outbox_events WHERE id = ?`,
+      [uuidToBuffer(claim.event.eventId)],
+    );
+    expect(scheduledRows).toEqual([expect.objectContaining({
+      delivery_state: "pending",
+      delivery_attempts: 1,
+      delivery_lease_owner: null,
+      delivery_lease_token: null,
+      delivery_lease_expires_at: null,
+    })]);
+    expect(Number(scheduledRows[0]!.remaining_microseconds)).toBeGreaterThan(0);
+    expect(Number(scheduledRows[0]!.remaining_microseconds)).toBeLessThanOrEqual(2_500_000);
+    await expect(withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: uuid(), leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+    }))).resolves.toEqual([]);
+
+    await database.pool.execute(
+      "UPDATE outbox_events SET available_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 MICROSECOND) WHERE id = ?",
+      [uuidToBuffer(claim.event.eventId)],
+    );
+    const reclaimed = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: uuid(), leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+    }));
+    expect(reclaimed).toEqual([expect.objectContaining({
+      deliveryAttempts: 2,
+      event: expect.objectContaining({ eventId: claim.event.eventId }),
+    })]);
+  });
+
+  it("releases shutdown claims immediately, reverses one reserved attempt, and changes no other row", async () => {
+    const releasedStream = await createStream();
+    const untouchedStream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, releasedStream.streamId, releasedStream.accountId));
+    await withTransaction(database.pool, (connection) => append(connection, untouchedStream.streamId, untouchedStream.accountId));
+    const owner = uuid();
+    const claims = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 5,
+    }));
+    expect(claims).toHaveLength(2);
+    const released = claims[0]!;
+    const untouched = claims[1]!;
+
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: released.event.eventId,
+      leaseOwner: owner,
+      leaseToken: released.leaseToken,
+      deliveryAttempts: released.deliveryAttempts,
+      disposition: "shutdown",
+    }))).resolves.toBe(true);
+    await expect(withTransaction(database.pool, (connection) => releaseEventLease(connection, {
+      eventId: released.event.eventId,
+      leaseOwner: owner,
+      leaseToken: released.leaseToken,
+      deliveryAttempts: released.deliveryAttempts,
+      disposition: "shutdown",
+    }))).resolves.toBe(false);
+
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT id, delivery_state, delivery_attempts,
+         available_at <= UTC_TIMESTAMP(6) AS available_now,
+         delivery_lease_owner, delivery_lease_token, delivery_lease_expires_at
+       FROM outbox_events WHERE id IN (?, ?) ORDER BY id`,
+      [uuidToBuffer(released.event.eventId), uuidToBuffer(untouched.event.eventId)],
+    );
+    const byId = new Map(rows.map((row) => [bufferToUuid(row.id as Uint8Array), row]));
+    expect(byId.get(released.event.eventId)).toMatchObject({
+      delivery_state: "pending",
+      delivery_attempts: 0,
+      available_now: 1,
+      delivery_lease_owner: null,
+      delivery_lease_token: null,
+      delivery_lease_expires_at: null,
+    });
+    expect(byId.get(untouched.event.eventId)).toMatchObject({
+      delivery_state: "leased",
+      delivery_attempts: 1,
+      available_now: 1,
+    });
   });
 
   it("fences same-owner stale reclaims and accepts only the fresh token and attempt", async () => {
@@ -696,6 +855,71 @@ describe("transactional authoritative outbox", () => {
       leaseToken: reclaimed.leaseToken,
       deliveryAttempts: reclaimed.deliveryAttempts,
     }))).resolves.toBe(true);
+  });
+
+  it("commits live socket-claim releases while treating stale and expired fences as no-ops", async () => {
+    const liveStream = await createStream();
+    const staleStream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, liveStream.streamId, liveStream.accountId));
+    await withTransaction(database.pool, (connection) => append(connection, staleStream.streamId, staleStream.accountId));
+    const owner = uuid();
+    const claims = await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 2, maximumAttempts: 5,
+    }));
+    expect(claims).toHaveLength(2);
+    const live = claims[0]!;
+    const stale = claims[1]!;
+    await database.pool.execute(
+      "UPDATE outbox_events SET delivery_lease_expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?",
+      [uuidToBuffer(stale.event.eventId)],
+    );
+    const replacement = (await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: owner, leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+    })))[0]!;
+    expect(replacement.event.eventId).toBe(stale.event.eventId);
+
+    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool));
+    await expect(acknowledgements.release([live, stale], "shutdown")).resolves.toBeUndefined();
+
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT id, delivery_state, delivery_attempts, delivery_lease_owner, delivery_lease_token
+       FROM outbox_events WHERE id IN (?, ?)`,
+      [uuidToBuffer(live.event.eventId), uuidToBuffer(stale.event.eventId)],
+    );
+    const byId = new Map(rows.map((row) => [bufferToUuid(row.id as Uint8Array), row]));
+    expect(byId.get(live.event.eventId)).toMatchObject({
+      delivery_state: "pending",
+      delivery_attempts: 0,
+      delivery_lease_owner: null,
+      delivery_lease_token: null,
+    });
+    expect(byId.get(stale.event.eventId)).toMatchObject({
+      delivery_state: "leased",
+      delivery_attempts: replacement.deliveryAttempts,
+    });
+    expect(bufferToUuid(byId.get(stale.event.eventId)!.delivery_lease_token as Uint8Array))
+      .toBe(replacement.leaseToken);
+  });
+
+  it("rolls back earlier socket-claim releases when a genuine release error occurs", async () => {
+    const stream = await createStream();
+    await withTransaction(database.pool, (connection) => append(connection, stream.streamId, stream.accountId));
+    const claim = (await withTransaction(database.pool, (connection) => claimEvents(connection, {
+      leaseOwner: uuid(), leaseDurationSeconds: 30, limit: 1, maximumAttempts: 5,
+    })))[0]!;
+    const invalid = { ...claim, event: { ...claim.event, eventId: "invalid" } };
+    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool));
+
+    await expect(acknowledgements.release([claim, invalid as never], "shutdown"))
+      .rejects.toMatchObject({ code: "event_lease_invalid" });
+
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      `SELECT delivery_state, delivery_attempts, delivery_lease_token
+       FROM outbox_events WHERE id = ?`,
+      [uuidToBuffer(claim.event.eventId)],
+    );
+    expect(rows[0]).toMatchObject({ delivery_state: "leased", delivery_attempts: claim.deliveryAttempts });
+    expect(bufferToUuid(rows[0]!.delivery_lease_token as Uint8Array)).toBe(claim.leaseToken);
   });
 
   it("never leases a later sequence while the stream head is pending or live-leased", async () => {
@@ -749,10 +973,11 @@ describe("transactional authoritative outbox", () => {
       .rejects.toMatchObject({ code: "event_lease_invalid" });
   });
 
-  it.each([-1, 301])("rejects release retry delays outside the trusted five-minute window %# before SQL", async (retryDelaySeconds) => {
+  it.each([0, 300_001])("rejects release retry delays outside the trusted five-minute window %# before SQL", async (retryDelayMilliseconds) => {
     const connection = { execute: async () => { throw new Error("sql_must_not_run"); } };
     await expect(releaseEventLease(connection as never, {
-      eventId: uuid(), leaseOwner: uuid(), leaseToken: uuid(), deliveryAttempts: 1, retryDelaySeconds,
+      eventId: uuid(), leaseOwner: uuid(), leaseToken: uuid(), deliveryAttempts: 1,
+      disposition: "retry", retryDelayMilliseconds,
     })).rejects.toMatchObject({ code: "event_lease_invalid" });
   });
 

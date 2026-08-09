@@ -45,6 +45,16 @@ const recoveryAcknowledgement = Type.Object({
   throughSequence: Type.String({ minLength: 1, maxLength: 20, pattern: "^(0|[1-9][0-9]{0,19})$" }),
 }, { additionalProperties: false });
 
+type CleanupDisposition = "retry" | "shutdown";
+
+export function createCleanupDispositionLatch(): (requested: CleanupDisposition) => CleanupDisposition {
+  let disposition: CleanupDisposition | undefined;
+  return (requested) => {
+    disposition ??= requested;
+    return disposition;
+  };
+}
+
 const recoveryAcknowledgementResponse = Type.Object({
   version: Type.Literal(1),
   streamId: Type.String({ pattern: uuidPattern }),
@@ -311,7 +321,6 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           socket.close(1013, "temporarily_unavailable");
           return;
         }
-        const untrackSocket = options.socketRegistry?.track(socket);
         const outboundQueue = new BoundedWebSocketQueue({
           socket,
           maximumMessages: options.outboundQueue?.maximumMessages ?? 100,
@@ -328,20 +337,40 @@ export async function registerBridgeEventRoutes(app: FastifyInstance, options: B
           clock: options.clock,
         });
         let cleaned = false;
+        let cleanupPromise: Promise<void> | undefined;
+        const latchCleanupDisposition = createCleanupDispositionLatch();
+        let untrackSocket: (() => void) | undefined;
         let unregisterLiveChannel: (() => void) | undefined;
-        const cleanup = async () => {
+        const cleanupBody = async (disposition: "retry" | "shutdown") => {
           if (cleaned) return;
           cleaned = true;
-          untrackSocket?.();
-          unregisterLiveChannel?.();
-          identity.lease.close();
-          await session.close();
+          try {
+            await session.close(disposition);
+          } finally {
+            unregisterLiveChannel?.();
+            identity.lease.close();
+            untrackSocket?.();
+          }
         };
         const operations = new SerializedChannelOperations(async (error) => {
           if (!(error instanceof SlowConsumerError)) socket.close(1011, "temporarily_unavailable");
-          await cleanup();
+          await cleanupBody(latchCleanupDisposition("retry"));
         });
-        const close = () => { void cleanup().catch(() => {}); };
+        const cleanup = (disposition: "retry" | "shutdown") => {
+          const latchedDisposition = latchCleanupDisposition(disposition);
+          cleanupPromise ??= operations.enqueueCleanup(async () => await cleanupBody(latchedDisposition));
+          return cleanupPromise;
+        };
+        untrackSocket = options.socketRegistry?.track({
+          close: async (code, reason) => {
+            try {
+              await cleanup("shutdown");
+            } finally {
+              socket.close(code, reason);
+            }
+          },
+        });
+        const close = () => { void cleanup("retry").catch(() => {}); };
         socket.once("close", close);
         socket.once("error", close);
         socket.on("message", (data: string | Buffer | ArrayBuffer | Buffer[]) => {

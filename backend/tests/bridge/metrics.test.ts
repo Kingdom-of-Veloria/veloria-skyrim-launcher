@@ -19,10 +19,30 @@ describe("bridge metrics", () => {
     expect(metrics.snapshot().find((sample) => sample.name === "action_latency_ms")?.kind).toBe("histogram");
     expect(metrics.snapshot().find((sample) => sample.name === "replay_total")?.kind).toBe("counter");
     expect(metrics.snapshot().find((sample) => sample.name === "outbox_depth")?.kind).toBe("gauge");
+    expect(metrics.snapshot().find((sample) => sample.name === "outbox_age_seconds")?.kind).toBe("gauge");
     metrics.observe("replay_total", 2, { environment: "test" });
     metrics.observe("replay_total", 3, { environment: "test" });
     expect(metrics.snapshot().find((sample) => sample.name === "replay_total"
       && sample.labels.environment === "test" && sample.labels.actionType === undefined)?.value).toBe(5);
+  });
+
+  it("accepts only bounded outbox scopes and replaces prior gauge samples", () => {
+    const metrics = new InProcessBridgeMetrics();
+    for (const outboxScope of ["total", "active_binding_ready", "retry_scheduled"] as const) {
+      metrics.observe("outbox_depth", 7, { environment: "test", outboxScope });
+      metrics.observe("outbox_depth", 3, { environment: "test", outboxScope });
+      metrics.observe("outbox_age_seconds", 12, { environment: "test", outboxScope });
+      metrics.observe("outbox_age_seconds", 4, { environment: "test", outboxScope });
+    }
+    expect(metrics.snapshot().filter(({ name }) => name === "outbox_depth"))
+      .toEqual(expect.arrayContaining(["total", "active_binding_ready", "retry_scheduled"].map((outboxScope) =>
+        expect.objectContaining({ kind: "gauge", value: 3, count: 1, labels: { environment: "test", outboxScope } }))));
+    expect(metrics.snapshot().filter(({ name }) => name === "outbox_age_seconds"))
+      .toEqual(expect.arrayContaining(["total", "active_binding_ready", "retry_scheduled"].map((outboxScope) =>
+        expect.objectContaining({ kind: "gauge", value: 4, count: 1, labels: { environment: "test", outboxScope } }))));
+    for (const outboxScope of ["server-123", "stream-456", "ready", ""] as const) {
+      expect(() => metrics.observe("outbox_depth", 1, { outboxScope } as never)).toThrow("bridge_metric_invalid");
+    }
   });
 
   it("rejects unbounded label names and values", () => {

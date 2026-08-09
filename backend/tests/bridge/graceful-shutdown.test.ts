@@ -40,7 +40,7 @@ class MemoryWorkerLeases implements WorkerLeaseRepository {
 }
 
 describe("serialized outbox lifecycle", () => {
-  function fifthClaim(): ClaimedAuthoritativeEvent {
+  function claimAtAttempt(deliveryAttempts = 5): ClaimedAuthoritativeEvent {
     return {
       event: {
         eventId: "01989c70-0000-7000-8000-000000000801",
@@ -57,12 +57,12 @@ describe("serialized outbox lifecycle", () => {
       leaseOwner: "01989c70-0000-7000-8000-000000000805",
       leaseToken: "01989c70-0000-7000-8000-000000000806",
       leaseExpiresAt: new Date("2026-08-04T12:01:00.000Z"),
-      deliveryAttempts: 5,
+      deliveryAttempts,
     };
   }
 
   it.each(["abort_after_claim", "channel_disappears"] as const)(
-    "quarantines a fifth claim when delivery cannot start: %s",
+    "releases a fifth claim without counting a failure when delivery cannot start: %s",
     async (scenario) => {
       const liveChannels = new LiveEventChannelRegistry();
       const controller = new AbortController();
@@ -70,14 +70,16 @@ describe("serialized outbox lifecycle", () => {
         deliverClaimed: async () => {}, close: () => {},
       });
       const quarantined: string[] = [];
-      const released: string[] = [];
+      const released: Array<{ eventId: string; disposition: "retry" | "shutdown" }> = [];
       const cycle = new MySqlOutboxDispatchCycle({
         pool: {} as never,
         liveChannels,
         acknowledgements: new AcknowledgementService({
           getCursor: async () => 0n,
-          advanceCursor: async () => {},
-          releaseClaims: async ({ claims }) => { released.push(...claims.map((claim) => claim.event.eventId)); },
+          reconcileAcknowledgement: async () => 0n,
+          releaseClaims: async ({ claims, disposition }) => {
+            released.push(...claims.map((claim) => ({ eventId: claim.event.eventId, disposition })));
+          },
         }),
         quarantine: {
           reconcileExpired: async () => 0,
@@ -88,13 +90,49 @@ describe("serialized outbox lifecycle", () => {
         claimBatch: async () => {
           if (scenario === "abort_after_claim") controller.abort();
           else unregister();
-          return [fifthClaim()];
+          return [claimAtAttempt()];
         },
       });
 
       await cycle.run(controller.signal);
-      expect(quarantined).toEqual([fifthClaim().event.eventId]);
-      expect(released).toEqual([]);
+      expect(quarantined).toEqual([]);
+      expect(released).toEqual([{ eventId: claimAtAttempt().event.eventId, disposition: "shutdown" }]);
+    },
+  );
+
+  it.each([
+    { deliveryAttempts: 4, expectedDisposition: "retry", quarantined: false },
+    { deliveryAttempts: 5, expectedDisposition: undefined, quarantined: true },
+  ] as const)(
+    "treats transport failure at attempt $deliveryAttempts as a genuine failure",
+    async ({ deliveryAttempts, expectedDisposition, quarantined: shouldQuarantine }) => {
+      const liveChannels = new LiveEventChannelRegistry();
+      liveChannels.register("01989c70-0000-7000-8000-000000000807", {
+        deliverClaimed: async () => { throw new Error("synthetic_transport_failure"); },
+        close: () => {},
+      });
+      const released: Array<{ disposition: "retry" | "shutdown" }> = [];
+      const quarantined: string[] = [];
+      const cycle = new MySqlOutboxDispatchCycle({
+        pool: {} as never,
+        liveChannels,
+        acknowledgements: new AcknowledgementService({
+          getCursor: async () => 0n,
+          reconcileAcknowledgement: async () => 0n,
+          releaseClaims: async (input) => { released.push({ disposition: input.disposition }); },
+        }),
+        quarantine: {
+          reconcileExpired: async () => 0,
+          recordFailure: async (input) => { quarantined.push(input.eventId); return true; },
+        } as never,
+        ownerId: "01989c70-0000-7000-8000-000000000805",
+        clock: { now: () => new Date("2026-08-04T12:05:00.000Z") },
+        claimBatch: async () => [claimAtAttempt(deliveryAttempts)],
+      });
+
+      await cycle.run(new AbortController().signal);
+      expect(released).toEqual(expectedDisposition === undefined ? [] : [{ disposition: expectedDisposition }]);
+      expect(quarantined).toEqual(shouldQuarantine ? [claimAtAttempt().event.eventId] : []);
     },
   );
 
@@ -108,6 +146,18 @@ describe("serialized outbox lifecycle", () => {
     await registry.closeAll(1013, "temporarily_unavailable");
 
     expect(closes).toEqual([{ code: 1013, reason: "temporarily_unavailable" }]);
+  });
+
+  it("uses the retryable 1013 close code for an operator disconnect", () => {
+    const registry = new LiveEventChannelRegistry();
+    const closes: Array<{ code: number; reason: string }> = [];
+    registry.register("01989c70-0000-7000-8000-000000000807", {
+      deliverClaimed: async () => {},
+      close: (code, reason) => { closes.push({ code, reason }); },
+    });
+
+    expect(registry.disconnect("01989c70-0000-7000-8000-000000000807")).toBe(true);
+    expect(closes).toEqual([{ code: 1013, reason: "operator_disconnect" }]);
   });
 
   it("runs only one dispatch cycle per worker and never overlaps a slow cycle", async () => {
@@ -170,6 +220,25 @@ describe("serialized outbox lifecycle", () => {
     expect(redisClosed).toBe(1);
     expect(poolEnded).toBe(1);
     expect(unsent).toEqual([{ eventId: "committed-event-1" }]);
+  });
+
+  it("awaits asynchronous socket claim release before closing the MySQL pool", async () => {
+    const release = deferred();
+    const order: string[] = [];
+    const supervisor = new WorkerSupervisor({
+      workers: [],
+      sockets: { closeAll: async () => { order.push("socket:start"); await release.promise; order.push("socket:end"); } },
+      redis: { close: async () => { order.push("redis"); } },
+      pool: { end: async () => { order.push("pool"); } },
+      drainTimeoutMs: 1_000,
+    });
+
+    const shutdown = supervisor.shutdown();
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    expect(order).toEqual(["socket:start"]);
+    release.resolve();
+    await shutdown;
+    expect(order).toEqual(["socket:start", "socket:end", "redis", "pool"]);
   });
 
   it("does not claim another cycle after abort and releases or leaves its MySQL lease to expire", async () => {
@@ -304,7 +373,7 @@ describe("serialized outbox lifecycle", () => {
     ]);
 
     expect(outcome).toBe("shutdown");
-    expect(started.sort()).toEqual(["pool", "redis", "sockets"]);
+    expect(started).toEqual(["sockets"]);
   });
 
   it("treats the second termination signal as an immediate unclean exit", async () => {

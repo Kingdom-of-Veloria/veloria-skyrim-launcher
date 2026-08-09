@@ -31,13 +31,17 @@ export interface ClaimedAuthoritativeEvent {
   deliveryAttempts: number;
 }
 
-export interface ReleaseEventLeaseInput {
+export interface EventLeaseFence {
   eventId: string;
   leaseOwner: string;
   leaseToken: string;
   deliveryAttempts: number;
-  retryDelaySeconds: number;
 }
+
+export type ReleaseEventLeaseInput = EventLeaseFence & (
+  | { disposition: "retry"; retryDelayMilliseconds: number }
+  | { disposition: "shutdown" }
+);
 
 export interface CompleteEventLeaseInput {
   eventId: string;
@@ -229,19 +233,38 @@ export async function releaseEventLease(
   input: ReleaseEventLeaseInput,
 ): Promise<boolean> {
   validateTransition(input.eventId, input.leaseOwner, input.leaseToken, input.deliveryAttempts);
-  if (!Number.isSafeInteger(input.retryDelaySeconds) || input.retryDelaySeconds < 0 || input.retryDelaySeconds > 300) return fail();
+  if (
+    input.disposition !== "retry" && input.disposition !== "shutdown"
+    || (input.disposition === "retry" && (
+      !Number.isSafeInteger(input.retryDelayMilliseconds)
+      || input.retryDelayMilliseconds < 1
+      || input.retryDelayMilliseconds > 300_000
+    ))
+  ) return fail();
   const connection = redactedConnection(suppliedConnection);
-  const [result] = await connection.execute<ResultSetHeader>(
-    `UPDATE outbox_events
-     SET delivery_state = 'pending',
-       available_at = DATE_ADD(UTC_TIMESTAMP(6), INTERVAL ? SECOND),
-       delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
-     WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
-       AND delivery_lease_token = ? AND delivery_attempts = ?
-       AND delivery_lease_expires_at > UTC_TIMESTAMP(6)`,
-    [input.retryDelaySeconds, uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner),
-      uuidBuffer(input.leaseToken), input.deliveryAttempts],
-  );
+  const commonParameters = [uuidBuffer(input.eventId), uuidBuffer(input.leaseOwner),
+    uuidBuffer(input.leaseToken), input.deliveryAttempts];
+  const [result] = input.disposition === "retry"
+    ? await connection.execute<ResultSetHeader>(
+      `UPDATE outbox_events
+       SET delivery_state = 'pending',
+         available_at = TIMESTAMPADD(MICROSECOND, ?, UTC_TIMESTAMP(6)),
+         delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
+       WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
+         AND delivery_lease_token = ? AND delivery_attempts = ?
+         AND delivery_lease_expires_at > UTC_TIMESTAMP(6)`,
+      [input.retryDelayMilliseconds * 1_000, ...commonParameters],
+    )
+    : await connection.execute<ResultSetHeader>(
+      `UPDATE outbox_events
+       SET delivery_state = 'pending', available_at = UTC_TIMESTAMP(6),
+         delivery_attempts = GREATEST(delivery_attempts - 1, 0),
+         delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
+       WHERE id = ? AND delivery_state = 'leased' AND delivery_lease_owner = ?
+         AND delivery_lease_token = ? AND delivery_attempts = ?
+         AND delivery_lease_expires_at > UTC_TIMESTAMP(6)`,
+      commonParameters,
+    );
   return result.affectedRows === 1;
 }
 

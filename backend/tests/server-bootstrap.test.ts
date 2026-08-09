@@ -3,7 +3,12 @@ import { fileURLToPath } from "node:url";
 import type { Pool, PoolOptions } from "mysql2/promise";
 import { describe, expect, it } from "vitest";
 import { buildConfiguredAppForTest } from "../src/bootstrap.js";
-import { buildApp, createAuthoritativeActionRegistry, createAuthoritativeWorldCellService } from "../src/app.js";
+import {
+  buildApp,
+  createAuthoritativeAcknowledgements,
+  createAuthoritativeActionRegistry,
+  createAuthoritativeWorldCellService,
+} from "../src/app.js";
 import type { ChannelKeyProvider } from "../src/bridge/events/event-mac.js";
 import { loadConfig } from "../src/config.js";
 import { createDatabasePoolForTest, DatabaseConfigurationError } from "../src/db/pool.js";
@@ -51,6 +56,38 @@ function productionConfig() {
 }
 
 describe("production server bootstrap", () => {
+  it("injects the single production retry schedule into durable claim release", async () => {
+    const executions: Array<{ sql: string; parameters: unknown[] }> = [];
+    const connection = {
+      beginTransaction: async () => {},
+      commit: async () => {},
+      rollback: async () => {},
+      release: () => {},
+      execute: async (sql: string, parameters: unknown[]) => {
+        executions.push({ sql, parameters });
+        return [{ affectedRows: 1 }, []];
+      },
+    };
+    const attempts: number[] = [];
+    const acknowledgements = createAuthoritativeAcknowledgements({
+      pool: { getConnection: async () => connection } as never,
+      retrySchedule: { delayMilliseconds: (attempt) => { attempts.push(attempt); return 1_234; } },
+    });
+
+    await acknowledgements.release([{
+      event: { eventId: "01989c50-0000-7000-8000-000000000901" } as never,
+      leaseOwner: "01989c50-0000-7000-8000-000000000902",
+      leaseToken: "01989c50-0000-7000-8000-000000000903",
+      leaseExpiresAt: new Date("2026-08-09T12:00:00.000Z"),
+      deliveryAttempts: 4,
+    }], "retry");
+
+    expect(attempts).toEqual([4]);
+    expect(executions).toHaveLength(1);
+    expect(executions[0]?.sql).toContain("TIMESTAMPADD(MICROSECOND");
+    expect(executions[0]?.parameters[0]).toBe(1_234_000);
+  });
+
   it("constructs the dedicated authoritative world-cell service without Redis or character action dependencies", () => {
     const pool = { execute: async () => [[], []] } as never;
     const service = createAuthoritativeWorldCellService({ pool, random: {

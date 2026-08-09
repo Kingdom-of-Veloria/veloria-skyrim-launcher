@@ -643,6 +643,12 @@ describe("MySQL authenticated snapshot recovery", () => {
         sequence: "6",
         deliveredFrom: "6",
         deliveredThrough: "6",
+        deliveredEvents: [{
+          mode: "replay",
+          eventId: pageOne!.events[0]!.eventId,
+          streamId,
+          sequence: "6",
+        }],
         updatedAt: new Date("2026-08-04T12:10:05.000Z"),
       });
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
@@ -667,8 +673,21 @@ describe("MySQL authenticated snapshot recovery", () => {
       [uuidToBuffer(serverId), uuidToBuffer(streamId)],
     );
     await database.pool.execute(
-      "UPDATE outbox_events SET delivery_attempts = 4 WHERE stream_id = ? AND sequence_number = 6",
+      `UPDATE outbox_events SET delivery_state = 'delivered', available_at = UTC_TIMESTAMP(6),
+         delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
+       WHERE stream_id = ? AND sequence_number < 6`,
       [uuidToBuffer(streamId)],
+    );
+    await database.pool.execute(
+      `UPDATE outbox_events SET delivery_state = 'pending', available_at = UTC_TIMESTAMP(6), delivery_attempts = 4,
+         delivery_lease_owner = NULL, delivery_lease_token = NULL, delivery_lease_expires_at = NULL
+       WHERE stream_id = ? AND sequence_number = 6`,
+      [uuidToBuffer(streamId)],
+    );
+    await database.pool.execute(
+      `UPDATE game_connections SET state = 'closed', closed_at = UTC_TIMESTAMP(6)
+       WHERE server_id = ? AND character_id <> ? AND state = 'active'`,
+      [uuidToBuffer(serverId), uuidToBuffer(accountId)],
     );
     const leaseOwner = "01989c70-0000-7000-8000-000000000397";
     const [claim] = await withTransaction(database.pool, async (connection) => await claimEvents(connection, {

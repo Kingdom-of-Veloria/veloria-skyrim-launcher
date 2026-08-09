@@ -10,10 +10,16 @@ import {
   ActiveChannelRegistry,
   SerializedChannelOperations,
 } from "../../src/bridge/events/channel-session.js";
+import type { ClaimedAuthoritativeEvent } from "../../src/bridge/events/claim-events.js";
 import { ReplayService, type ReplayRepository } from "../../src/bridge/events/replay.js";
 import type { SnapshotProvider } from "../../src/bridge/events/snapshot-provider.js";
 import { ChannelCredentialError } from "../../src/bridge/security/channel-credentials.js";
-import { registerBridgeEventRoutes } from "../../src/routes/bridge-websocket.js";
+import {
+  createCleanupDispositionLatch,
+  registerBridgeEventRoutes,
+} from "../../src/routes/bridge-websocket.js";
+import { LiveEventChannelRegistry } from "../../src/workers/outbox-dispatcher.js";
+import type { ActiveSocketRegistry, ShutdownSocket } from "../../src/workers/worker-supervisor.js";
 
 const serverId = "01989c70-0000-7000-8000-000000000001";
 const socketPath = "/internal/skymp/v1/events/socket";
@@ -22,7 +28,15 @@ const credentialTwo = "b".repeat(43);
 
 class EmptyAcks implements AcknowledgementRepository {
   async getCursor(): Promise<bigint> { return 0n; }
-  async advanceCursor(): Promise<void> {}
+  async reconcileAcknowledgement(): Promise<bigint> { return 0n; }
+  async releaseClaims(): Promise<void> {}
+}
+
+class RecordingAcks extends EmptyAcks {
+  readonly releases: Array<"retry" | "shutdown"> = [];
+  override async releaseClaims(input: { disposition: "retry" | "shutdown" }): Promise<void> {
+    this.releases.push(input.disposition);
+  }
 }
 
 class EmptyReplay implements ReplayRepository {
@@ -32,6 +46,27 @@ class EmptyReplay implements ReplayRepository {
     return { events: [], nextSequence: input.expectedSequence };
   }
   async listConsumerStreams(): Promise<[]> { return []; }
+}
+
+class BlockingReplay extends EmptyReplay {
+  #release!: () => void;
+  #started!: () => void;
+  readonly started = new Promise<void>((resolve) => { this.#started = resolve; });
+  readonly gate = new Promise<void>((resolve) => { this.#release = resolve; });
+  release(): void { this.#release(); }
+  override async readPage(input: { expectedSequence: bigint }): Promise<{ events: []; nextSequence: bigint }> {
+    this.#started();
+    await this.gate;
+    return { events: [], nextSequence: input.expectedSequence };
+  }
+}
+
+class CapturingSocketRegistry {
+  socket: ShutdownSocket | undefined;
+  track(socket: ShutdownSocket): () => void {
+    this.socket = socket;
+    return () => { if (this.socket === socket) this.socket = undefined; };
+  }
 }
 
 class OneTimeCredentials {
@@ -90,16 +125,27 @@ afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
 });
 
-async function routeApp(credentials = new OneTimeCredentials(), registry = new ActiveChannelRegistry(1)) {
+async function routeApp(
+  credentials = new OneTimeCredentials(),
+  registry = new ActiveChannelRegistry(1),
+  overrides: {
+    acknowledgements?: AcknowledgementService;
+    replay?: ReplayService;
+    socketRegistry?: ActiveSocketRegistry;
+    liveChannels?: LiveEventChannelRegistry;
+  } = {},
+) {
   const app = Fastify({ logger: false });
   apps.push(app);
   await registerBridgeEventRoutes(app, {
     mode: "test",
     clock: { now: () => new Date("2026-08-04T12:00:00.000Z") },
     credentials,
-    acknowledgements: new AcknowledgementService(new EmptyAcks()),
-    replay: new ReplayService(new EmptyReplay()),
+    acknowledgements: overrides.acknowledgements ?? new AcknowledgementService(new EmptyAcks()),
+    replay: overrides.replay ?? new ReplayService(new EmptyReplay()),
     registry,
+    socketRegistry: overrides.socketRegistry,
+    liveChannels: overrides.liveChannels,
   });
   await app.ready();
   await app.listen({ host: "127.0.0.1", port: 0 });
@@ -247,6 +293,63 @@ describe("SkyMP WebSocket route", () => {
     const replacement = await connectAfterSlotRelease(app, credentialTwo);
     await expect.poll(() => credentials.consumed.at(-1)).toBe(credentialTwo);
     replacement.close();
+  });
+
+  it("keeps the first observed cleanup disposition", () => {
+    const latch = createCleanupDispositionLatch();
+
+    expect(latch("retry")).toBe("retry");
+    expect(latch("shutdown")).toBe("retry");
+  });
+
+  it("releases claims once when peer failure and supervisor shutdown race", async () => {
+    const acknowledgements = new RecordingAcks();
+    const replay = new BlockingReplay();
+    const socketRegistry = new CapturingSocketRegistry();
+    const liveChannels = new LiveEventChannelRegistry();
+    const { app } = await routeApp(new OneTimeCredentials(), new ActiveChannelRegistry(1), {
+      acknowledgements: new AcknowledgementService(acknowledgements),
+      replay: new ReplayService(replay),
+      socketRegistry: socketRegistry as never,
+      liveChannels,
+    });
+    const socket = await connect(app, credentialOne);
+    await expect.poll(() => liveChannels.serverIds()).toEqual([serverId]);
+    const claim: ClaimedAuthoritativeEvent = {
+      event: {
+        eventId: "01989c70-0000-7000-8000-000000000901",
+        streamId: "01989c70-0000-7000-8000-000000000902",
+        sequence: "1",
+        schemaVersion: 1,
+        eventType: "bridge.observation.accepted.v1",
+        createdAt: "2026-08-04T12:00:00.000Z",
+        payload: { version: 1, actionType: "bridge.observation.v1", aggregateVersion: "1",
+          bindingId: "01989c70-0000-7000-8000-000000000903",
+          characterId: "01989c70-0000-7000-8000-000000000904", observationKind: "presence" },
+        payloadSha256: "a".repeat(64),
+        keyVersion: "channel-v1",
+        mac: Buffer.alloc(32, 1).toString("base64url"),
+      },
+      leaseOwner: "01989c70-0000-7000-8000-000000000905",
+      leaseToken: "01989c70-0000-7000-8000-000000000906",
+      leaseExpiresAt: new Date("2026-08-04T12:01:00.000Z"),
+      deliveryAttempts: 1,
+    };
+    await liveChannels.deliver(serverId, [claim]);
+    socket.send(JSON.stringify({
+      type: "replay_request", version: 1, streamId: claim.event.streamId, expectedSequence: "1",
+    }));
+    await replay.started;
+
+    const peerClosed = nextClose(socket);
+    socket.terminate();
+    await peerClosed;
+    const shutdown = socketRegistry.socket!.close(1013, "temporarily_unavailable");
+    replay.release();
+    await shutdown;
+
+    expect(acknowledgements.releases).toHaveLength(1);
+    expect(["retry", "shutdown"]).toContain(acknowledgements.releases[0]);
   });
 
   it("accepts forwarded HTTPS only from a trusted proxy", async () => {

@@ -26,7 +26,7 @@ export class LiveEventChannelRegistry {
     const channel = this.#channels.get(serverId);
     if (!channel) return false;
     this.#channels.delete(serverId);
-    try { channel.close(1012, "operator_disconnect"); } catch { /* The registry is already fenced. */ }
+    try { channel.close(1013, "operator_disconnect"); } catch { /* The registry is already fenced. */ }
     return true;
   }
 
@@ -71,12 +71,12 @@ export class MySqlOutboxDispatchCycle {
         }));
       for (const claim of claims) {
         if (signal.aborted) {
-          await this.abandon(claim);
+          await this.options.acknowledgements.release([claim], "shutdown");
           continue;
         }
         try {
           const delivered = await this.options.liveChannels.deliver(serverId, [claim]);
-          if (!delivered) await this.abandon(claim);
+          if (!delivered) await this.options.acknowledgements.release([claim], "shutdown");
         } catch {
           if (claim.deliveryAttempts >= 5) {
             await this.options.quarantine.recordFailure({
@@ -88,27 +88,13 @@ export class MySqlOutboxDispatchCycle {
               failedAt: this.options.clock.now(),
             });
           } else {
-            await this.options.acknowledgements.release([claim]);
+            await this.options.acknowledgements.release([claim], "retry");
           }
         }
       }
     }
   }
 
-  private async abandon(claim: ClaimedAuthoritativeEvent): Promise<void> {
-    if (claim.deliveryAttempts >= 5) {
-      await this.options.quarantine.recordFailure({
-        streamId: claim.event.streamId,
-        eventId: claim.event.eventId,
-        leaseOwner: claim.leaseOwner,
-        leaseToken: claim.leaseToken,
-        deliveryAttempts: claim.deliveryAttempts,
-        failedAt: this.options.clock.now(),
-      });
-    } else {
-      await this.options.acknowledgements.release([claim]);
-    }
-  }
 }
 
 export interface WorkerLease {

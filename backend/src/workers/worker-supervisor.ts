@@ -73,16 +73,29 @@ export class WorkerSupervisor {
     const timeout = this.options.drainTimeoutMs ?? 15_000;
     const deadline = new Date(clock.now().getTime() + timeout);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutReached = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeout); });
+    let deadlineReached = false;
+    const timeoutReached = new Promise<void>((resolve) => { timer = setTimeout(() => {
+      deadlineReached = true;
+      resolve();
+    }, timeout); });
+    const settleWithinDeadline = async (work: Promise<unknown>): Promise<boolean> => await Promise.race([
+      work.then(() => true as const, () => true as const),
+      deadlineReached
+        ? new Promise<false>((resolve) => { setTimeout(() => resolve(false), 0); })
+        : timeoutReached.then(() => false as const),
+    ]);
     const drainsSettled = Promise.allSettled(this.options.workers.map(async (worker) => await worker.drain(deadline)))
       .then(() => {});
-    await Promise.race([drainsSettled, timeoutReached]);
-    const resourcesSettled = Promise.allSettled([
-      Promise.resolve().then(async () => await this.options.sockets.closeAll(1013, "temporarily_unavailable")),
-      this.options.redis.close(),
-      this.options.pool?.end() ?? Promise.resolve(),
-    ]).then(() => {});
-    await Promise.race([resourcesSettled, timeoutReached]);
+    await settleWithinDeadline(drainsSettled);
+    const socketsSettled = await settleWithinDeadline(Promise.resolve()
+      .then(async () => await this.options.sockets.closeAll(1013, "temporarily_unavailable")));
+    if (socketsSettled) {
+      const resourcesSettled = Promise.allSettled([
+        this.options.redis.close(),
+        this.options.pool?.end() ?? Promise.resolve(),
+      ]).then(() => {});
+      await settleWithinDeadline(resourcesSettled);
+    }
     if (timer) clearTimeout(timer);
   }
 }

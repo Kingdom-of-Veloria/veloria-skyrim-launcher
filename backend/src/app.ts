@@ -65,6 +65,7 @@ import {
   MySqlChannelCredentialRepository,
 } from "./bridge/security/channel-credentials.js";
 import { AcknowledgementService, MySqlAcknowledgementRepository } from "./bridge/events/acknowledge.js";
+import { EqualJitterEventRetrySchedule, type EventRetrySchedule } from "./bridge/events/retry-schedule.js";
 import { MySqlReplayRepository, ReplayService } from "./bridge/events/replay.js";
 import { ActiveChannelRegistry } from "./bridge/events/channel-session.js";
 import { registerSkyMpChannelRoute } from "./routes/internal/skymp-channel.js";
@@ -316,6 +317,15 @@ export function createAuthoritativeWorldCellService(dependencies: {
   return new MySqlSkyMpWorldCellService({ pool: dependencies.pool, random: dependencies.random });
 }
 
+export function createAuthoritativeAcknowledgements(dependencies: {
+  pool: Pool;
+  retrySchedule?: EventRetrySchedule;
+}): AcknowledgementService {
+  return new AcknowledgementService(new MySqlAcknowledgementRepository(dependencies.pool, {
+    retrySchedule: dependencies.retrySchedule ?? new EqualJitterEventRetrySchedule(),
+  }));
+}
+
 export function createAuthoritativeSnapshotProvider(dependencies: {
   pool: Pool;
   clock: BridgeClock;
@@ -470,7 +480,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       clock: dependencies.clock,
       random: dependencies.random,
     });
-    const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(pool));
+    const retrySchedule = new EqualJitterEventRetrySchedule();
+    const acknowledgements = createAuthoritativeAcknowledgements({ pool, retrySchedule });
     const liveChannels = new LiveEventChannelRegistry();
     productionLiveChannels = liveChannels;
     const channelKeys = new FileChannelKeyProvider(options.authoritativeSkyMpAuthentication.channelKeysFile);

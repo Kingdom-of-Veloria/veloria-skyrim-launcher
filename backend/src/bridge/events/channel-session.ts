@@ -7,7 +7,11 @@ import type {
   ChannelScope,
 } from "../security/channel-credentials.js";
 import { AuthoritativeEventSchema, type AuthoritativeEvent } from "./event-contract.js";
-import type { AcknowledgementService } from "./acknowledge.js";
+import {
+  AcknowledgementError,
+  type AcknowledgementService,
+  type DeliveredEventProof,
+} from "./acknowledge.js";
 import type { ReplayService } from "./replay.js";
 import type { ClaimedAuthoritativeEvent } from "./claim-events.js";
 import type { PoisonEventQuarantine } from "./quarantine.js";
@@ -175,6 +179,12 @@ export class SerializedChannelOperations {
     return this.enqueuePending(operation);
   }
 
+  enqueueCleanup(operation: () => void | Promise<void>): Promise<void> {
+    const pending = this.#tail.then(operation, operation);
+    this.#tail = pending.catch(() => {});
+    return pending;
+  }
+
   private enqueuePending(operation: () => void | Promise<void>): Promise<void> {
     const pending = this.#tail.then(async () => {
       if (!this.#failed) await operation();
@@ -198,7 +208,8 @@ function safeErrorCode(error: unknown): ErrorFrameV1["code"] {
 
 export class EventChannelSession {
   readonly #deliveredThrough = new Map<string, bigint>();
-  readonly #deliveredFrom = new Map<string, bigint>();
+  readonly #acknowledgedThrough = new Map<string, bigint>();
+  readonly #deliveryProofs = new Map<string, Map<bigint, DeliveredEventProof>>();
   readonly #pendingClaims = new Map<string, ClaimedAuthoritativeEvent>();
   #closed = false;
 
@@ -243,19 +254,34 @@ export class EventChannelSession {
       }
       try {
         const acknowledgedSequence = BigInt(frame.sequence);
-        const claims = [...this.#pendingClaims.values()].filter((claim) =>
-          claim.event.streamId === frame.streamId && BigInt(claim.event.sequence) <= acknowledgedSequence,
-        );
-        await this.dependencies.acknowledgements.acknowledge({
+        const acknowledgedThrough = this.#acknowledgedThrough.get(frame.streamId) ?? 0n;
+        if (acknowledgedSequence > through) throw new AcknowledgementError();
+        const proofs = this.#deliveryProofs.get(frame.streamId) ?? new Map();
+        const deliveredEvents: DeliveredEventProof[] = [];
+        if (acknowledgedSequence > acknowledgedThrough) {
+          for (let sequence = acknowledgedThrough + 1n; sequence <= acknowledgedSequence; sequence += 1n) {
+            const proof = proofs.get(sequence);
+            if (!proof) throw new AcknowledgementError();
+            deliveredEvents.push(proof);
+          }
+        }
+        const settledThrough = BigInt(await this.dependencies.acknowledgements.acknowledge({
           serverId: this.dependencies.serverId,
           streamId: frame.streamId,
           sequence: frame.sequence,
-          deliveredFrom: this.#deliveredFrom.get(frame.streamId)?.toString() ?? through.toString(),
+          deliveredFrom: (acknowledgedThrough + 1n).toString(),
           deliveredThrough: through.toString(),
+          deliveredEvents,
           updatedAt: this.dependencies.clock.now(),
-          claims,
-        });
-        for (const claim of claims) this.#pendingClaims.delete(claim.event.eventId);
+        }));
+        if (settledThrough < acknowledgedThrough || settledThrough > through) throw new AcknowledgementError();
+        this.#acknowledgedThrough.set(frame.streamId, settledThrough);
+        for (const [sequence, proof] of proofs) {
+          if (sequence <= settledThrough) {
+            proofs.delete(sequence);
+            if (proof.mode === "claimed") this.#pendingClaims.delete(proof.eventId);
+          }
+        }
       } catch (error) {
         await this.sendError(safeErrorCode(error));
       }
@@ -287,35 +313,60 @@ export class EventChannelSession {
 
   async deliverClaimed(claims: readonly ClaimedAuthoritativeEvent[]): Promise<void> {
     for (const claim of claims) {
-      await this.sendEvents([claim.event]);
-      this.#pendingClaims.set(claim.event.eventId, claim);
+      await this.sendEvents([claim.event], () => ({
+        mode: "claimed",
+        eventId: claim.event.eventId,
+        streamId: claim.event.streamId,
+        sequence: claim.event.sequence,
+        leaseOwner: claim.leaseOwner,
+        leaseToken: claim.leaseToken,
+        deliveryAttempts: claim.deliveryAttempts,
+      }));
+      const proof = this.#deliveryProofs.get(claim.event.streamId)?.get(BigInt(claim.event.sequence));
+      if (proof?.mode === "claimed" && proof.eventId === claim.event.eventId) {
+        this.#pendingClaims.set(claim.event.eventId, claim);
+      }
     }
   }
 
-  async close(): Promise<void> {
+  async close(disposition: "retry" | "shutdown" = "retry"): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
     const claims = [...this.#pendingClaims.values()];
     this.#pendingClaims.clear();
+    if (disposition === "shutdown") {
+      await this.dependencies.acknowledgements.release(claims, "shutdown");
+      return;
+    }
     const retryable: ClaimedAuthoritativeEvent[] = [];
     for (const claim of claims) {
-      if (claim.deliveryAttempts >= 5 && this.dependencies.quarantine) {
-        await this.dependencies.quarantine.recordFailure({
-          streamId: claim.event.streamId,
-          eventId: claim.event.eventId,
-          leaseOwner: claim.leaseOwner,
-          leaseToken: claim.leaseToken,
-          deliveryAttempts: claim.deliveryAttempts,
-          failedAt: this.dependencies.clock.now(),
-        });
-      } else {
-        retryable.push(claim);
+      if (claim.deliveryAttempts >= 5) {
+        if (this.dependencies.quarantine) {
+          await this.dependencies.quarantine.recordFailure({
+            streamId: claim.event.streamId,
+            eventId: claim.event.eventId,
+            leaseOwner: claim.leaseOwner,
+            leaseToken: claim.leaseToken,
+            deliveryAttempts: claim.deliveryAttempts,
+            failedAt: this.dependencies.clock.now(),
+          });
+        }
+        continue;
       }
+      retryable.push(claim);
     }
-    await this.dependencies.acknowledgements.release(retryable);
+    await this.dependencies.acknowledgements.release(retryable, "retry");
   }
 
-  private async sendEvents(events: readonly AuthoritativeEvent[]): Promise<void> {
+  private async sendEvents(
+    events: readonly AuthoritativeEvent[],
+    proofForEvent: (event: AuthoritativeEvent) => DeliveredEventProof = (event) => ({
+      mode: "replay",
+      eventId: event.eventId,
+      streamId: event.streamId,
+      sequence: event.sequence,
+    }),
+  ): Promise<void> {
     for (const event of events) {
       const sequence = BigInt(event.sequence);
       let previous = this.#deliveredThrough.get(event.streamId);
@@ -325,14 +376,26 @@ export class EventChannelSession {
           streamId: event.streamId,
         }));
         this.#deliveredThrough.set(event.streamId, previous);
-        this.#deliveredFrom.set(event.streamId, previous + 1n);
+        this.#acknowledgedThrough.set(event.streamId, previous);
       }
       if (sequence > previous + 1n) {
         await this.sendError("replay_gap");
         return;
       }
+      const acknowledgedThrough = this.#acknowledgedThrough.get(event.streamId) ?? previous;
+      const proofs = this.#deliveryProofs.get(event.streamId) ?? new Map<bigint, DeliveredEventProof>();
+      this.#deliveryProofs.set(event.streamId, proofs);
+      if (sequence > acknowledgedThrough && !proofs.has(sequence) && proofs.size >= 100) {
+        await this.sendError("temporarily_unavailable");
+        return;
+      }
       await this.send({ type: "event", version: 1, event });
-      if (previous === undefined || sequence > previous) this.#deliveredThrough.set(event.streamId, sequence);
+      if (sequence > acknowledgedThrough) {
+        const proof = proofForEvent(event);
+        const existing = proofs.get(sequence);
+        if (!existing || proof.mode === "claimed" || existing.mode === "replay") proofs.set(sequence, proof);
+      }
+      if (sequence > previous) this.#deliveredThrough.set(event.streamId, sequence);
     }
   }
 

@@ -4,10 +4,15 @@ export type BridgeMetricName =
   | "outbox_depth" | "replay_total" | "snapshot_total" | "slow_consumer_total"
   | "quarantine_total" | "redis_health" | "mysql_health";
 
-export type BridgeMetricLabels = Partial<Record<
-  "actionType" | "outcomeCode" | "environment" | "serverStatus",
-  string
->>;
+export type OutboxScope = "total" | "active_binding_ready" | "retry_scheduled";
+
+export interface BridgeMetricLabels {
+  actionType?: string;
+  outcomeCode?: string;
+  environment?: string;
+  serverStatus?: string;
+  outboxScope?: OutboxScope;
+}
 
 export interface BridgeTelemetry {
   observe(name: BridgeMetricName, value: number, labels?: BridgeMetricLabels): void;
@@ -27,7 +32,7 @@ const metricNames = new Set<BridgeMetricName>([
   "outbox_depth", "replay_total", "snapshot_total", "slow_consumer_total",
   "quarantine_total", "redis_health", "mysql_health",
 ]);
-const labelNames = new Set(["actionType", "outcomeCode", "environment", "serverStatus"]);
+const labelNames = new Set(["actionType", "outcomeCode", "environment", "serverStatus", "outboxScope"]);
 const actionTypes = new Set([
   "bridge.observation.v1", "economy.transfer.v1", "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
   "bridge.quarantine.inspect.v1", "bridge.quarantine.release.v1", "bridge.cursor.inspect.v1",
@@ -40,12 +45,13 @@ const outcomes = new Set([
 ]);
 const environments = new Set(["development", "test", "production"]);
 const statuses = new Set(["active", "disabled", "draining"]);
+const outboxScopes = new Set<OutboxScope>(["total", "active_binding_ready", "retry_scheduled"]);
 const counterNames = new Set<BridgeMetricName>([
   "admission_rejection_total", "hmac_rejection_total", "nonce_replay_total",
   "idempotency_conflict_total", "replay_total", "snapshot_total",
   "slow_consumer_total", "quarantine_total",
 ]);
-const histogramNames = new Set<BridgeMetricName>(["action_latency_ms", "outbox_age_seconds"]);
+const histogramNames = new Set<BridgeMetricName>(["action_latency_ms"]);
 
 function validLabel(name: string, value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -53,6 +59,7 @@ function validLabel(name: string, value: unknown): value is string {
   if (name === "outcomeCode") return outcomes.has(value);
   if (name === "environment") return environments.has(value);
   if (name === "serverStatus") return statuses.has(value);
+  if (name === "outboxScope") return outboxScopes.has(value as OutboxScope);
   return false;
 }
 

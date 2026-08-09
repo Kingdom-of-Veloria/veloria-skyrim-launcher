@@ -16,6 +16,12 @@ function captureTelemetry(): {
 }
 
 describe("serialized bridge health probing", () => {
+  const statistics = [
+    { outbox_scope: "total", depth: 2, age: 4 },
+    { outbox_scope: "active_binding_ready", depth: 1, age: 3 },
+    { outbox_scope: "retry_scheduled", depth: 0, age: 0 },
+  ];
+
   it("records runtime Redis and MySQL outage and recovery transitions", async () => {
     const { telemetry, observations } = captureTelemetry();
     const redisStates = [true, false, true];
@@ -34,7 +40,7 @@ describe("serialized bridge health probing", () => {
           if (!healthy) throw new Error("synthetic_mysql_outage");
           return [[{ healthy: 1 }], []];
         },
-        async execute() { return [[{ depth: 2, age: 4 }], []]; },
+        async execute() { return [statistics, []]; },
       },
       telemetry,
       environment: "test",
@@ -62,7 +68,7 @@ describe("serialized bridge health probing", () => {
         active -= 1;
         return true;
       } },
-      pool: { async query() { return [[{ healthy: 1 }], []]; }, async execute() { return [[{ depth: 0, age: 0 }], []]; } },
+      pool: { async query() { return [[{ healthy: 1 }], []]; }, async execute() { return [statistics, []]; } },
       telemetry: captureTelemetry().telemetry,
       environment: "test",
       intervalMs: 1,
@@ -82,7 +88,7 @@ describe("serialized bridge health probing", () => {
     const controller = new AbortController();
     const worker = new BridgeHealthProbeWorker({
       redis: { async ping() { await slow.promise; return true; } },
-      pool: { async query() { return [[{ healthy: 1 }], []]; }, async execute() { return [[{ depth: 0, age: 0 }], []]; } },
+      pool: { async query() { return [[{ healthy: 1 }], []]; }, async execute() { return [statistics, []]; } },
       telemetry: captureTelemetry().telemetry,
       environment: "test",
       intervalMs: 1,
@@ -126,7 +132,11 @@ describe("serialized bridge health probing", () => {
       redis: { async ping() { return true; } },
       pool: {
         async query() { return [[{ healthy: 1 }], []]; },
-        async execute() { return [[{ depth: 1, age: -30 }], []]; },
+        async execute() { return [[
+          { outbox_scope: "total", depth: 1, age: -30 },
+          { outbox_scope: "active_binding_ready", depth: 0, age: 0 },
+          { outbox_scope: "retry_scheduled", depth: 0, age: 0 },
+        ], []]; },
       },
       telemetry,
       environment: "test",
@@ -135,8 +145,33 @@ describe("serialized bridge health probing", () => {
 
     await worker.probeOnce();
     expect(observations).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "outbox_depth", value: 1 }),
-      expect.objectContaining({ name: "outbox_age_seconds", value: 0 }),
+      expect.objectContaining({ name: "outbox_depth", value: 1, labels: { environment: "test", outboxScope: "total" } }),
+      expect.objectContaining({ name: "outbox_age_seconds", value: 0, labels: { environment: "test", outboxScope: "total" } }),
     ]));
+  });
+
+  it("emits exact depth and age gauges for every bounded scope including empty scopes", async () => {
+    const { telemetry, observations } = captureTelemetry();
+    const worker = new BridgeHealthProbeWorker({
+      redis: { async ping() { return true; } },
+      pool: {
+        async query() { return [[{ healthy: 1 }], []]; },
+        async execute() { return [statistics, []]; },
+      },
+      telemetry,
+      environment: "test",
+      intervalMs: 1,
+    });
+
+    await worker.probeOnce();
+    expect(observations.filter(({ name }) => name === "outbox_depth" || name === "outbox_age_seconds"))
+      .toEqual([
+        { name: "outbox_depth", value: 2, labels: { environment: "test", outboxScope: "total" } },
+        { name: "outbox_age_seconds", value: 4, labels: { environment: "test", outboxScope: "total" } },
+        { name: "outbox_depth", value: 1, labels: { environment: "test", outboxScope: "active_binding_ready" } },
+        { name: "outbox_age_seconds", value: 3, labels: { environment: "test", outboxScope: "active_binding_ready" } },
+        { name: "outbox_depth", value: 0, labels: { environment: "test", outboxScope: "retry_scheduled" } },
+        { name: "outbox_age_seconds", value: 0, labels: { environment: "test", outboxScope: "retry_scheduled" } },
+      ]);
   });
 });
