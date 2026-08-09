@@ -8,6 +8,11 @@ import {
 import { SnapshotMacVerifier, type SnapshotEnvelopeV1 } from "../bridge/events/snapshot-provider.js";
 import { stableJsonBytes } from "../bridge/protocol/action-result.js";
 import { isEconomyWalletSnapshotV1 } from "../bridge/events/economy-wallet-snapshot.js";
+import {
+  isCharacterStateSnapshotV1,
+  isInventorySnapshotV1,
+  type InventorySnapshotV1,
+} from "../bridge/events/inventory-snapshot.js";
 
 const maximumSequence = 18_446_744_073_709_551_615n;
 const sequencePattern = /^(0|[1-9][0-9]{0,19})$/u;
@@ -45,6 +50,29 @@ export interface AuthoritativeWalletState {
 }
 
 export type WalletReconciliation = "applied" | "duplicate" | "ignored";
+
+export interface AuthoritativeInventoryStackState {
+  stackId: string;
+  itemDefinitionId: string;
+  quantity: string;
+}
+
+export interface AuthoritativeWorldDropState {
+  dropId: string;
+  itemDefinitionId: string;
+  quantity: string;
+  state: "available" | "claimed";
+  dropVersion: string;
+}
+
+export interface AuthoritativeInventoryState {
+  characterId: string;
+  inventoryVersion: string;
+  stacks: readonly AuthoritativeInventoryStackState[];
+  drops: readonly AuthoritativeWorldDropState[];
+}
+
+type InventoryReconciliation = "applied" | "duplicate" | "ignored";
 
 function walletVersion(value: string): bigint {
   try {
@@ -122,6 +150,152 @@ export class RetainedAuthoritativeWallet {
   }
 }
 
+function immutableInventoryState(state: AuthoritativeInventoryState): AuthoritativeInventoryState {
+  return Object.freeze({
+    characterId: state.characterId,
+    inventoryVersion: state.inventoryVersion,
+    stacks: Object.freeze(state.stacks.map((stack) => Object.freeze({ ...stack }))),
+    drops: Object.freeze(state.drops.map((drop) => Object.freeze({ ...drop }))),
+  });
+}
+
+function canonicalInventoryQuantity(value: string, allowZero: boolean): bigint {
+  try {
+    const parsed = BigInt(value);
+    if (!/^(0|[1-9][0-9]{0,18})$/u.test(value) || parsed > 9_223_372_036_854_775_807n
+      || (!allowZero && parsed === 0n) || parsed.toString() !== value) throw new Error();
+    return parsed;
+  } catch { throw new Error("inventory_state_invalid"); }
+}
+
+function compareUuid(left: string, right: string): number {
+  if (!uuidPattern.test(left) || !uuidPattern.test(right)) throw new Error("inventory_state_invalid");
+  return Buffer.compare(Buffer.from(left.replaceAll("-", ""), "hex"), Buffer.from(right.replaceAll("-", ""), "hex"));
+}
+
+function inventoryStatesEqual(left: AuthoritativeInventoryState, right: AuthoritativeInventoryState): boolean {
+  return canonicalIdentity(left) === canonicalIdentity(right);
+}
+
+function reconcileInventoryEventState(
+  current: AuthoritativeInventoryState | undefined,
+  event: AuthoritativeEvent,
+  expectedCharacterId: string,
+): { outcome: InventoryReconciliation; state: AuthoritativeInventoryState | undefined } {
+  if (event.eventType !== "inventory.stack.changed.v1" && event.eventType !== "inventory.world-drop.changed.v1") {
+    return { outcome: "ignored", state: current };
+  }
+  if (event.payload.characterId !== expectedCharacterId) throw new Error("inventory_character_invalid");
+  if (event.eventType === "inventory.stack.changed.v1") {
+    const incomingVersion = walletVersion(event.payload.inventoryVersion);
+    canonicalInventoryQuantity(event.payload.quantity, true);
+    const stacks = new Map((current?.stacks ?? []).map((stack) => [stack.stackId, stack]));
+    const existing = stacks.get(event.payload.stackId);
+    if (current) {
+      const currentVersion = walletVersion(current.inventoryVersion);
+      if (incomingVersion < currentVersion) return { outcome: "ignored", state: current };
+      if (incomingVersion === currentVersion) {
+        const matches = event.payload.quantity === "0"
+          ? existing === undefined
+          : existing?.itemDefinitionId === event.payload.itemDefinitionId && existing.quantity === event.payload.quantity;
+        if (!matches) throw new Error("inventory_state_conflict");
+        return { outcome: "duplicate", state: current };
+      }
+      if (incomingVersion !== currentVersion + 1n) throw new Error("inventory_state_gap");
+    }
+    if (event.payload.quantity === "0") stacks.delete(event.payload.stackId);
+    else stacks.set(event.payload.stackId, Object.freeze({
+      stackId: event.payload.stackId,
+      itemDefinitionId: event.payload.itemDefinitionId,
+      quantity: event.payload.quantity,
+    }));
+    const state = immutableInventoryState({
+      characterId: expectedCharacterId,
+      inventoryVersion: event.payload.inventoryVersion,
+      stacks: [...stacks.values()].sort((left, right) => compareUuid(left.stackId, right.stackId)),
+      drops: current?.drops ?? [],
+    });
+    return { outcome: "applied", state };
+  }
+  canonicalInventoryQuantity(event.payload.quantity, false);
+  const drops = new Map((current?.drops ?? []).map((drop) => [drop.dropId, drop]));
+  const existing = drops.get(event.payload.dropId);
+  const incomingVersion = walletVersion(event.payload.dropVersion);
+  if (existing) {
+    const currentVersion = walletVersion(existing.dropVersion);
+    if (incomingVersion < currentVersion) return { outcome: "ignored", state: current };
+    if (incomingVersion === currentVersion) {
+      if (existing.itemDefinitionId !== event.payload.itemDefinitionId || existing.quantity !== event.payload.quantity
+        || existing.state !== event.payload.state) throw new Error("inventory_state_conflict");
+      return { outcome: "duplicate", state: current };
+    }
+    if (incomingVersion !== currentVersion + 1n || existing.state === "claimed") throw new Error("inventory_state_gap");
+  }
+  if (!current) throw new Error("inventory_state_gap");
+  drops.set(event.payload.dropId, Object.freeze({
+    dropId: event.payload.dropId,
+    itemDefinitionId: event.payload.itemDefinitionId,
+    quantity: event.payload.quantity,
+    state: event.payload.state,
+    dropVersion: event.payload.dropVersion,
+  }));
+  return {
+    outcome: "applied",
+    state: immutableInventoryState({ ...current, drops: [...drops.values()].sort((left, right) => compareUuid(left.dropId, right.dropId)) }),
+  };
+}
+
+function reconcileInventorySnapshotState(
+  current: AuthoritativeInventoryState | undefined,
+  snapshot: InventorySnapshotV1,
+  expectedCharacterId: string,
+): { outcome: InventoryReconciliation; state: AuthoritativeInventoryState | undefined } {
+  if (snapshot.characterId !== expectedCharacterId) throw new Error("inventory_character_invalid");
+  const incomingVersion = walletVersion(snapshot.inventoryVersion);
+  const incoming = immutableInventoryState({
+    characterId: expectedCharacterId,
+    inventoryVersion: snapshot.inventoryVersion,
+    stacks: snapshot.stacks,
+    drops: current?.drops ?? [],
+  });
+  if (!current) return { outcome: "applied", state: incoming };
+  const currentVersion = walletVersion(current.inventoryVersion);
+  if (incomingVersion < currentVersion) return { outcome: "ignored", state: current };
+  if (incomingVersion === currentVersion) {
+    if (!inventoryStatesEqual(current, incoming)) throw new Error("inventory_state_conflict");
+    return { outcome: "duplicate", state: current };
+  }
+  return { outcome: "applied", state: incoming };
+}
+
+export class RetainedAuthoritativeInventory {
+  #state: AuthoritativeInventoryState | undefined;
+  #tail: Promise<void> = Promise.resolve();
+
+  constructor(readonly characterId: string) {
+    if (!uuidPattern.test(characterId)) throw new Error("inventory_character_invalid");
+  }
+
+  current(): AuthoritativeInventoryState | undefined {
+    return this.#state ? immutableInventoryState(this.#state) : undefined;
+  }
+
+  async runExclusive<TResult>(operation: (current: AuthoritativeInventoryState | undefined) => Promise<{
+    result: TResult;
+    next?: AuthoritativeInventoryState;
+  }>): Promise<TResult> {
+    const previous = this.#tail;
+    let release!: () => void;
+    this.#tail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      const completed = await operation(this.#state);
+      if (completed.next) this.#state = immutableInventoryState(completed.next);
+      return completed.result;
+    } finally { release(); }
+  }
+}
+
 function sequence(value: string, allowZero = true): bigint {
   try {
     const parsed = BigInt(value);
@@ -159,6 +333,7 @@ export class EventApplier<TTransaction = unknown> {
     durableStore: DurableSequenceStore<TTransaction>;
     handler: AuthoritativeEventHandler<TTransaction>;
     wallet?: RetainedAuthoritativeWallet;
+    inventory?: RetainedAuthoritativeInventory;
   }) {
     this.#snapshotVerifier = new SnapshotMacVerifier(options.channelKeys);
   }
@@ -177,10 +352,14 @@ export class EventApplier<TTransaction = unknown> {
     if (this.options.wallet && event.payload.characterId !== this.options.wallet.characterId) {
       throw new Error("authoritative_event_invalid");
     }
+    if (this.options.inventory && event.payload.characterId !== this.options.inventory.characterId) {
+      throw new Error("authoritative_event_invalid");
+    }
     const incoming = sequence(event.sequence, false);
     const identitySha256 = canonicalIdentity(event);
-    const apply = async (walletState: AuthoritativeWalletState | undefined) => {
+    const apply = async (walletState: AuthoritativeWalletState | undefined, inventoryState: AuthoritativeInventoryState | undefined) => {
       let nextWallet: AuthoritativeWalletState | undefined;
+      let nextInventory: AuthoritativeInventoryState | undefined;
       const result = await this.options.durableStore.transact<EventApplication>(event.streamId, async (transaction, currentPosition) => {
         const current = sequence(currentPosition.sequence);
         if (incoming < current) throw new Error("authoritative_event_invalid");
@@ -200,17 +379,30 @@ export class EventApplier<TTransaction = unknown> {
             }).state;
           } catch { throw new Error("authoritative_event_invalid"); }
         }
+        if (event.eventType === "inventory.stack.changed.v1" || event.eventType === "inventory.world-drop.changed.v1") {
+          try { nextInventory = reconcileInventoryEventState(inventoryState, event, this.options.inventory?.characterId ?? event.payload.characterId).state; }
+          catch { throw new Error("authoritative_event_invalid"); }
+        }
         await this.options.handler.applyEvent(event, transaction);
         return {
           result: { outcome: "applied", sequence: event.sequence } as const,
           appliedPosition: { sequence: event.sequence, identitySha256 },
         };
       });
-      return { result, ...(nextWallet ? { next: nextWallet } : {}) };
+      return { result, nextWallet, nextInventory };
     };
-    return this.options.wallet
-      ? await this.options.wallet.runExclusive(apply)
-      : (await apply(undefined)).result;
+    const withInventory = async (walletState: AuthoritativeWalletState | undefined) => {
+      if (!this.options.inventory) return await apply(walletState, undefined);
+      return await this.options.inventory.runExclusive(async (inventoryState) => {
+        const completed = await apply(walletState, inventoryState);
+        return { result: completed, ...(completed.nextInventory ? { next: completed.nextInventory } : {}) };
+      });
+    };
+    if (!this.options.wallet) return (await withInventory(undefined)).result;
+    return await this.options.wallet.runExclusive(async (walletState) => {
+      const completed = await withInventory(walletState);
+      return { result: completed.result, ...(completed.nextWallet ? { next: completed.nextWallet } : {}) };
+    });
   }
 
   async applySnapshot(value: unknown, expectedStreamId: string): Promise<"applied" | "duplicate"> {
@@ -219,9 +411,11 @@ export class EventApplier<TTransaction = unknown> {
     if (through !== sequence(value.aggregateVersion)
       || createHash("sha256").update(stableJsonBytes(value.payload)).digest("hex") !== value.payloadSha256
       || !await this.#snapshotVerifier.verify(value)) throw new Error("snapshot_invalid");
-    if (this.options.wallet && (!isEconomyWalletSnapshotV1(value.payload)
-      || value.payload.characterId !== this.options.wallet.characterId)) throw new Error("snapshot_invalid");
     const economySnapshot = (value.payload as { snapshotType?: unknown }).snapshotType === "economy.wallet.snapshot.v1"
+      ? value.payload : undefined;
+    const inventorySnapshot = (value.payload as { snapshotType?: unknown }).snapshotType === "inventory.snapshot.v1"
+      ? value.payload : undefined;
+    const characterSnapshot = (value.payload as { snapshotType?: unknown }).snapshotType === "character.state.snapshot.v1"
       ? value.payload : undefined;
     if (economySnapshot !== undefined && (!isEconomyWalletSnapshotV1(economySnapshot)
       || economySnapshot.streamSequence !== value.throughSequence
@@ -229,9 +423,30 @@ export class EventApplier<TTransaction = unknown> {
       || (this.options.wallet && economySnapshot.characterId !== this.options.wallet.characterId))) {
       throw new Error("snapshot_invalid");
     }
+    if (inventorySnapshot !== undefined && (!isInventorySnapshotV1(inventorySnapshot)
+      || inventorySnapshot.streamSequence !== value.throughSequence
+      || inventorySnapshot.streamSequence !== value.aggregateVersion
+      || (this.options.inventory && inventorySnapshot.characterId !== this.options.inventory.characterId))) {
+      throw new Error("snapshot_invalid");
+    }
+    if (characterSnapshot !== undefined && (!isCharacterStateSnapshotV1(characterSnapshot)
+      || characterSnapshot.streamSequence !== value.throughSequence
+      || characterSnapshot.streamSequence !== value.aggregateVersion
+      || (this.options.wallet && characterSnapshot.characterId !== this.options.wallet.characterId)
+      || (this.options.inventory && characterSnapshot.characterId !== this.options.inventory.characterId))) {
+      throw new Error("snapshot_invalid");
+    }
+    if (this.options.wallet && this.options.inventory && characterSnapshot === undefined) {
+      throw new Error("snapshot_invalid");
+    }
+    if ((this.options.wallet || this.options.inventory) && economySnapshot === undefined
+      && inventorySnapshot === undefined && characterSnapshot === undefined) {
+      throw new Error("snapshot_invalid");
+    }
     const identitySha256 = canonicalIdentity(value);
-    const apply = async (walletState: AuthoritativeWalletState | undefined) => {
+    const apply = async (walletState: AuthoritativeWalletState | undefined, inventoryState: AuthoritativeInventoryState | undefined) => {
       let nextWallet: AuthoritativeWalletState | undefined;
+      let nextInventory: AuthoritativeInventoryState | undefined;
       const result = await this.options.durableStore.transact<"applied" | "duplicate">(
         value.streamId,
         async (transaction, currentPosition) => {
@@ -250,6 +465,30 @@ export class EventApplier<TTransaction = unknown> {
               }).state;
             } catch { throw new Error("snapshot_invalid"); }
           }
+          if (inventorySnapshot && isInventorySnapshotV1(inventorySnapshot) && this.options.inventory) {
+            try { nextInventory = reconcileInventorySnapshotState(inventoryState, inventorySnapshot, this.options.inventory.characterId).state; }
+            catch { throw new Error("snapshot_invalid"); }
+          }
+          if (characterSnapshot && isCharacterStateSnapshotV1(characterSnapshot)) {
+            try {
+              nextWallet = reconcileAuthoritativeWalletState(walletState, {
+                characterId: characterSnapshot.characterId,
+                balanceMinor: characterSnapshot.wallet.balanceMinor,
+                walletVersion: characterSnapshot.wallet.walletVersion,
+              }).state;
+              if (this.options.inventory) {
+                nextInventory = reconcileInventorySnapshotState(inventoryState, {
+                  version: 1,
+                  snapshotType: "inventory.snapshot.v1",
+                  characterId: characterSnapshot.characterId,
+                  inventoryVersion: characterSnapshot.inventory.inventoryVersion,
+                  stacks: characterSnapshot.inventory.stacks,
+                  streamSequence: characterSnapshot.streamSequence,
+                  generatedAt: characterSnapshot.generatedAt,
+                }, this.options.inventory.characterId).state;
+              }
+            } catch { throw new Error("snapshot_invalid"); }
+          }
           await this.options.handler.applySnapshot(value, transaction);
           return {
             result: "applied" as const,
@@ -257,10 +496,19 @@ export class EventApplier<TTransaction = unknown> {
           };
         },
       );
-      return { result, ...(nextWallet ? { next: nextWallet } : {}) };
+      return { result, nextWallet, nextInventory };
     };
-    return this.options.wallet
-      ? await this.options.wallet.runExclusive(apply)
-      : (await apply(undefined)).result;
+    const withInventory = async (walletState: AuthoritativeWalletState | undefined) => {
+      if (!this.options.inventory) return await apply(walletState, undefined);
+      return await this.options.inventory.runExclusive(async (inventoryState) => {
+        const completed = await apply(walletState, inventoryState);
+        return { result: completed, ...(completed.nextInventory ? { next: completed.nextInventory } : {}) };
+      });
+    };
+    if (!this.options.wallet) return (await withInventory(undefined)).result;
+    return await this.options.wallet.runExclusive(async (walletState) => {
+      const completed = await withInventory(walletState);
+      return { result: completed.result, ...(completed.nextWallet ? { next: completed.nextWallet } : {}) };
+    });
   }
 }

@@ -7,6 +7,10 @@ import {
   BridgeObservationActionResultV1Schema,
   EconomyTransferAcceptedActionResultV1Schema,
   EconomyTransferRejectedActionResultV1Schema,
+  InventoryDropAcceptedActionResultV1Schema,
+  InventoryDropRejectedActionResultV1Schema,
+  InventoryClaimDropAcceptedActionResultV1Schema,
+  InventoryClaimDropRejectedActionResultV1Schema,
 } from "../../bridge/protocol/action-result.js";
 import type { BridgeTelemetry } from "../../bridge/observability/metrics.js";
 
@@ -42,11 +46,11 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
         schema: {
           body: ActionEnvelopeV1Schema,
           response: {
-            200: Type.Union([BridgeObservationActionResultV1Schema, EconomyTransferAcceptedActionResultV1Schema]),
+            200: Type.Union([BridgeObservationActionResultV1Schema, EconomyTransferAcceptedActionResultV1Schema, InventoryDropAcceptedActionResultV1Schema, InventoryClaimDropAcceptedActionResultV1Schema]),
             400: Type.Union([errorSchema("request_invalid"), errorSchema("invalid_body"), errorSchema("invalid_action")]),
             401: errorSchema("skymp_auth_failed"),
             403: errorSchema("permission_denied"),
-            409: Type.Union([errorSchema("conflict"), EconomyTransferRejectedActionResultV1Schema]),
+            409: Type.Union([errorSchema("conflict"), EconomyTransferRejectedActionResultV1Schema, InventoryDropRejectedActionResultV1Schema, InventoryClaimDropRejectedActionResultV1Schema]),
             413: errorSchema("request_too_large"),
             415: errorSchema("unsupported_media_type"),
             429: errorSchema("rate_limited"),

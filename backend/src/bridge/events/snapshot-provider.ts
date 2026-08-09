@@ -9,6 +9,7 @@ import { authoritativeEventFromRow, MySqlReplayRepository } from "./replay.js";
 import type { AuthoritativeEvent } from "./event-contract.js";
 import { isAuthoritativeEvent } from "./event-contract.js";
 import { createEconomyWalletSnapshotV1, isEconomyWalletSnapshotV1 } from "./economy-wallet-snapshot.js";
+import { isCharacterStateSnapshotV1, isInventorySnapshotV1 } from "./inventory-snapshot.js";
 
 const sequencePattern = /^(0|[1-9][0-9]{0,19})$/u;
 const maxUint64 = 18_446_744_073_709_551_615n;
@@ -27,7 +28,7 @@ export interface SnapshotRepository {
   canConsume(input: { serverId: string; streamId: string }): Promise<boolean>;
   getRecoveryState?(streamId: string): Promise<"quarantined" | "closed" | null>;
   loadLatest(input: { streamId: string }): Promise<SnapshotEnvelopeV1 | null>;
-  beginRecovery?(input: DurableRecoveryStart): Promise<SnapshotRecoveryPage>;
+  beginRecovery?(input: DurableRecoveryStart, materializer?: SnapshotRecoveryMaterializer): Promise<SnapshotRecoveryPage>;
   continueRecovery?(input: DurableRecoveryContinue): Promise<SnapshotRecoveryPage | null>;
   acknowledgeRecovery?(input: DurableRecoveryAcknowledgement): Promise<string>;
   store?<T>(input: {
@@ -252,7 +253,10 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
     return snapshot;
   }
 
-  async beginRecovery(input: DurableRecoveryStart): Promise<SnapshotRecoveryPage> {
+  async beginRecovery(
+    input: DurableRecoveryStart,
+    materializer?: SnapshotRecoveryMaterializer,
+  ): Promise<SnapshotRecoveryPage> {
     if (!this.keys || !validDate(input.now)) throw new SnapshotRecoveryError("snapshot_invalid");
     const keys = this.keys;
     const expected = sequence(input.expectedSequence, false);
@@ -285,18 +289,32 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
       if (existing) {
         await connection.execute("DELETE FROM bridge_snapshot_recoveries WHERE id = ?", [existing.id]);
       }
-      let snapshotRow = await this.latestWalletSnapshotForUpdate(connection, input.streamId);
+      let snapshotRow = await this.latestSupportedSnapshotForUpdate(
+        connection,
+        input.streamId,
+        materializer !== undefined,
+      );
       if (snapshotRow) {
         const existingSnapshot = snapshotFromRow(snapshotRow);
         if (!validSnapshotShape(existingSnapshot, input.streamId)
           || !await new SnapshotMacVerifier(keys).verify(existingSnapshot)
-          || !isEconomyWalletSnapshotV1(existingSnapshot.payload)
-          || existingSnapshot.payload.characterId !== authority.characterId) {
+          || !validCharacterSnapshot(existingSnapshot.payload, authority.characterId)) {
           throw new SnapshotRecoveryError("snapshot_invalid");
         }
         if (sequence(existingSnapshot.throughSequence, true) < expected) snapshotRow = undefined;
       }
+      if (!snapshotRow && materializer) {
+        try {
+          await materializer.materializeRecovery({ streamId: input.streamId }, connection);
+        } catch {
+          throw new SnapshotRecoveryError("snapshot_unavailable");
+        }
+        snapshotRow = await this.latestSupportedSnapshotForUpdate(connection, input.streamId, true);
+      }
       if (!snapshotRow) {
+        if (authority.balanceMinor === undefined || authority.walletVersion === undefined) {
+          throw new SnapshotRecoveryError("snapshot_unavailable");
+        }
         const throughSequence = (authority.nextSequence - 1n).toString();
         const snapshotInput = {
           id: input.snapshotId,
@@ -313,13 +331,12 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
           createdAt: input.now,
         };
         await this.store(snapshotInput, connection);
-        snapshotRow = await this.latestWalletSnapshotForUpdate(connection, input.streamId);
+        snapshotRow = await this.latestSupportedSnapshotForUpdate(connection, input.streamId, false);
       }
       if (!snapshotRow) throw new SnapshotRecoveryError("snapshot_unavailable");
       const snapshot = snapshotFromRow(snapshotRow);
       if (!validSnapshotShape(snapshot, input.streamId) || !await new SnapshotMacVerifier(keys).verify(snapshot)
-        || !isEconomyWalletSnapshotV1(snapshot.payload)
-        || snapshot.payload.characterId !== authority.characterId) {
+        || !validCharacterSnapshot(snapshot.payload, authority.characterId)) {
         throw new SnapshotRecoveryError("snapshot_invalid");
       }
       const through = sequence(snapshot.throughSequence, true);
@@ -465,7 +482,7 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
   private async lockAuthorizedStream(
     connection: PoolConnection,
     input: { serverId: string; streamId: string },
-  ): Promise<{ nextSequence: bigint; characterId: string; balanceMinor: string; walletVersion: string }> {
+  ): Promise<{ nextSequence: bigint; characterId: string; balanceMinor?: string; walletVersion?: string }> {
     const [servers] = await connection.execute<RowDataPacket[]>(
       "SELECT status FROM skymp_servers WHERE id = ? LIMIT 1 FOR UPDATE",
       [uuidToBuffer(input.serverId)],
@@ -487,25 +504,38 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
        FOR UPDATE`,
       [uuidToBuffer(input.streamId)],
     );
-    const wallet = wallets[0];
-    if (!wallet || !(wallet.character_id instanceof Uint8Array)) {
-      throw new SnapshotRecoveryError("snapshot_unavailable");
-    }
-    const [streams] = await connection.execute<RowDataPacket[]>(
-      "SELECT next_sequence FROM character_event_streams WHERE id = ? FOR UPDATE",
+    const [inventories] = await connection.execute<RowDataPacket[]>(
+      `SELECT inventory.character_id
+       FROM character_inventories inventory
+       WHERE inventory.character_id = (SELECT character_id FROM character_event_streams WHERE id = ?)
+       FOR UPDATE`,
       [uuidToBuffer(input.streamId)],
     );
-    if (!streams[0]) throw new SnapshotRecoveryError("snapshot_denied");
+    const [streams] = await connection.execute<RowDataPacket[]>(
+      "SELECT character_id, next_sequence FROM character_event_streams WHERE id = ? FOR UPDATE",
+      [uuidToBuffer(input.streamId)],
+    );
+    const stream = streams[0];
+    if (!stream || !(stream.character_id instanceof Uint8Array)) throw new SnapshotRecoveryError("snapshot_denied");
+    const wallet = wallets[0];
+    if (wallet && (!(wallet.character_id instanceof Uint8Array)
+      || !Buffer.from(wallet.character_id).equals(Buffer.from(stream.character_id)))) {
+      throw new SnapshotRecoveryError("snapshot_invalid");
+    }
+    const inventory = inventories[0];
+    if (inventory && (!(inventory.character_id instanceof Uint8Array)
+      || !Buffer.from(inventory.character_id).equals(Buffer.from(stream.character_id)))) {
+      throw new SnapshotRecoveryError("snapshot_invalid");
+    }
     const [recovery] = await connection.execute<RowDataPacket[]>(
       "SELECT recovery_state FROM bridge_stream_recovery WHERE stream_id = ? FOR UPDATE",
       [uuidToBuffer(input.streamId)],
     );
     if (recovery[0]) throw new SnapshotRecoveryError("snapshot_denied");
     return {
-      nextSequence: BigInt(String(streams[0].next_sequence)),
-      characterId: bufferToUuid(wallet.character_id as Uint8Array),
-      balanceMinor: String(wallet.balance_minor),
-      walletVersion: String(wallet.version),
+      nextSequence: BigInt(String(stream.next_sequence)),
+      characterId: bufferToUuid(stream.character_id as Uint8Array),
+      ...(wallet ? { balanceMinor: String(wallet.balance_minor), walletVersion: String(wallet.version) } : {}),
     };
   }
 
@@ -531,13 +561,20 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
     return rows[0];
   }
 
-  private async latestWalletSnapshotForUpdate(connection: PoolConnection, streamId: string): Promise<RowDataPacket | undefined> {
+  private async latestSupportedSnapshotForUpdate(
+    connection: PoolConnection,
+    streamId: string,
+    domainComplete: boolean,
+  ): Promise<RowDataPacket | undefined> {
+    const snapshotTypes = domainComplete
+      ? "= 'character.state.snapshot.v1'"
+      : "IN ('economy.wallet.snapshot.v1', 'inventory.snapshot.v1', 'character.state.snapshot.v1')";
     const [rows] = await connection.execute<RowDataPacket[]>(
       `SELECT id, stream_id, schema_version, through_sequence, aggregate_version,
           payload, payload_digest, snapshot_mac
        FROM bridge_snapshots WHERE stream_id = ? AND schema_version = 1
          AND through_sequence IS NOT NULL AND aggregate_version IS NOT NULL AND snapshot_mac IS NOT NULL
-         AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.snapshotType')) = 'economy.wallet.snapshot.v1'
+         AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.snapshotType')) ${snapshotTypes}
        ORDER BY through_sequence DESC, created_at DESC, snapshot_version DESC LIMIT 1 FOR UPDATE`,
       [uuidToBuffer(streamId)],
     );
@@ -561,8 +598,7 @@ export class MySqlSnapshotRepository implements SnapshotRepository {
     const snapshot = snapshotFromRow(row);
     if (!this.keys || !validSnapshotShape(snapshot, streamId)
       || !await new SnapshotMacVerifier(this.keys).verify(snapshot)
-      || !isEconomyWalletSnapshotV1(snapshot.payload)
-      || snapshot.payload.characterId !== characterId) {
+      || !validCharacterSnapshot(snapshot.payload, characterId)) {
       throw new SnapshotRecoveryError("snapshot_invalid");
     }
     return snapshot;
@@ -614,6 +650,16 @@ function validSnapshotShape(value: SnapshotEnvelopeV1, streamId: string): boolea
       || value.payload.streamSequence !== value.aggregateVersion)) return false;
   if ((value.payload as Record<string, unknown>).snapshotType === "economy.wallet.snapshot.v1"
     && !isEconomyWalletSnapshotV1(value.payload)) return false;
+  if (isInventorySnapshotV1(value.payload)
+    && (value.payload.streamSequence !== value.throughSequence
+      || value.payload.streamSequence !== value.aggregateVersion)) return false;
+  if ((value.payload as Record<string, unknown>).snapshotType === "inventory.snapshot.v1"
+    && !isInventorySnapshotV1(value.payload)) return false;
+  if (isCharacterStateSnapshotV1(value.payload)
+    && (value.payload.streamSequence !== value.throughSequence
+      || value.payload.streamSequence !== value.aggregateVersion)) return false;
+  if ((value.payload as Record<string, unknown>).snapshotType === "character.state.snapshot.v1"
+    && !isCharacterStateSnapshotV1(value.payload)) return false;
   const actualDigest = payloadDigest(value.payload);
   return actualDigest === value.payloadSha256;
 }
@@ -634,6 +680,19 @@ function snapshotFromRow(row: RowDataPacket): SnapshotEnvelopeV1 {
   };
 }
 
+export interface SnapshotRecoveryMaterializer {
+  materializeRecovery(
+    input: { streamId: string },
+    connection?: PoolConnection,
+  ): Promise<SnapshotEnvelopeV1>;
+}
+
+function validCharacterSnapshot(payload: unknown, characterId: string): boolean {
+  return (isEconomyWalletSnapshotV1(payload) || isInventorySnapshotV1(payload)
+      || isCharacterStateSnapshotV1(payload))
+    && payload.characterId === characterId;
+}
+
 export class AuthoritativeSnapshotProvider implements SnapshotProvider {
   constructor(private readonly dependencies: {
     repository: SnapshotRepository;
@@ -641,6 +700,7 @@ export class AuthoritativeSnapshotProvider implements SnapshotProvider {
     verifier: SnapshotVerifier;
     clock?: { now(): Date };
     random?: { uuidV7(): string };
+    materializer?: SnapshotRecoveryMaterializer;
   }) {}
 
   async recover(input: { serverId: string; streamId: string; expectedSequence: string; limit?: number }): Promise<{
@@ -661,7 +721,7 @@ export class AuthoritativeSnapshotProvider implements SnapshotProvider {
         recoveryId,
         snapshotId: this.dependencies.random!.uuidV7(),
         now,
-      });
+      }, this.dependencies.materializer);
     }
     if (!await this.dependencies.repository.canConsume(input)) throw new SnapshotRecoveryError("snapshot_denied");
     if (await this.dependencies.repository.getRecoveryState?.(input.streamId)) {

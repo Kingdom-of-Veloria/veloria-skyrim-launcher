@@ -39,6 +39,110 @@ afterAll(async () => {
 });
 
 describe("SkyMP bridge schema", () => {
+  it("creates authoritative inventory and single-use world-drop persistence", async () => {
+    const tableNames = [
+      "item_definitions",
+      "character_inventories",
+      "character_inventory_stacks",
+      "world_drops",
+      "inventory_mutations",
+      "inventory_ledger_entries",
+    ];
+    const [tables] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, engine, table_collation
+      FROM information_schema.tables
+      WHERE table_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+      ORDER BY table_name
+    `, tableNames);
+    expect(tables).toHaveLength(tableNames.length);
+    expect(tables.every((table) => table.engine === "InnoDB" && String(table.table_collation).startsWith("utf8mb4_"))).toBe(true);
+
+    const [columns] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, column_name, column_type, is_nullable
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+      ORDER BY table_name, ordinal_position
+    `, tableNames);
+    expect(columns).toEqual(expect.arrayContaining([
+      expect.objectContaining({ table_name: "item_definitions", column_name: "id", column_type: "binary(16)" }),
+      expect.objectContaining({ table_name: "character_inventories", column_name: "character_id", column_type: "binary(16)" }),
+      expect.objectContaining({ table_name: "character_inventories", column_name: "version", column_type: "bigint(20) unsigned" }),
+      expect.objectContaining({ table_name: "character_inventory_stacks", column_name: "quantity", column_type: "bigint(20)" }),
+      expect.objectContaining({ table_name: "world_drops", column_name: "quantity", column_type: "bigint(20)" }),
+      expect.objectContaining({ table_name: "world_drops", column_name: "state", column_type: "enum('available','claimed')" }),
+      expect.objectContaining({ table_name: "world_drops", column_name: "claimed_by_character_id", column_type: "binary(16)", is_nullable: "YES" }),
+      expect.objectContaining({ table_name: "inventory_mutations", column_name: "action_request_id", column_type: "binary(16)" }),
+      expect.objectContaining({ table_name: "inventory_ledger_entries", column_name: "quantity_delta", column_type: "bigint(20)" }),
+    ]));
+
+    const [indexes] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, index_name, non_unique, seq_in_index, column_name
+      FROM information_schema.statistics
+      WHERE table_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+      ORDER BY table_name, index_name, seq_in_index
+    `, tableNames);
+    expect(indexes.filter((row) => row.table_name === "character_inventory_stacks" && row.index_name === "uq_character_inventory_stacks_item"))
+      .toEqual([
+        expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "character_id" }),
+        expect.objectContaining({ non_unique: "0", seq_in_index: 2, column_name: "item_definition_id" }),
+      ]);
+    expect(indexes.filter((row) => row.table_name === "inventory_mutations" && row.index_name === "uq_inventory_mutations_action_request"))
+      .toEqual([expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "action_request_id" })]);
+    expect(indexes.filter((row) => row.table_name === "inventory_ledger_entries" && row.index_name === "PRIMARY"))
+      .toEqual([
+        expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "mutation_id" }),
+        expect.objectContaining({ non_unique: "0", seq_in_index: 2, column_name: "entry_number" }),
+      ]);
+
+    const [foreignKeys] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT kcu.table_name, kcu.column_name, kcu.referenced_table_name, rc.delete_rule
+      FROM information_schema.key_column_usage kcu
+      JOIN information_schema.referential_constraints rc
+        ON rc.constraint_schema = kcu.constraint_schema AND rc.constraint_name = kcu.constraint_name
+      WHERE kcu.constraint_schema = DATABASE() AND kcu.table_name IN (${tableNames.map(() => "?").join(", ")})
+        AND kcu.referenced_table_name IS NOT NULL
+      ORDER BY kcu.table_name, kcu.column_name
+    `, tableNames);
+    expect(foreignKeys).toEqual(expect.arrayContaining([
+      expect.objectContaining({ table_name: "character_inventories", column_name: "character_id", referenced_table_name: "accounts", delete_rule: "RESTRICT" }),
+      expect.objectContaining({ table_name: "character_inventory_stacks", column_name: "item_definition_id", referenced_table_name: "item_definitions", delete_rule: "RESTRICT" }),
+      expect.objectContaining({ table_name: "world_drops", column_name: "server_id", referenced_table_name: "skymp_servers", delete_rule: "RESTRICT" }),
+      expect.objectContaining({ table_name: "inventory_mutations", column_name: "action_request_id", referenced_table_name: "action_requests", delete_rule: "RESTRICT" }),
+      expect.objectContaining({ table_name: "inventory_ledger_entries", column_name: "mutation_id", referenced_table_name: "inventory_mutations", delete_rule: "RESTRICT" }),
+    ]));
+    expect(foreignKeys.every((foreignKey) => foreignKey.delete_rule === "RESTRICT")).toBe(true);
+  });
+
+  it("rejects non-positive inventory quantities and inconsistent world-drop claim state", async () => {
+    const characterId = "01987056-0000-7000-8000-000000002201";
+    const serverId = "01987056-0000-7000-8000-000000002202";
+    const definitionId = "01987056-0000-7000-8000-000000002203";
+    const stackId = "01987056-0000-7000-8000-000000002204";
+    const dropId = "01987056-0000-7000-8000-000000002205";
+    const at = new Date("2026-08-05T00:00:00.000Z");
+    await insertAccount(characterId, "inventory-schema");
+    await connection.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, 0, 1, ?, ?)",
+      [binaryUuid(characterId), at, at],
+    );
+    await connection.execute(
+      "INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at) VALUES (?, 'test', 'active', 'inventory-schema', 'v1', '{\"version\":1,\"allowed\":[]}', ?, ?)",
+      [binaryUuid(serverId), at, at],
+    );
+    await connection.execute(
+      "INSERT INTO item_definitions (id, form_key, metadata_json, metadata_sha256, created_at, updated_at) VALUES (?, 'iron.ingot', '{\"name\":\"Iron Ingot\"}', UNHEX(REPEAT('a', 64)), ?, ?)",
+      [binaryUuid(definitionId), at, at],
+    );
+    await expect(connection.execute(
+      "INSERT INTO character_inventory_stacks (id, character_id, item_definition_id, quantity, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+      [binaryUuid(stackId), binaryUuid(characterId), binaryUuid(definitionId), at, at],
+    )).rejects.toThrow();
+    await expect(connection.execute(
+      "INSERT INTO world_drops (id, server_id, world_instance, item_definition_id, quantity, state, dropped_by_character_id, claimed_by_character_id, created_at, claimed_at, updated_at, version) VALUES (?, ?, 'world-one', ?, 1, 'available', ?, ?, ?, ?, ?, 1)",
+      [binaryUuid(dropId), binaryUuid(serverId), binaryUuid(definitionId), binaryUuid(characterId), binaryUuid(characterId), at, at, at],
+    )).rejects.toThrow();
+  });
+
   it("creates signed bigint wallets and immutable balanced economy ledger constraints", async () => {
     const [columns] = await connection.query<mysql.RowDataPacket[]>(`
       SELECT table_name, column_name, column_type
@@ -249,6 +353,13 @@ describe("SkyMP bridge schema", () => {
     expect(statistics.filter((row) => row.index_name === "ix_game_connections_server_id")).toEqual([
       expect.objectContaining({ non_unique: "1", seq_in_index: 1, column_name: "server_id" }),
       expect.objectContaining({ non_unique: "1", seq_in_index: 2, column_name: "id" }),
+    ]);
+    expect(statistics.filter((row) => row.index_name === "ix_game_connections_world_delivery")).toEqual([
+      expect.objectContaining({ non_unique: "1", seq_in_index: 1, column_name: "server_id" }),
+      expect.objectContaining({ non_unique: "1", seq_in_index: 2, column_name: "world_instance" }),
+      expect.objectContaining({ non_unique: "1", seq_in_index: 3, column_name: "state" }),
+      expect.objectContaining({ non_unique: "1", seq_in_index: 4, column_name: "expires_at" }),
+      expect.objectContaining({ non_unique: "1", seq_in_index: 5, column_name: "character_id" }),
     ]);
 
     const [foreignKeys] = await connection.query<mysql.RowDataPacket[]>(`

@@ -312,7 +312,7 @@ async function signedEconomyEvent(
   }, channelKeys);
 }
 
-async function signedWalletSnapshot(
+async function signedCharacterSnapshot(
   throughSequence: string,
   walletVersion: string,
   balanceMinor: string,
@@ -325,10 +325,10 @@ async function signedWalletSnapshot(
     aggregateVersion: throughSequence,
     payload: {
       version: 1,
-      snapshotType: "economy.wallet.snapshot.v1",
+      snapshotType: "character.state.snapshot.v1",
       characterId: intendedCharacterId,
-      balanceMinor,
-      walletVersion,
+      wallet: { balanceMinor, walletVersion },
+      inventory: { inventoryVersion: "1", stacks: [] },
       streamSequence: throughSequence,
       generatedAt: now.toISOString(),
     },
@@ -1100,7 +1100,7 @@ describe("reference SkyMP authoritative event application", () => {
       wallet: new RetainedAuthoritativeWallet(characterId),
       handler: recordingHandler(),
     });
-    const current = await signedWalletSnapshot("5", "4", "700");
+    const current = await signedCharacterSnapshot("5", "4", "700");
     await expect(applier.applySnapshot(current, streamId)).resolves.toBe("applied");
     await expect(applier.applySnapshot(current, streamId)).resolves.toBe("duplicate");
 
@@ -1113,7 +1113,7 @@ describe("reference SkyMP authoritative event application", () => {
     }, channelKeys);
     await expect(applier.applySnapshot(samePositionDifferentIdentity, streamId))
       .rejects.toThrow("snapshot_invalid");
-    await expect(applier.applySnapshot(await signedWalletSnapshot("4", "3", "800"), streamId))
+    await expect(applier.applySnapshot(await signedCharacterSnapshot("4", "3", "800"), streamId))
       .rejects.toThrow("snapshot_invalid");
     expect(durableStore.cursors.get(streamId)).toBe("5");
   });
@@ -1140,21 +1140,7 @@ describe("reference SkyMP authoritative event application", () => {
     admitStep(http);
     const binding = await client.admit(ticket, "actor:river-01");
     channelStep(http);
-    const walletSnapshot = await signSnapshotV1({
-      schemaVersion: 1,
-      streamId,
-      throughSequence: "5",
-      aggregateVersion: "5",
-      payload: {
-        version: 1,
-        snapshotType: "economy.wallet.snapshot.v1",
-        characterId,
-        balanceMinor: "700",
-        walletVersion: "4",
-        streamSequence: "5",
-        generatedAt: now.toISOString(),
-      },
-    }, channelKeys);
+    const walletSnapshot = await signedCharacterSnapshot("5", "4", "700");
     http.steps.push(async () => jsonResponse(200, {
       version: 1, streamId, expectedSequence: "1", snapshot: walletSnapshot, events: [],
       recoveryId: ids[3], deliveredThroughSequence: "5", requiresAcknowledgement: true,
@@ -1367,7 +1353,7 @@ describe("reference SkyMP authoritative event application", () => {
     admitStep(http);
     const binding = await client.admit(ticket, "actor:river-01");
     channelStep(http);
-    const snapshot = await signedWalletSnapshot("5", "2", "400");
+    const snapshot = await signedCharacterSnapshot("5", "2", "400");
     const recoveryId = ids[3]!;
     const pages = [
       { expected: "1", delivered: "5", snapshot, events: [] },
@@ -1448,7 +1434,7 @@ describe("reference SkyMP authoritative event application", () => {
     admitStep(http);
     const binding = await client.admit(ticket, "actor:river-01");
     channelStep(http);
-    const snapshot = await signedWalletSnapshot("5", "2", "400");
+    const snapshot = await signedCharacterSnapshot("5", "2", "400");
     http.steps.push(async () => jsonResponse(200, {
       version: 1, streamId, expectedSequence: "1", snapshot, events: [],
       recoveryId: ids[3], deliveredThroughSequence: "5", requiresAcknowledgement: true,

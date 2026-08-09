@@ -14,6 +14,10 @@ const observationDraftPayloadKeys = ["version", "actionType", "bindingId", "char
 const observationPayloadKeys = ["version", "actionType", "aggregateVersion", "bindingId", "characterId", "observationKind"] as const;
 const economyDraftPayloadKeys = ["version", "actionType", "amountMinor", "balanceMinor", "characterId", "direction", "transactionId", "walletVersion"] as const;
 const economyPayloadKeys = ["version", "actionType", "aggregateVersion", "amountMinor", "balanceMinor", "characterId", "direction", "transactionId", "walletVersion"] as const;
+const inventoryStackDraftPayloadKeys = ["version", "actionType", "characterId", "stackId", "itemDefinitionId", "quantity", "inventoryVersion"] as const;
+const inventoryStackPayloadKeys = ["version", "actionType", "aggregateVersion", "characterId", "stackId", "itemDefinitionId", "quantity", "inventoryVersion"] as const;
+const inventoryWorldDropDraftPayloadKeys = ["version", "actionType", "characterId", "dropId", "itemDefinitionId", "quantity", "state", "dropVersion"] as const;
+const inventoryWorldDropPayloadKeys = ["version", "actionType", "aggregateVersion", "characterId", "dropId", "itemDefinitionId", "quantity", "state", "dropVersion"] as const;
 const replacementPayloadKeys = [...observationPayloadKeys, "replacesSchemaVersion"] as const;
 const eventKeys = [
   "eventId", "streamId", "sequence", "schemaVersion", "eventType", "createdAt", "payload",
@@ -60,6 +64,50 @@ export const EconomyTransferCommittedPayloadV1Schema = Type.Object({
   walletVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
 }, { additionalProperties: false });
 
+/** Absolute inventory state only; adapters must never infer an item mutation from a delta. */
+export const InventoryStackChangedPayloadDraftV1Schema = Type.Object({
+  version: Type.Literal(1),
+  actionType: Type.Union([Type.Literal("inventory.drop.v1"), Type.Literal("inventory.claim-drop.v1")]),
+  characterId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  stackId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  itemDefinitionId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  quantity: Type.String({ minLength: 1, maxLength: 19, pattern: nonNegativeSignedBigIntPattern }),
+  inventoryVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+}, { additionalProperties: false });
+export const InventoryWorldDropChangedPayloadDraftV1Schema = Type.Object({
+  version: Type.Literal(1),
+  actionType: Type.Union([Type.Literal("inventory.drop.v1"), Type.Literal("inventory.claim-drop.v1")]),
+  characterId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  dropId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  itemDefinitionId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  quantity: Type.String({ minLength: 1, maxLength: 19, pattern: positiveSignedBigIntPattern }),
+  state: Type.Union([Type.Literal("available"), Type.Literal("claimed")]),
+  dropVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+}, { additionalProperties: false });
+
+export const InventoryStackChangedPayloadV1Schema = Type.Object({
+  version: Type.Literal(1),
+  actionType: Type.Union([Type.Literal("inventory.drop.v1"), Type.Literal("inventory.claim-drop.v1")]),
+  aggregateVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+  characterId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  stackId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  itemDefinitionId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  quantity: Type.String({ minLength: 1, maxLength: 19, pattern: nonNegativeSignedBigIntPattern }),
+  inventoryVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+}, { additionalProperties: false });
+
+export const InventoryWorldDropChangedPayloadV1Schema = Type.Object({
+  version: Type.Literal(1),
+  actionType: Type.Union([Type.Literal("inventory.drop.v1"), Type.Literal("inventory.claim-drop.v1")]),
+  aggregateVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+  characterId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  dropId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  itemDefinitionId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  quantity: Type.String({ minLength: 1, maxLength: 19, pattern: positiveSignedBigIntPattern }),
+  state: Type.Union([Type.Literal("available"), Type.Literal("claimed")]),
+  dropVersion: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+}, { additionalProperties: false });
+
 export const BridgeObservationAcceptedEventV1Schema = Type.Object({
   eventId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
   streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
@@ -86,7 +134,38 @@ export const EconomyTransferCommittedEventV1Schema = Type.Object({
   mac: Type.String({ minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$" }),
 }, { additionalProperties: false });
 
-export const AuthoritativeEventV1Schema = Type.Union([BridgeObservationAcceptedEventV1Schema, EconomyTransferCommittedEventV1Schema]);
+export const InventoryStackChangedEventV1Schema = Type.Object({
+  eventId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  sequence: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+  schemaVersion: Type.Literal(1),
+  eventType: Type.Literal("inventory.stack.changed.v1"),
+  createdAt: Type.String({ minLength: 24, maxLength: 24, pattern: isoPattern }),
+  payload: InventoryStackChangedPayloadV1Schema,
+  payloadSha256: Type.String({ minLength: 64, maxLength: 64, pattern: "^[0-9a-f]{64}$" }),
+  keyVersion: Type.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }),
+  mac: Type.String({ minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$" }),
+}, { additionalProperties: false });
+
+export const InventoryWorldDropChangedEventV1Schema = Type.Object({
+  eventId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  streamId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  sequence: Type.String({ minLength: 1, maxLength: 20, pattern: uint64Pattern }),
+  schemaVersion: Type.Literal(1),
+  eventType: Type.Literal("inventory.world-drop.changed.v1"),
+  createdAt: Type.String({ minLength: 24, maxLength: 24, pattern: isoPattern }),
+  payload: InventoryWorldDropChangedPayloadV1Schema,
+  payloadSha256: Type.String({ minLength: 64, maxLength: 64, pattern: "^[0-9a-f]{64}$" }),
+  keyVersion: Type.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }),
+  mac: Type.String({ minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$" }),
+}, { additionalProperties: false });
+
+export const AuthoritativeEventV1Schema = Type.Union([
+  BridgeObservationAcceptedEventV1Schema,
+  EconomyTransferCommittedEventV1Schema,
+  InventoryStackChangedEventV1Schema,
+  InventoryWorldDropChangedEventV1Schema,
+]);
 
 export const BridgeObservationAcceptedPayloadV2Schema = Type.Object({
   version: Type.Literal(2), actionType: Type.Literal("bridge.observation.v1"),
@@ -114,11 +193,17 @@ export type BridgeObservationAcceptedPayloadDraftV1 = Static<typeof BridgeObserv
 export type BridgeObservationAcceptedPayloadV1 = Static<typeof BridgeObservationAcceptedPayloadV1Schema>;
 export type EconomyTransferCommittedPayloadDraftV1 = Static<typeof EconomyTransferCommittedPayloadDraftV1Schema>;
 export type EconomyTransferCommittedPayloadV1 = Static<typeof EconomyTransferCommittedPayloadV1Schema>;
-export type AuthoritativePayloadDraftV1 = BridgeObservationAcceptedPayloadDraftV1 | EconomyTransferCommittedPayloadDraftV1;
-export type AuthoritativePayloadV1 = BridgeObservationAcceptedPayloadV1 | EconomyTransferCommittedPayloadV1;
+export type InventoryStackChangedPayloadDraftV1 = Static<typeof InventoryStackChangedPayloadDraftV1Schema>;
+export type InventoryStackChangedPayloadV1 = Static<typeof InventoryStackChangedPayloadV1Schema>;
+export type InventoryWorldDropChangedPayloadDraftV1 = Static<typeof InventoryWorldDropChangedPayloadDraftV1Schema>;
+export type InventoryWorldDropChangedPayloadV1 = Static<typeof InventoryWorldDropChangedPayloadV1Schema>;
+export type AuthoritativePayloadDraftV1 = BridgeObservationAcceptedPayloadDraftV1 | EconomyTransferCommittedPayloadDraftV1 | InventoryStackChangedPayloadDraftV1 | InventoryWorldDropChangedPayloadDraftV1;
+export type AuthoritativePayloadV1 = BridgeObservationAcceptedPayloadV1 | EconomyTransferCommittedPayloadV1 | InventoryStackChangedPayloadV1 | InventoryWorldDropChangedPayloadV1;
 export type BridgeObservationAcceptedEventV1 = Static<typeof BridgeObservationAcceptedEventV1Schema>;
 export type EconomyTransferCommittedEventV1 = Static<typeof EconomyTransferCommittedEventV1Schema>;
-export type AuthoritativeEventV1 = BridgeObservationAcceptedEventV1 | EconomyTransferCommittedEventV1;
+export type InventoryStackChangedEventV1 = Static<typeof InventoryStackChangedEventV1Schema>;
+export type InventoryWorldDropChangedEventV1 = Static<typeof InventoryWorldDropChangedEventV1Schema>;
+export type AuthoritativeEventV1 = BridgeObservationAcceptedEventV1 | EconomyTransferCommittedEventV1 | InventoryStackChangedEventV1 | InventoryWorldDropChangedEventV1;
 export type AuthoritativeEventTypeV1 = AuthoritativeEventV1["eventType"];
 export type BridgeObservationAcceptedPayloadV2 = Static<typeof BridgeObservationAcceptedPayloadV2Schema>;
 export type AuthoritativeEventV2 = Static<typeof AuthoritativeEventV2Schema>;
@@ -153,6 +238,8 @@ export function hasExactOwnDataProperties(value: unknown, expected: readonly str
 
 export function buildAuthoritativePayloadV1(eventType: "bridge.observation.accepted.v1", draft: BridgeObservationAcceptedPayloadDraftV1, sequence: string): BridgeObservationAcceptedPayloadV1;
 export function buildAuthoritativePayloadV1(eventType: "economy.transfer.committed.v1", draft: EconomyTransferCommittedPayloadDraftV1, sequence: string): EconomyTransferCommittedPayloadV1;
+export function buildAuthoritativePayloadV1(eventType: "inventory.stack.changed.v1", draft: InventoryStackChangedPayloadDraftV1, sequence: string): InventoryStackChangedPayloadV1;
+export function buildAuthoritativePayloadV1(eventType: "inventory.world-drop.changed.v1", draft: InventoryWorldDropChangedPayloadDraftV1, sequence: string): InventoryWorldDropChangedPayloadV1;
 export function buildAuthoritativePayloadV1(eventType: AuthoritativeEventTypeV1, draft: AuthoritativePayloadDraftV1, sequence: string): AuthoritativePayloadV1;
 export function buildAuthoritativePayloadV1(eventType: AuthoritativeEventTypeV1, draft: AuthoritativePayloadDraftV1, sequence: string): AuthoritativePayloadV1 {
   if (!validUnsignedDecimal(sequence)) throw new AuthoritativeEventContractError();
@@ -164,11 +251,21 @@ export function buildAuthoritativePayloadV1(eventType: AuthoritativeEventTypeV1,
     if (!hasExactOwnDataProperties(draft, economyDraftPayloadKeys) || !Value.Check(EconomyTransferCommittedPayloadDraftV1Schema, draft) || !validPositiveSignedDecimal(draft.amountMinor) || !validNonNegativeSignedDecimal(draft.balanceMinor) || !validUnsignedDecimal(draft.walletVersion)) throw new AuthoritativeEventContractError();
     return { version: draft.version, actionType: draft.actionType, aggregateVersion: sequence, amountMinor: draft.amountMinor, balanceMinor: draft.balanceMinor, characterId: draft.characterId, direction: draft.direction, transactionId: draft.transactionId, walletVersion: draft.walletVersion };
   }
+  if (eventType === "inventory.stack.changed.v1") {
+    if (!hasExactOwnDataProperties(draft, inventoryStackDraftPayloadKeys) || !Value.Check(InventoryStackChangedPayloadDraftV1Schema, draft) || !validNonNegativeSignedDecimal(draft.quantity) || !validUnsignedDecimal(draft.inventoryVersion)) throw new AuthoritativeEventContractError();
+    return { version: draft.version, actionType: draft.actionType, aggregateVersion: sequence, characterId: draft.characterId, stackId: draft.stackId, itemDefinitionId: draft.itemDefinitionId, quantity: draft.quantity, inventoryVersion: draft.inventoryVersion };
+  }
+  if (eventType === "inventory.world-drop.changed.v1") {
+    if (!hasExactOwnDataProperties(draft, inventoryWorldDropDraftPayloadKeys) || !Value.Check(InventoryWorldDropChangedPayloadDraftV1Schema, draft) || !validPositiveSignedDecimal(draft.quantity) || !validUnsignedDecimal(draft.dropVersion)) throw new AuthoritativeEventContractError();
+    return { version: draft.version, actionType: draft.actionType, aggregateVersion: sequence, characterId: draft.characterId, dropId: draft.dropId, itemDefinitionId: draft.itemDefinitionId, quantity: draft.quantity, state: draft.state, dropVersion: draft.dropVersion };
+  }
   throw new AuthoritativeEventContractError();
 }
 
 export function canonicalPayloadBytesV1(eventType: "bridge.observation.accepted.v1", payload: BridgeObservationAcceptedPayloadV1): Buffer;
 export function canonicalPayloadBytesV1(eventType: "economy.transfer.committed.v1", payload: EconomyTransferCommittedPayloadV1): Buffer;
+export function canonicalPayloadBytesV1(eventType: "inventory.stack.changed.v1", payload: InventoryStackChangedPayloadV1): Buffer;
+export function canonicalPayloadBytesV1(eventType: "inventory.world-drop.changed.v1", payload: InventoryWorldDropChangedPayloadV1): Buffer;
 export function canonicalPayloadBytesV1(eventType: AuthoritativeEventTypeV1, payload: AuthoritativePayloadV1): Buffer {
   try {
     if (eventType === "bridge.observation.accepted.v1") {
@@ -179,6 +276,14 @@ export function canonicalPayloadBytesV1(eventType: AuthoritativeEventTypeV1, pay
       if (!hasExactOwnDataProperties(payload, economyPayloadKeys) || !Value.Check(EconomyTransferCommittedPayloadV1Schema, payload) || !validUnsignedDecimal(payload.aggregateVersion) || !validPositiveSignedDecimal(payload.amountMinor) || !validNonNegativeSignedDecimal(payload.balanceMinor) || !validUnsignedDecimal(payload.walletVersion)) throw new AuthoritativeEventContractError();
       return stableJsonBytes({ actionType: payload.actionType, aggregateVersion: payload.aggregateVersion, amountMinor: payload.amountMinor, balanceMinor: payload.balanceMinor, characterId: payload.characterId, direction: payload.direction, transactionId: payload.transactionId, version: payload.version, walletVersion: payload.walletVersion });
     }
+    if (eventType === "inventory.stack.changed.v1") {
+      if (!hasExactOwnDataProperties(payload, inventoryStackPayloadKeys) || !Value.Check(InventoryStackChangedPayloadV1Schema, payload) || !validUnsignedDecimal(payload.aggregateVersion) || !validNonNegativeSignedDecimal(payload.quantity) || !validUnsignedDecimal(payload.inventoryVersion)) throw new AuthoritativeEventContractError();
+      return stableJsonBytes({ actionType: payload.actionType, aggregateVersion: payload.aggregateVersion, characterId: payload.characterId, inventoryVersion: payload.inventoryVersion, itemDefinitionId: payload.itemDefinitionId, quantity: payload.quantity, stackId: payload.stackId, version: payload.version });
+    }
+    if (eventType === "inventory.world-drop.changed.v1") {
+      if (!hasExactOwnDataProperties(payload, inventoryWorldDropPayloadKeys) || !Value.Check(InventoryWorldDropChangedPayloadV1Schema, payload) || !validUnsignedDecimal(payload.aggregateVersion) || !validPositiveSignedDecimal(payload.quantity) || !validUnsignedDecimal(payload.dropVersion)) throw new AuthoritativeEventContractError();
+      return stableJsonBytes({ actionType: payload.actionType, aggregateVersion: payload.aggregateVersion, characterId: payload.characterId, dropId: payload.dropId, dropVersion: payload.dropVersion, itemDefinitionId: payload.itemDefinitionId, quantity: payload.quantity, state: payload.state, version: payload.version });
+    }
     throw new AuthoritativeEventContractError();
   } catch { throw new AuthoritativeEventContractError(); }
 }
@@ -187,6 +292,8 @@ export function isAuthoritativeEventV1(value: unknown): value is AuthoritativeEv
   if (!hasExactOwnDataProperties(value, eventKeys)) return false;
   if (value.eventType === "bridge.observation.accepted.v1") return hasExactOwnDataProperties(value.payload, observationPayloadKeys) && Value.Check(BridgeObservationAcceptedEventV1Schema, value) && validUnsignedDecimal(value.sequence) && value.payload.aggregateVersion === value.sequence;
   if (value.eventType === "economy.transfer.committed.v1") return hasExactOwnDataProperties(value.payload, economyPayloadKeys) && Value.Check(EconomyTransferCommittedEventV1Schema, value) && validUnsignedDecimal(value.sequence) && value.payload.aggregateVersion === value.sequence && validPositiveSignedDecimal(value.payload.amountMinor) && validNonNegativeSignedDecimal(value.payload.balanceMinor) && validUnsignedDecimal(value.payload.walletVersion);
+  if (value.eventType === "inventory.stack.changed.v1") return hasExactOwnDataProperties(value.payload, inventoryStackPayloadKeys) && Value.Check(InventoryStackChangedEventV1Schema, value) && validUnsignedDecimal(value.sequence) && value.payload.aggregateVersion === value.sequence && validNonNegativeSignedDecimal(value.payload.quantity) && validUnsignedDecimal(value.payload.inventoryVersion);
+  if (value.eventType === "inventory.world-drop.changed.v1") return hasExactOwnDataProperties(value.payload, inventoryWorldDropPayloadKeys) && Value.Check(InventoryWorldDropChangedEventV1Schema, value) && validUnsignedDecimal(value.sequence) && value.payload.aggregateVersion === value.sequence && validPositiveSignedDecimal(value.payload.quantity) && validUnsignedDecimal(value.payload.dropVersion);
   return false;
 }
 

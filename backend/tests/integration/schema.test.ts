@@ -53,6 +53,12 @@ describe("unified account migrations", () => {
       "character_wallets",
       "economy_transactions",
       "economy_ledger_entries",
+      "item_definitions",
+      "character_inventories",
+      "character_inventory_stacks",
+      "world_drops",
+      "inventory_mutations",
+      "inventory_ledger_entries",
     ]));
 
     const [migrations] = await database.pool.query<RowDataPacket[]>(
@@ -80,6 +86,8 @@ describe("unified account migrations", () => {
       { version: 19, name: "019_snapshot_recovery_sessions.sql" },
       { version: 20, name: "020_bridge_operator_audit.sql" },
       { version: 21, name: "021_authoritative_economy.sql" },
+      { version: 22, name: "022_authoritative_inventory.sql" },
+      { version: 23, name: "023_connection_world_delivery.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -352,6 +360,14 @@ describe("unified account migrations", () => {
       "economy_transactions.id", "economy_transactions.action_request_id",
       "economy_transactions.source_character_id", "economy_transactions.target_character_id", "economy_transactions.correlation_id",
       "economy_ledger_entries.transaction_id", "economy_ledger_entries.character_id",
+      "item_definitions.id",
+      "character_inventories.character_id",
+      "character_inventory_stacks.id", "character_inventory_stacks.character_id", "character_inventory_stacks.item_definition_id",
+      "world_drops.id", "world_drops.server_id", "world_drops.item_definition_id",
+      "world_drops.dropped_by_character_id", "world_drops.claimed_by_character_id",
+      "inventory_mutations.id", "inventory_mutations.action_request_id", "inventory_mutations.character_id",
+      "inventory_mutations.item_definition_id", "inventory_mutations.drop_id", "inventory_mutations.correlation_id",
+      "inventory_ledger_entries.mutation_id", "inventory_ledger_entries.aggregate_id",
     ].sort();
     const [binaryColumns] = await database.pool.query<RowDataPacket[]>(`
       SELECT table_name, column_name
@@ -434,6 +450,8 @@ describe("unified account migrations", () => {
         { version: 19, name: "019_snapshot_recovery_sessions.sql", checksum_length: 32 },
         { version: 20, name: "020_bridge_operator_audit.sql", checksum_length: 32 },
         { version: 21, name: "021_authoritative_economy.sql", checksum_length: 32 },
+        { version: 22, name: "022_authoritative_inventory.sql", checksum_length: 32 },
+        { version: 23, name: "023_connection_world_delivery.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

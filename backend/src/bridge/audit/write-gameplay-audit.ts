@@ -48,7 +48,9 @@ function unsignedVersion(value: unknown): value is bigint | null {
 function validate(input: GameplayAuditInput, trusted: TrustedGameplayAuditFields): void {
   const registeredAggregate =
     (input.actionType === "bridge.observation.v1" && input.aggregateType === "bridge-observation") ||
-    (input.actionType === "economy.transfer.v1" && input.aggregateType === "character-wallet");
+    (input.actionType === "economy.transfer.v1" && input.aggregateType === "character-wallet") ||
+    ((input.actionType === "inventory.drop.v1" || input.actionType === "inventory.claim-drop.v1")
+      && (input.aggregateType === "character-inventory" || input.aggregateType === "world-drop"));
   if (
     typeof input.serverId !== "string" || !uuidPattern.test(input.serverId) ||
     (input.characterId !== null && (typeof input.characterId !== "string" || !uuidPattern.test(input.characterId))) ||

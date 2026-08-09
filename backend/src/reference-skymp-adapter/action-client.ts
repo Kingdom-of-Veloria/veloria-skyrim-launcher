@@ -2,13 +2,18 @@ import {
   isBridgeObservationActionResultV1,
   isEconomyTransferAcceptedActionResultV1,
   isEconomyTransferRejectedActionResultV1,
+  isInventoryClaimDropAcceptedActionResultV1,
+  isInventoryClaimDropRejectedActionResultV1,
+  isInventoryDropAcceptedActionResultV1,
+  isInventoryDropRejectedActionResultV1,
   stableJsonBytes,
   type EconomyTransferAcceptedActionResultV1,
   type EconomyTransferRejectedActionResultV1,
   type ActionResultV1,
 } from "../bridge/protocol/action-result.js";
-import type { ActionEnvelopeV1, EconomyTransferActionEnvelopeV1 } from "../bridge/protocol/action-envelope.js";
+import type { ActionEnvelopeV1, EconomyTransferActionEnvelopeV1, InventoryClaimDropActionEnvelopeV1, InventoryDropActionEnvelopeV1 } from "../bridge/protocol/action-envelope.js";
 import { isEconomyTransferIntentV1 } from "../bridge/actions/economy-contract.js";
+import { isInventoryClaimDropIntentV1, isInventoryDropIntentV1 } from "../bridge/actions/inventory-contract.js";
 import { decodeJsonResponse, responseError, type ReferenceAdapterRandom, type ReferenceHttpSigner, type ReferenceHttpTransport } from "./http-signer.js";
 import type { RetainedAdmissionBinding } from "./admission-client.js";
 
@@ -36,6 +41,8 @@ export interface EconomyTransferCommand {
   worldInstance: string;
   amountMinor: string;
 }
+export interface InventoryDropCommand { stackId: string; worldInstance: string; quantity: string; }
+export interface InventoryClaimDropCommand { dropId: string; worldInstance: string; }
 
 export interface PreparedActionIntent<TIntent = unknown> {
   readonly handle: string;
@@ -93,10 +100,10 @@ function exactEconomyTransferCommand(value: unknown): value is EconomyTransferCo
     && isEconomyTransferIntentV1({ amountMinor: record.amountMinor });
 }
 
-function pendingActionType(exactBody: Uint8Array): "bridge.observation.v1" | "economy.transfer.v1" | undefined {
+function pendingActionType(exactBody: Uint8Array): "bridge.observation.v1" | "economy.transfer.v1" | "inventory.drop.v1" | "inventory.claim-drop.v1" | undefined {
   try {
     const parsed = JSON.parse(Buffer.from(exactBody).toString("utf8")) as { actionType?: unknown };
-    return parsed.actionType === "bridge.observation.v1" || parsed.actionType === "economy.transfer.v1"
+    return parsed.actionType === "bridge.observation.v1" || parsed.actionType === "economy.transfer.v1" || parsed.actionType === "inventory.drop.v1" || parsed.actionType === "inventory.claim-drop.v1"
       ? parsed.actionType : undefined;
   } catch {
     return undefined;
@@ -104,16 +111,34 @@ function pendingActionType(exactBody: Uint8Array): "bridge.observation.v1" | "ec
 }
 
 function validActionResponse(
-  actionType: "bridge.observation.v1" | "economy.transfer.v1" | undefined,
+  actionType: "bridge.observation.v1" | "economy.transfer.v1" | "inventory.drop.v1" | "inventory.claim-drop.v1" | undefined,
   statusCode: number,
   value: unknown,
 ): value is ActionResultV1<unknown> {
   if (statusCode === 200) {
     return (actionType === "bridge.observation.v1" && isBridgeObservationActionResultV1(value))
-      || (actionType === "economy.transfer.v1" && isEconomyTransferAcceptedActionResultV1(value));
+      || (actionType === "economy.transfer.v1" && isEconomyTransferAcceptedActionResultV1(value))
+      || (actionType === "inventory.drop.v1" && isInventoryDropAcceptedActionResultV1(value))
+      || (actionType === "inventory.claim-drop.v1" && isInventoryClaimDropAcceptedActionResultV1(value));
   }
-  return statusCode === 409 && actionType === "economy.transfer.v1"
-    && isEconomyTransferRejectedActionResultV1(value);
+  return statusCode === 409 && ((actionType === "economy.transfer.v1" && isEconomyTransferRejectedActionResultV1(value))
+    || (actionType === "inventory.drop.v1" && isInventoryDropRejectedActionResultV1(value))
+    || (actionType === "inventory.claim-drop.v1" && isInventoryClaimDropRejectedActionResultV1(value)));
+}
+
+function exactInventoryDropCommand(value: unknown): value is InventoryDropCommand {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 3 && Object.hasOwn(record, "stackId") && Object.hasOwn(record, "worldInstance") && Object.hasOwn(record, "quantity")
+    && typeof record.stackId === "string" && uuidV7Pattern.test(record.stackId) && typeof record.worldInstance === "string" && referencePattern.test(record.worldInstance)
+    && isInventoryDropIntentV1({ quantity: record.quantity });
+}
+function exactInventoryClaimDropCommand(value: unknown): value is InventoryClaimDropCommand {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 2 && Object.hasOwn(record, "dropId") && Object.hasOwn(record, "worldInstance")
+    && typeof record.dropId === "string" && uuidV7Pattern.test(record.dropId) && typeof record.worldInstance === "string" && referencePattern.test(record.worldInstance)
+    && isInventoryClaimDropIntentV1({});
 }
 
 export class ActionClient {
@@ -282,6 +307,27 @@ export class BindingScopedActionClient {
       correlationId,
       exactBody,
     });
+    return Object.freeze({ handle: idempotencyKey, bindingId: this.#bindingId });
+  }
+
+  async createInventoryDropEnvelope(command: InventoryDropCommand): Promise<PreparedActionIntent<InventoryDropCommand>> {
+    if (!exactInventoryDropCommand(command)) throw actionInvalid();
+    const prepared = this.inventoryEnvelope("inventory.drop.v1", command.worldInstance, [{ type: "entity", reference: command.stackId }], { quantity: command.quantity });
+    return await prepared as PreparedActionIntent<InventoryDropCommand>;
+  }
+
+  async createInventoryClaimDropEnvelope(command: InventoryClaimDropCommand): Promise<PreparedActionIntent<InventoryClaimDropCommand>> {
+    if (!exactInventoryClaimDropCommand(command)) throw actionInvalid();
+    return await this.inventoryEnvelope("inventory.claim-drop.v1", command.worldInstance, [{ type: "world", reference: command.dropId }], {}) as PreparedActionIntent<InventoryClaimDropCommand>;
+  }
+
+  private async inventoryEnvelope(actionType: "inventory.drop.v1" | "inventory.claim-drop.v1", worldInstance: string, targets: [{ type: "entity" | "world"; reference: string }], intent: { quantity: string } | Record<string, never>): Promise<PreparedActionIntent> {
+    const observedAt = this.#clock.now(); const idempotencyKey = this.#random.uuidV7(); const correlationId = this.#random.uuidV7();
+    if (!(observedAt instanceof Date) || Number.isNaN(observedAt.getTime()) || !uuidV7Pattern.test(idempotencyKey) || !uuidV7Pattern.test(correlationId)) throw new Error("reference_adapter_configuration_invalid");
+    const envelope: InventoryDropActionEnvelopeV1 | InventoryClaimDropActionEnvelopeV1 = actionType === "inventory.drop.v1"
+      ? { contractVersion: 1, actionVersion: 1, bindingId: this.#bindingId, idempotencyKey, correlationId, actionType, targets: targets as InventoryDropActionEnvelopeV1["targets"], observation: { actorReference: this.#actorReference, worldInstance, observedAt: observedAt.toISOString() }, intent: intent as { quantity: string } }
+      : { contractVersion: 1, actionVersion: 1, bindingId: this.#bindingId, idempotencyKey, correlationId, actionType, targets: targets as InventoryClaimDropActionEnvelopeV1["targets"], observation: { actorReference: this.#actorReference, worldInstance, observedAt: observedAt.toISOString() }, intent: {} };
+    await this.#pendingActions.save({ handle: idempotencyKey, bindingId: this.#bindingId, correlationId, exactBody: stableJsonBytes(envelope) });
     return Object.freeze({ handle: idempotencyKey, bindingId: this.#bindingId });
   }
 

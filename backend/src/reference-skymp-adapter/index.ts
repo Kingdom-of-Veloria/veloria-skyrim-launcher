@@ -10,13 +10,17 @@ import {
   type ActionResult,
   type EconomyTransferActionResult,
   type EconomyTransferCommand,
+  type InventoryClaimDropCommand,
+  type InventoryDropCommand,
   type PendingActionStore,
   type PreparedActionIntent,
 } from "./action-client.js";
 import { AdmissionClient, type AdmissionBinding, type RetainedAdmissionBinding } from "./admission-client.js";
 import {
   RetainedAuthoritativeWallet,
+  RetainedAuthoritativeInventory,
   type AuthoritativeEventHandler,
+  type AuthoritativeInventoryState,
   type AuthoritativeWalletState,
   type DurableSequenceStore,
 } from "./event-applier.js";
@@ -36,8 +40,10 @@ export interface SkyMpBridgeClient<TTransaction = unknown> {
     action: ActionIntent<TIntent> | PreparedActionIntent<TIntent>,
   ): Promise<ActionResult<TResult>>;
   economy(binding: AdmissionBinding): SkyMpEconomySession;
+  inventory(binding: AdmissionBinding): SkyMpInventorySession;
   connectEvents(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel>;
   walletState(bindingId: string): AuthoritativeWalletState | undefined;
+  inventoryState(bindingId: string): AuthoritativeInventoryState | undefined;
   close(bindingId: string): Promise<void>;
 }
 
@@ -45,6 +51,12 @@ export interface SkyMpEconomySession {
   createTransfer(command: EconomyTransferCommand): Promise<PreparedActionIntent<EconomyTransferCommand>>;
   submitTransfer(prepared: PreparedActionIntent<EconomyTransferCommand>): Promise<EconomyTransferActionResult>;
   cancelTransfer(prepared: PreparedActionIntent<EconomyTransferCommand>): Promise<void>;
+}
+export interface SkyMpInventorySession {
+  prepareDrop(command: InventoryDropCommand): Promise<PreparedActionIntent<InventoryDropCommand>>;
+  submitDrop(prepared: PreparedActionIntent<InventoryDropCommand>): Promise<ActionResult<unknown>>;
+  prepareClaimDrop(command: InventoryClaimDropCommand): Promise<PreparedActionIntent<InventoryClaimDropCommand>>;
+  submitClaimDrop(prepared: PreparedActionIntent<InventoryClaimDropCommand>): Promise<ActionResult<unknown>>;
 }
 
 export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
@@ -72,6 +84,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
   });
   const bindings = new Map<string, RetainedAdmissionBinding>();
   const wallets = new Map<string, RetainedAuthoritativeWallet>();
+  const inventories = new Map<string, RetainedAuthoritativeInventory>();
   const admission = new AdmissionClient({ signer, http: options.http, bindings });
   const actions = new ActionClient({
     signer, http: options.http, random, bindings, pendingActions: options.pendingActions,
@@ -83,6 +96,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
     channelKeys: options.channelKeys,
     durableStore: options.durableStore,
     walletForBinding: (bindingId) => wallets.get(bindingId),
+    inventoryForBinding: (bindingId) => inventories.get(bindingId),
   });
   const reconcileEconomyWallet = async (bindingId: string, result: unknown): Promise<void> => {
     if (!isEconomyTransferAcceptedActionResultV1(result)) return;
@@ -101,6 +115,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
     admit: async (ticket: string, actorRef: string) => {
       const binding = await admission.admit(ticket, actorRef);
       wallets.set(binding.bindingId, new RetainedAuthoritativeWallet(binding.character.id));
+      inventories.set(binding.bindingId, new RetainedAuthoritativeInventory(binding.character.id));
       return binding;
     },
     prepare: async <TIntent>(bindingId: string, action: ActionIntent<TIntent>) =>
@@ -135,12 +150,27 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
         cancelTransfer: async (prepared: PreparedActionIntent<EconomyTransferCommand>) => await scoped.cancel(prepared),
       });
     },
+    inventory: (binding: AdmissionBinding): SkyMpInventorySession => {
+      const retained = bindings.get(binding.bindingId);
+      if (!retained || retained.binding !== binding) throw new Error("binding_not_found");
+      const scoped = new BindingScopedActionClient({
+        signer, http: options.http, random, clock: options.clock, binding: retained,
+        pendingActions: options.pendingActions, delegate: actions,
+      });
+      return Object.freeze({
+        prepareDrop: async (command: InventoryDropCommand) => await scoped.createInventoryDropEnvelope(command),
+        submitDrop: async (prepared: PreparedActionIntent<InventoryDropCommand>) => await scoped.submit(prepared),
+        prepareClaimDrop: async (command: InventoryClaimDropCommand) => await scoped.createInventoryClaimDropEnvelope(command),
+        submitClaimDrop: async (prepared: PreparedActionIntent<InventoryClaimDropCommand>) => await scoped.submit(prepared),
+      });
+    },
     connectEvents: async (binding: AdmissionBinding, handler: AuthoritativeEventHandler) => {
       const retained = bindings.get(binding.bindingId);
       if (!retained || retained.binding !== binding || !wallets.has(binding.bindingId)) throw new Error("binding_not_found");
       return await eventClient.connect(binding, handler);
     },
     walletState: (bindingId: string) => wallets.get(bindingId)?.current(),
+    inventoryState: (bindingId: string) => inventories.get(bindingId)?.current(),
     close: async (bindingId: string) => {
       if (!bindings.has(bindingId)) throw new Error("binding_not_found");
       const response = await options.http.request(signer.sign(
@@ -150,6 +180,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
       await eventClient.closeBinding(bindingId);
       bindings.delete(bindingId);
       wallets.delete(bindingId);
+      inventories.delete(bindingId);
     },
   });
 }
@@ -167,12 +198,17 @@ export type {
   ActionResult,
   EconomyTransferActionResult,
   EconomyTransferCommand,
+  InventoryClaimDropCommand,
+  InventoryDropCommand,
   PendingActionRecord,
   PendingActionStore,
   PreparedActionIntent,
 } from "./action-client.js";
 export type {
   AuthoritativeEventHandler,
+  AuthoritativeInventoryState,
+  AuthoritativeInventoryStackState,
+  AuthoritativeWorldDropState,
   AuthoritativeWalletState,
   DurableSequenceStore,
   DurableStreamPosition,

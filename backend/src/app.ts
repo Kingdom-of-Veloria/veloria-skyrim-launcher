@@ -82,6 +82,7 @@ import {
   MySqlSnapshotRepository,
   SnapshotMacVerifier,
 } from "./bridge/events/snapshot-provider.js";
+import { MySqlInventorySnapshotMaterializer } from "./bridge/events/inventory-snapshot.js";
 import { registerBridgeOperationsRoutes, type BridgeOperations } from "./routes/internal/bridge-operations.js";
 import { FileOperatorCapabilityProvider } from "./bridge/operations/operator-capabilities.js";
 import { MySqlBridgeOperations } from "./bridge/operations/mysql-bridge-operations.js";
@@ -89,6 +90,8 @@ import { InProcessBridgeMetrics } from "./bridge/observability/metrics.js";
 import { ActionRegistry } from "./bridge/actions/action-registry.js";
 import { createNoopObservationRegistration } from "./bridge/actions/noop-observation.js";
 import { createEconomyTransferRegistration } from "./bridge/actions/economy-transfer.js";
+import { createInventoryDropRegistration } from "./bridge/actions/inventory-drop.js";
+import { createWorldDropClaimRegistration } from "./bridge/actions/world-drop-claim.js";
 import type { ChannelKeyProvider } from "./bridge/events/event-mac.js";
 
 export interface BridgeDependencies {
@@ -297,7 +300,32 @@ export function createAuthoritativeActionRegistry(dependencies: {
   return new ActionRegistry([
     createNoopObservationRegistration(dependencies),
     createEconomyTransferRegistration(dependencies),
+    createInventoryDropRegistration(dependencies),
+    createWorldDropClaimRegistration(dependencies),
   ]);
+}
+
+export function createAuthoritativeSnapshotProvider(dependencies: {
+  pool: Pool;
+  clock: BridgeClock;
+  random: Pick<BridgeRandom, "uuidV7">;
+  channelKeys: ChannelKeyProvider;
+}): AuthoritativeSnapshotProvider {
+  const repository = new MySqlSnapshotRepository(dependencies.pool, dependencies.channelKeys);
+  const materializer = new MySqlInventorySnapshotMaterializer({
+    pool: dependencies.pool,
+    repository,
+    clock: dependencies.clock,
+    random: dependencies.random,
+  });
+  return new AuthoritativeSnapshotProvider({
+    repository,
+    replay: new MySqlSnapshotReplay(dependencies.pool),
+    verifier: new SnapshotMacVerifier(dependencies.channelKeys),
+    clock: dependencies.clock,
+    random: dependencies.random,
+    materializer,
+  });
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
@@ -443,10 +471,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       replay: new ReplayService(new MySqlReplayRepository(pool), { telemetry: bridgeMetrics, environment: options.mode }),
       registry: new ActiveChannelRegistry(1),
       liveChannels,
-      snapshots: new AuthoritativeSnapshotProvider({
-        repository: new MySqlSnapshotRepository(pool, channelKeys),
-        replay: new MySqlSnapshotReplay(pool),
-        verifier: new SnapshotMacVerifier(channelKeys),
+      snapshots: createAuthoritativeSnapshotProvider({
+        pool,
+        channelKeys,
         clock: dependencies.clock,
         random: dependencies.random,
       }),

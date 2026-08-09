@@ -9,6 +9,8 @@ import {
   type AuthoritativeEventV1,
   type AuthoritativePayloadDraftV1,
   type EconomyTransferCommittedPayloadDraftV1,
+  type InventoryStackChangedPayloadDraftV1,
+  type InventoryWorldDropChangedPayloadDraftV1,
   type BridgeObservationAcceptedPayloadDraftV1,
 } from "./event-contract.js";
 import { signAuthoritativeEventV1 } from "./event-mac.js";
@@ -24,7 +26,9 @@ const inputKeys = ["correlationId", "eventType", "payload", "streamId"].sort();
 
 export type AppendAuthoritativeEventBatchDraft =
   | { streamId: string; eventType: "bridge.observation.accepted.v1"; payload: BridgeObservationAcceptedPayloadDraftV1; correlationId: string }
-  | { streamId: string; eventType: "economy.transfer.committed.v1"; payload: EconomyTransferCommittedPayloadDraftV1; correlationId: string };
+  | { streamId: string; eventType: "economy.transfer.committed.v1"; payload: EconomyTransferCommittedPayloadDraftV1; correlationId: string }
+  | { streamId: string; eventType: "inventory.stack.changed.v1"; payload: InventoryStackChangedPayloadDraftV1; correlationId: string }
+  | { streamId: string; eventType: "inventory.world-drop.changed.v1"; payload: InventoryWorldDropChangedPayloadDraftV1; correlationId: string };
 
 type Snapshot = AppendAuthoritativeEventBatchDraft;
 
@@ -44,6 +48,14 @@ function snapshotDraft(input: AppendAuthoritativeEventBatchDraft): Snapshot {
     if (eventType === "economy.transfer.committed.v1") {
       const payload = buildAuthoritativePayloadV1(eventType, input.payload, "1");
       return Object.freeze({ streamId, eventType, correlationId, payload: Object.freeze({ version: payload.version, actionType: payload.actionType, amountMinor: payload.amountMinor, balanceMinor: payload.balanceMinor, characterId: payload.characterId, direction: payload.direction, transactionId: payload.transactionId, walletVersion: payload.walletVersion }) });
+    }
+    if (eventType === "inventory.stack.changed.v1") {
+      const payload = buildAuthoritativePayloadV1(eventType, input.payload, "1");
+      return Object.freeze({ streamId, eventType, correlationId, payload: Object.freeze({ version: payload.version, actionType: payload.actionType, characterId: payload.characterId, stackId: payload.stackId, itemDefinitionId: payload.itemDefinitionId, quantity: payload.quantity, inventoryVersion: payload.inventoryVersion }) });
+    }
+    if (eventType === "inventory.world-drop.changed.v1") {
+      const payload = buildAuthoritativePayloadV1(eventType, input.payload, "1");
+      return Object.freeze({ streamId, eventType, correlationId, payload: Object.freeze({ version: payload.version, actionType: payload.actionType, characterId: payload.characterId, dropId: payload.dropId, itemDefinitionId: payload.itemDefinitionId, quantity: payload.quantity, state: payload.state, dropVersion: payload.dropVersion }) });
     }
   } catch { invalid(); }
   invalid();

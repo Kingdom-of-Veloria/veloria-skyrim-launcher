@@ -1,5 +1,6 @@
 import { Type, type Static } from "@sinclair/typebox";
 import { EconomyTransferIntentV1Schema, type EconomyTransferIntentV1 } from "../actions/economy-contract.js";
+import { InventoryClaimDropIntentV1Schema, InventoryDropIntentV1Schema, type InventoryClaimDropIntentV1, type InventoryDropIntentV1 } from "../actions/inventory-contract.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const uuidV7Pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
@@ -52,12 +53,36 @@ export const EconomyTransferActionEnvelopeV1Schema = Type.Object({
   intent: EconomyTransferIntentV1Schema,
 }, { additionalProperties: false });
 
+export const InventoryDropActionEnvelopeV1Schema = Type.Object({
+  contractVersion: Type.Literal(1), actionVersion: Type.Literal(1),
+  bindingId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  idempotencyKey: Type.String({ minLength: 36, maxLength: 36, pattern: uuidV7Pattern }),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  actionType: Type.Literal("inventory.drop.v1"),
+  targets: Type.Tuple([Type.Object({ type: Type.Literal("entity"), reference: Type.String({ minLength: 36, maxLength: 36, pattern: uuidV7Pattern }) }, { additionalProperties: false })]),
+  observation: TrustedObservationContextV1Schema, intent: InventoryDropIntentV1Schema,
+}, { additionalProperties: false });
+export const InventoryClaimDropActionEnvelopeV1Schema = Type.Object({
+  contractVersion: Type.Literal(1), actionVersion: Type.Literal(1),
+  bindingId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  idempotencyKey: Type.String({ minLength: 36, maxLength: 36, pattern: uuidV7Pattern }),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  actionType: Type.Literal("inventory.claim-drop.v1"),
+  targets: Type.Tuple([Type.Object({ type: Type.Literal("world"), reference: Type.String({ minLength: 36, maxLength: 36, pattern: uuidV7Pattern }) }, { additionalProperties: false })]),
+  observation: TrustedObservationContextV1Schema, intent: InventoryClaimDropIntentV1Schema,
+}, { additionalProperties: false });
+
 export const ActionEnvelopeV1Schema = Type.Union([
   BridgeObservationActionEnvelopeV1Schema,
   EconomyTransferActionEnvelopeV1Schema,
+  InventoryDropActionEnvelopeV1Schema,
+  InventoryClaimDropActionEnvelopeV1Schema,
 ]);
 
 export type ActionEnvelopeV1 = Static<typeof ActionEnvelopeV1Schema>;
 export type BridgeObservationIntentV1 = Static<typeof BridgeObservationIntentV1Schema>;
 export type EconomyTransferActionEnvelopeV1 = Static<typeof EconomyTransferActionEnvelopeV1Schema>;
+export type InventoryDropActionEnvelopeV1 = Static<typeof InventoryDropActionEnvelopeV1Schema>;
+export type InventoryClaimDropActionEnvelopeV1 = Static<typeof InventoryClaimDropActionEnvelopeV1Schema>;
 export type { EconomyTransferIntentV1 } from "../actions/economy-contract.js";
+export type { InventoryDropIntentV1, InventoryClaimDropIntentV1 } from "../actions/inventory-contract.js";

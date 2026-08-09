@@ -6,6 +6,14 @@ import {
   isEconomyTransferAcceptedResultV1,
   isEconomyTransferRejectedResultV1,
 } from "../actions/economy-contract.js";
+import {
+  InventoryClaimDropAcceptedResultV1Schema,
+  InventoryDropAcceptedResultV1Schema,
+  InventoryRejectedResultV1Schema,
+  isInventoryClaimDropAcceptedResultV1,
+  isInventoryDropAcceptedResultV1,
+  isInventoryRejectedResultV1,
+} from "../actions/inventory-contract.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 
@@ -55,15 +63,36 @@ export const EconomyTransferRejectedActionResultV1Schema = Type.Union([
   }, { additionalProperties: false }),
 ]);
 
+export const InventoryDropAcceptedActionResultV1Schema = Type.Object({
+  version: Type.Literal(1), code: Type.Literal("accepted"), actionType: Type.Literal("inventory.drop.v1"), actionVersion: Type.Literal(1),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }), result: InventoryDropAcceptedResultV1Schema,
+}, { additionalProperties: false });
+export const InventoryClaimDropAcceptedActionResultV1Schema = Type.Object({
+  version: Type.Literal(1), code: Type.Literal("accepted"), actionType: Type.Literal("inventory.claim-drop.v1"), actionVersion: Type.Literal(1),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }), result: InventoryClaimDropAcceptedResultV1Schema,
+}, { additionalProperties: false });
+export const InventoryDropRejectedActionResultV1Schema = Type.Union(["item_unavailable", "inventory_limit_exceeded"].map((code) => Type.Object({
+  version: Type.Literal(1), code: Type.Literal(code), actionType: Type.Literal("inventory.drop.v1"), actionVersion: Type.Literal(1),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }), result: InventoryRejectedResultV1Schema,
+}, { additionalProperties: false })));
+export const InventoryClaimDropRejectedActionResultV1Schema = Type.Union(["drop_unavailable", "inventory_limit_exceeded"].map((code) => Type.Object({
+  version: Type.Literal(1), code: Type.Literal(code), actionType: Type.Literal("inventory.claim-drop.v1"), actionVersion: Type.Literal(1),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }), result: InventoryRejectedResultV1Schema,
+}, { additionalProperties: false })));
+
 export const ActionResultV1Schema = Type.Union([
   BridgeObservationActionResultV1Schema,
   EconomyTransferAcceptedActionResultV1Schema,
   EconomyTransferRejectedActionResultV1Schema,
+  InventoryDropAcceptedActionResultV1Schema,
+  InventoryClaimDropAcceptedActionResultV1Schema,
+  InventoryDropRejectedActionResultV1Schema,
+  InventoryClaimDropRejectedActionResultV1Schema,
 ]);
 
 export type EconomyTransferAcceptedActionResultV1 = Static<typeof EconomyTransferAcceptedActionResultV1Schema>;
 export type EconomyTransferRejectedActionResultV1 = Static<typeof EconomyTransferRejectedActionResultV1Schema>;
-export type ActionResultCodeV1 = "accepted" | "insufficient_funds" | "balance_limit_exceeded";
+export type ActionResultCodeV1 = "accepted" | "insufficient_funds" | "balance_limit_exceeded" | "item_unavailable" | "drop_unavailable" | "inventory_limit_exceeded";
 
 const maximumUnsignedBigInt = 18_446_744_073_709_551_615n;
 
@@ -87,6 +116,19 @@ export function isEconomyTransferAcceptedActionResultV1(value: unknown): value i
 
 export function isEconomyTransferRejectedActionResultV1(value: unknown): value is EconomyTransferRejectedActionResultV1 {
   return Value.Check(EconomyTransferRejectedActionResultV1Schema, value) && isEconomyTransferRejectedResultV1(value.result);
+}
+
+export function isInventoryDropAcceptedActionResultV1(value: unknown): boolean {
+  return Value.Check(InventoryDropAcceptedActionResultV1Schema, value) && isInventoryDropAcceptedResultV1((value as { result: unknown }).result);
+}
+export function isInventoryClaimDropAcceptedActionResultV1(value: unknown): boolean {
+  return Value.Check(InventoryClaimDropAcceptedActionResultV1Schema, value) && isInventoryClaimDropAcceptedResultV1((value as { result: unknown }).result);
+}
+export function isInventoryDropRejectedActionResultV1(value: unknown): boolean {
+  return Value.Check(InventoryDropRejectedActionResultV1Schema, value) && isInventoryRejectedResultV1((value as { result: unknown }).result);
+}
+export function isInventoryClaimDropRejectedActionResultV1(value: unknown): boolean {
+  return Value.Check(InventoryClaimDropRejectedActionResultV1Schema, value) && isInventoryRejectedResultV1((value as { result: unknown }).result);
 }
 
 export interface ActionResultV1<TResult, TCode extends ActionResultCodeV1 = "accepted"> {
@@ -138,7 +180,16 @@ export function isCanonicalEconomyTransferActionResultV1Bytes(value: Buffer): bo
 
 export function isCanonicalActionResultV1Bytes(value: Buffer): boolean {
   return isCanonicalBridgeObservationActionResultV1Bytes(value) ||
-    isCanonicalEconomyTransferActionResultV1Bytes(value);
+    isCanonicalEconomyTransferActionResultV1Bytes(value) ||
+    isCanonicalInventoryActionResultV1Bytes(value);
+}
+
+export function isCanonicalInventoryActionResultV1Bytes(value: Buffer): boolean {
+  try {
+    const parsed = JSON.parse(value.toString("utf8")) as unknown;
+    return (isInventoryDropAcceptedActionResultV1(parsed) || isInventoryClaimDropAcceptedActionResultV1(parsed) ||
+      isInventoryDropRejectedActionResultV1(parsed) || isInventoryClaimDropRejectedActionResultV1(parsed)) && stableJsonBytes(parsed).equals(value);
+  } catch { return false; }
 }
 
 export function actionResultStatusV1Bytes(value: Buffer): 200 | 409 | null {
@@ -146,7 +197,8 @@ export function actionResultStatusV1Bytes(value: Buffer): 200 | 409 | null {
   try {
     const parsed = JSON.parse(value.toString("utf8")) as { code?: unknown };
     return parsed.code === "accepted" ? 200 :
-      parsed.code === "insufficient_funds" || parsed.code === "balance_limit_exceeded" ? 409 : null;
+      parsed.code === "insufficient_funds" || parsed.code === "balance_limit_exceeded" || parsed.code === "item_unavailable" ||
+      parsed.code === "drop_unavailable" || parsed.code === "inventory_limit_exceeded" ? 409 : null;
   } catch {
     return null;
   }

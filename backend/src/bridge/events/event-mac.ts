@@ -18,6 +18,10 @@ import {
   type BridgeObservationAcceptedEventV1,
   type EconomyTransferCommittedEventV1,
   type EconomyTransferCommittedPayloadV1,
+  type InventoryStackChangedEventV1,
+  type InventoryStackChangedPayloadV1,
+  type InventoryWorldDropChangedEventV1,
+  type InventoryWorldDropChangedPayloadV1,
 } from "./event-contract.js";
 
 const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -47,7 +51,9 @@ export interface ChannelKeyProvider {
 
 export type UnsignedAuthoritativeEventV1 =
   | Omit<BridgeObservationAcceptedEventV1, "payloadSha256" | "keyVersion" | "mac">
-  | Omit<EconomyTransferCommittedEventV1, "payloadSha256" | "keyVersion" | "mac">;
+  | Omit<EconomyTransferCommittedEventV1, "payloadSha256" | "keyVersion" | "mac">
+  | Omit<InventoryStackChangedEventV1, "payloadSha256" | "keyVersion" | "mac">
+  | Omit<InventoryWorldDropChangedEventV1, "payloadSha256" | "keyVersion" | "mac">;
 export type UnsignedAuthoritativeEventV2 = Omit<AuthoritativeEventV2, "payloadSha256" | "keyVersion" | "mac">;
 
 export interface AuthoritativeEventMacFieldsV1 {
@@ -183,7 +189,10 @@ function validDecimal(value: string): boolean {
 
 function validMacFields(input: AuthoritativeEventMacFieldsV1): boolean {
   return uuidPattern.test(input.eventId) && uuidPattern.test(input.streamId) && validDecimal(input.sequence) &&
-    input.schemaVersion === 1 && (input.eventType === "bridge.observation.accepted.v1" || input.eventType === "economy.transfer.committed.v1") &&
+    input.schemaVersion === 1 && (
+      input.eventType === "bridge.observation.accepted.v1" || input.eventType === "economy.transfer.committed.v1" ||
+      input.eventType === "inventory.stack.changed.v1" || input.eventType === "inventory.world-drop.changed.v1"
+    ) &&
     isoPattern.test(input.createdAt) && !Number.isNaN(new Date(input.createdAt).getTime()) &&
     digestPattern.test(input.payloadSha256);
 }
@@ -204,7 +213,7 @@ export function canonicalizeAuthoritativeEventV1(input: AuthoritativeEventMacFie
 
 export function payloadSha256V1(
   eventType: AuthoritativeEventTypeV1,
-  payload: BridgeObservationAcceptedPayloadV1 | EconomyTransferCommittedPayloadV1,
+  payload: BridgeObservationAcceptedPayloadV1 | EconomyTransferCommittedPayloadV1 | InventoryStackChangedPayloadV1 | InventoryWorldDropChangedPayloadV1,
 ): string {
   return createHash("sha256").update(canonicalPayloadBytesV1(eventType as never, payload as never)).digest("hex");
 }
@@ -224,13 +233,37 @@ function normalizeV1(input: UnsignedAuthoritativeEventV1): UnsignedAuthoritative
       },
     };
   }
+  if (input.eventType === "economy.transfer.committed.v1") {
+    return {
+      eventId: input.eventId, streamId: input.streamId, sequence: input.sequence, schemaVersion: input.schemaVersion,
+      eventType: input.eventType, createdAt: input.createdAt,
+      payload: {
+        version: input.payload.version, actionType: input.payload.actionType, aggregateVersion: input.payload.aggregateVersion,
+        amountMinor: input.payload.amountMinor, balanceMinor: input.payload.balanceMinor, characterId: input.payload.characterId,
+        direction: input.payload.direction, transactionId: input.payload.transactionId, walletVersion: input.payload.walletVersion,
+      },
+    };
+  }
+  if (input.eventType === "inventory.stack.changed.v1") {
+    return {
+      eventId: input.eventId, streamId: input.streamId, sequence: input.sequence, schemaVersion: input.schemaVersion,
+      eventType: input.eventType, createdAt: input.createdAt,
+      payload: {
+        version: input.payload.version, actionType: input.payload.actionType, aggregateVersion: input.payload.aggregateVersion,
+        characterId: input.payload.characterId, stackId: input.payload.stackId,
+        itemDefinitionId: input.payload.itemDefinitionId, quantity: input.payload.quantity,
+        inventoryVersion: input.payload.inventoryVersion,
+      },
+    };
+  }
   return {
     eventId: input.eventId, streamId: input.streamId, sequence: input.sequence, schemaVersion: input.schemaVersion,
     eventType: input.eventType, createdAt: input.createdAt,
     payload: {
       version: input.payload.version, actionType: input.payload.actionType, aggregateVersion: input.payload.aggregateVersion,
-      amountMinor: input.payload.amountMinor, balanceMinor: input.payload.balanceMinor, characterId: input.payload.characterId,
-      direction: input.payload.direction, transactionId: input.payload.transactionId, walletVersion: input.payload.walletVersion,
+      characterId: input.payload.characterId, dropId: input.payload.dropId,
+      itemDefinitionId: input.payload.itemDefinitionId, quantity: input.payload.quantity,
+      state: input.payload.state, dropVersion: input.payload.dropVersion,
     },
   };
 }

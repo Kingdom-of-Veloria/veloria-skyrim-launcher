@@ -58,6 +58,9 @@ class MissingDurableOutcomeError extends Error {}
 const durableStatus = {
   insufficient_funds: 409,
   balance_limit_exceeded: 409,
+  item_unavailable: 409,
+  drop_unavailable: 409,
+  inventory_limit_exceeded: 409,
 } as const;
 
 function capabilities(value: unknown): readonly string[] {
@@ -282,6 +285,7 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
         transactionNow = await this.lockAuthority(connection, input, identity, registration);
         authority = await registration.lockAuthority(connection, context, prepared);
       }
+      await this.recordBindingWorld(connection, input, identity);
       await this.storeNonce(connection, input.server, transactionNow);
       const actionRequestId = this.options.random.uuidV7();
       await createActionRequest(connection, {
@@ -559,6 +563,23 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
       id: this.options.random.uuidV7(), serverId: server.id,
       nonceDigest: server.nonceDigest, expiresAt: server.nonceExpiresAt, createdAt,
     });
+  }
+
+  private async recordBindingWorld(
+    connection: PoolConnection,
+    input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
+    identity: BindingIdentity,
+  ): Promise<void> {
+    const worldInstance = input.envelope.observation.worldInstance;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(worldInstance)) {
+      throw new SkyMpActionError("permission_denied");
+    }
+    await connection.execute(
+      `UPDATE game_connections SET world_instance = ?
+       WHERE id = ? AND server_id = ? AND account_id = ? AND character_id = ?`,
+      [worldInstance, uuidToBuffer(input.envelope.bindingId), uuidToBuffer(input.server.id),
+        uuidToBuffer(identity.accountId), uuidToBuffer(identity.characterId)],
+    );
   }
 
   private safeError(error: unknown): SkyMpActionError {

@@ -10,6 +10,7 @@ import {
   type AuthoritativeEventHandler,
   type DurableSequenceStore,
   type RetainedAuthoritativeWallet,
+  type RetainedAuthoritativeInventory,
 } from "./event-applier.js";
 import { decodeJsonResponse, responseError, type ReferenceHttpSigner, type ReferenceHttpTransport } from "./http-signer.js";
 
@@ -108,6 +109,7 @@ export class EventClient<TTransaction = unknown> {
     channelKeys: ChannelKeyProvider;
     durableStore: DurableSequenceStore<TTransaction>;
     walletForBinding?: (bindingId: string) => RetainedAuthoritativeWallet | undefined;
+    inventoryForBinding?: (bindingId: string) => RetainedAuthoritativeInventory | undefined;
   }) {}
 
   async connect(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel> {
@@ -123,6 +125,7 @@ export class EventClient<TTransaction = unknown> {
       durableStore: this.options.durableStore,
       handler,
       wallet: this.options.walletForBinding?.(binding.bindingId),
+      inventory: this.options.inventoryForBinding?.(binding.bindingId),
     });
     let connection: ReferenceEventConnection | undefined;
     let closed = false;

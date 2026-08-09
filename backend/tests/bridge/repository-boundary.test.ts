@@ -23,6 +23,54 @@ function binaryUuid(value: string): Buffer {
 }
 
 describe("SkyMP bridge repository boundary", () => {
+  it("keeps inventory persistence behind UUID and bigint domain values", async () => {
+    const modulePath = new URL("../../src/bridge/repositories/inventory.js", import.meta.url).href;
+    const inventory = await import(/* @vite-ignore */ modulePath) as Record<string, unknown>;
+    expect(Object.keys(inventory).sort()).toEqual(expect.arrayContaining([
+      "InventoryRepositoryError",
+      "discoverInventoryStack",
+      "discoverWorldDrop",
+      "lockInventoryDropAuthority",
+      "lockWorldDropClaimAuthority",
+      "persistInventoryDrop",
+      "persistWorldDropClaim",
+      "readInventorySnapshot",
+    ]));
+
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        calls.push({ sql, values });
+        return [{ affectedRows: 1 }];
+      },
+    };
+    const persistInventoryDrop = inventory.persistInventoryDrop as (connection: unknown, input: unknown) => Promise<unknown>;
+    const input = {
+      mutationId: "01987056-0000-7000-8000-000000002210",
+      actionRequestId: "01987056-0000-7000-8000-000000002211",
+      characterId: "01987056-0000-7000-8000-000000002212",
+      stackId: "01987056-0000-7000-8000-000000002213",
+      dropId: "01987056-0000-7000-8000-000000002214",
+      serverId: "01987056-0000-7000-8000-000000002215",
+      itemDefinitionId: "01987056-0000-7000-8000-000000002216",
+      worldInstance: "world-one",
+      quantity: 9_007_199_254_740_993n,
+      stackBeforeQuantity: 9_007_199_254_740_994n,
+      stackAfterQuantity: 1n,
+      inventoryBeforeVersion: 3n,
+      inventoryAfterVersion: 4n,
+      correlationId: "01987056-0000-7000-8000-000000002217",
+      createdAt: new Date("2026-08-05T00:00:00.000Z"),
+    };
+    await expect(persistInventoryDrop(connection, input)).resolves.toEqual(input);
+    expect(calls.length).toBeGreaterThan(4);
+    expect(calls.flatMap(({ values }) => values).filter(Buffer.isBuffer).length).toBeGreaterThanOrEqual(7);
+    expect(JSON.stringify(calls.map(({ values }) => values.map((value) => typeof value === "string" ? value : null))))
+      .toContain("9007199254740993");
+    expect(JSON.stringify(calls)).not.toMatch(/token|credential|hmac|nonce|actorReference|requestBody/iu);
+    expect(calls.map(({ sql }) => sql).join("\n")).not.toMatch(/BEGIN|COMMIT|ROLLBACK/iu);
+  });
+
   it("writes versioned capability metadata without any secret material", async () => {
     const calls: Array<{ sql: string; values: unknown[] }> = [];
     const connection = {

@@ -19,7 +19,7 @@ export interface ActionPreparationContext extends ActionContext {
 
 export type ActionDomainOutcome<TAccepted, TRejected> =
   | { kind: "accepted"; result: TAccepted }
-  | { kind: "rejected"; code: "insufficient_funds" | "balance_limit_exceeded"; result: TRejected };
+  | { kind: "rejected"; code: "insufficient_funds" | "balance_limit_exceeded" | "item_unavailable" | "drop_unavailable" | "inventory_limit_exceeded"; result: TRejected };
 
 export interface ActionAuditProjectionEntry {
   characterId: string | null;
@@ -142,7 +142,7 @@ export class ActionRegistry {
     }
     if (
       record.kind === "rejected" && Object.keys(record).length === 3 &&
-      (record.code === "insufficient_funds" || record.code === "balance_limit_exceeded") &&
+      (record.code === "insufficient_funds" || record.code === "balance_limit_exceeded" || record.code === "item_unavailable" || record.code === "drop_unavailable" || record.code === "inventory_limit_exceeded") &&
       action.rejectionSchema !== undefined
     ) {
       this.validateRejection(action, record.result);
@@ -177,7 +177,7 @@ export class ActionRegistry {
       this.validateResult(action, response.result);
       return;
     }
-    if (response.code === "insufficient_funds" || response.code === "balance_limit_exceeded") {
+    if (response.code === "insufficient_funds" || response.code === "balance_limit_exceeded" || response.code === "item_unavailable" || response.code === "drop_unavailable" || response.code === "inventory_limit_exceeded") {
       this.validateRejection(action, response.result);
       return;
     }
