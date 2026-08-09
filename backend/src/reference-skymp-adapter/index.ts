@@ -186,6 +186,8 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
 }
 
 export { ReferenceHttpSigner } from "./http-signer.js";
+export { WorldCellClient } from "./world-cell-client.js";
+export type { WorldCellSnapshotV1 } from "./world-cell-client.js";
 export type {
   ReferenceAdapterRandom,
   ReferenceHttpRequest,

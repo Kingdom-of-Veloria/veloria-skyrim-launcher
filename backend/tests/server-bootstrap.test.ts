@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Pool, PoolOptions } from "mysql2/promise";
 import { describe, expect, it } from "vitest";
 import { buildConfiguredAppForTest } from "../src/bootstrap.js";
-import { buildApp, createAuthoritativeActionRegistry } from "../src/app.js";
+import { buildApp, createAuthoritativeActionRegistry, createAuthoritativeWorldCellService } from "../src/app.js";
 import type { ChannelKeyProvider } from "../src/bridge/events/event-mac.js";
 import { loadConfig } from "../src/config.js";
 import { createDatabasePoolForTest, DatabaseConfigurationError } from "../src/db/pool.js";
@@ -51,6 +51,15 @@ function productionConfig() {
 }
 
 describe("production server bootstrap", () => {
+  it("constructs the dedicated authoritative world-cell service without Redis or character action dependencies", () => {
+    const pool = { execute: async () => [[], []] } as never;
+    const service = createAuthoritativeWorldCellService({ pool, random: {
+      bytes: (length: number) => Buffer.alloc(length), uuidV7: () => "019b5000-0000-7000-8000-000000000099",
+    } });
+    expect(service).toBeInstanceOf(Object);
+    expect(service).toHaveProperty("execute");
+  });
+
   it("composes observation and economy registrations with their required capabilities", () => {
     const channelKeys: ChannelKeyProvider = {
       async getChannelKeys() {

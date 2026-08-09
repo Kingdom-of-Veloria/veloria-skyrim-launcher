@@ -56,6 +56,9 @@ import { registerSkyMpAdmissionRoutes } from "./routes/internal/skymp-admission.
 import type { SkyMpActionService } from "./bridge/actions/execute-action.js";
 import { MySqlSkyMpActionService } from "./bridge/actions/execute-action.js";
 import { registerSkyMpActionRoutes } from "./routes/internal/skymp-actions.js";
+import type { SkyMpWorldCellService } from "./bridge/world-cells/world-cell-service.js";
+import { MySqlSkyMpWorldCellService } from "./bridge/world-cells/world-cell-service.js";
+import { registerSkyMpWorldCellRoutes } from "./routes/internal/skymp-world-cells.js";
 import { FileChannelKeyProvider } from "./bridge/events/event-mac.js";
 import {
   BridgeChannelCredentialService,
@@ -124,6 +127,7 @@ export interface BuildAppOptions {
   };
   skyMpAdmission?: SkyMpAdmissionService;
   skyMpActions?: SkyMpActionService;
+  skyMpWorldCells?: SkyMpWorldCellService;
   skyMpEventChannels?: Omit<BridgeEventRoutesOptions, "mode" | "clock"> & {
     issue: Pick<BridgeChannelCredentialService, "issue">;
   };
@@ -305,6 +309,13 @@ export function createAuthoritativeActionRegistry(dependencies: {
   ]);
 }
 
+export function createAuthoritativeWorldCellService(dependencies: {
+  pool: Pool;
+  random: BridgeRandom;
+}): SkyMpWorldCellService {
+  return new MySqlSkyMpWorldCellService({ pool: dependencies.pool, random: dependencies.random });
+}
+
 export function createAuthoritativeSnapshotProvider(dependencies: {
   pool: Pool;
   clock: BridgeClock;
@@ -403,6 +414,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
   let skyMpActions = options.skyMpActions;
+  let skyMpWorldCells = options.skyMpWorldCells;
   let skyMpEventChannels = options.skyMpEventChannels;
   let productionLiveChannels: LiveEventChannelRegistry | undefined;
   const productionWorkers: SupervisedWorker[] = [];
@@ -447,6 +459,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         channelKeys,
       }),
     });
+    skyMpWorldCells = createAuthoritativeWorldCellService({ pool, random: dependencies.random });
   }
   if (options.authoritativeSkyMpAuthentication) {
     const pool = options.authoritativeSkyMpAuthentication.databasePool;
@@ -728,6 +741,9 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     }
     if (skyMpActions) {
       await registerSkyMpActionRoutes(app, skyMpActions, { telemetry: bridgeMetrics, environment: options.mode });
+    }
+    if (skyMpWorldCells) {
+      await registerSkyMpWorldCellRoutes(app, skyMpWorldCells);
     }
     if (skyMpEventChannels) {
       await registerSkyMpChannelRoute(app, skyMpEventChannels.issue, options.mode);

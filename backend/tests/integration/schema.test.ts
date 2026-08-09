@@ -88,6 +88,7 @@ describe("unified account migrations", () => {
       { version: 21, name: "021_authoritative_economy.sql" },
       { version: 22, name: "022_authoritative_inventory.sql" },
       { version: 23, name: "023_connection_world_delivery.sql" },
+      { version: 24, name: "024_authoritative_world_cells.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -317,6 +318,45 @@ describe("unified account migrations", () => {
     }
   }, 180_000);
 
+  it("upgrades a populated migration-23 database without changing server authority", async () => {
+    const upgradeDatabase = await startMariaDb();
+    const sourceDirectory = fileURLToPath(new URL("../../src/db/migrations", import.meta.url));
+    const versionTwentyThreeDirectory = await mkdtemp(join(tmpdir(), "veloria-task-13-version-twenty-three-"));
+    try {
+      const migrationNames = await readdir(sourceDirectory);
+      for (let version = 1; version <= 23; version += 1) {
+        const prefix = String(version).padStart(3, "0");
+        const name = migrationNames.find((candidate) => candidate.startsWith(`${prefix}_`))!;
+        await cp(join(sourceDirectory, name), join(versionTwentyThreeDirectory, name));
+      }
+      await runMigrations(upgradeDatabase.pool, { migrationsDirectory: versionTwentyThreeDirectory });
+      const serverId = Buffer.from("01987056000070008000000000002413", "hex");
+      const at = new Date("2026-08-09T00:00:00.000Z");
+      await upgradeDatabase.pool.execute(
+        `INSERT INTO skymp_servers
+         (id, environment, status, public_name, current_key_version, next_key_version, capabilities, created_at, updated_at)
+         VALUES (?, 'test', 'active', 'migration-23-server', 'v1', NULL, ?, ?, ?)`,
+        [serverId, JSON.stringify({ version: 1, allowed: ["world-cells.lease"] }), at, at],
+      );
+
+      await runMigrations(upgradeDatabase.pool);
+
+      const [servers] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT id, public_name, current_key_version FROM skymp_servers WHERE id = ?",
+        [serverId],
+      );
+      const [ledger] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT version, name FROM schema_migrations WHERE version = 24",
+      );
+      expect(servers).toEqual([{ id: serverId, public_name: "migration-23-server", current_key_version: "v1" }]);
+      expect(ledger).toEqual([{ version: 24, name: "024_authoritative_world_cells.sql" }]);
+      await expect(upgradeDatabase.tableNames()).resolves.toEqual(expect.arrayContaining(["world_zones", "world_cell_commands"]));
+    } finally {
+      await upgradeDatabase.stop();
+      await rm(versionTwentyThreeDirectory, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   it("uses BINARY(16) for every persistent UUID and never creates characters", async () => {
     const tableNames = await database.tableNames();
     expect(tableNames).not.toContain("characters");
@@ -368,6 +408,19 @@ describe("unified account migrations", () => {
       "inventory_mutations.id", "inventory_mutations.action_request_id", "inventory_mutations.character_id",
       "inventory_mutations.item_definition_id", "inventory_mutations.drop_id", "inventory_mutations.correlation_id",
       "inventory_ledger_entries.mutation_id", "inventory_ledger_entries.aggregate_id",
+      "world_zones.id",
+      "world_cells.id", "world_cells.zone_id",
+      "world_zone_server_memberships.zone_id", "world_zone_server_memberships.server_id",
+      "world_object_definitions.id", "world_object_definitions.cell_id",
+      "world_object_allowed_states.object_definition_id",
+      "world_cell_states.cell_id",
+      "world_object_states.object_definition_id", "world_object_states.cell_id",
+      "world_cell_leases.cell_id", "world_cell_leases.zone_id", "world_cell_leases.holder_server_id", "world_cell_leases.lease_id",
+      "world_cell_commands.id", "world_cell_commands.server_id", "world_cell_commands.idempotency_key",
+      "world_cell_commands.cell_id", "world_cell_commands.correlation_id",
+      "world_object_state_changes.id", "world_object_state_changes.command_id",
+      "world_object_state_changes.cell_id", "world_object_state_changes.object_definition_id",
+      "world_object_state_changes.server_id", "world_object_state_changes.correlation_id",
     ].sort();
     const [binaryColumns] = await database.pool.query<RowDataPacket[]>(`
       SELECT table_name, column_name
@@ -452,6 +505,7 @@ describe("unified account migrations", () => {
         { version: 21, name: "021_authoritative_economy.sql", checksum_length: 32 },
         { version: 22, name: "022_authoritative_inventory.sql", checksum_length: 32 },
         { version: 23, name: "023_connection_world_delivery.sql", checksum_length: 32 },
+        { version: 24, name: "024_authoritative_world_cells.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

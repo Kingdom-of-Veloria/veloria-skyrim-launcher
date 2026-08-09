@@ -9,7 +9,7 @@ export type BridgeRepositoryErrorCode =
 export class BridgeRepositoryError extends Error {
   constructor(
     readonly code: BridgeRepositoryErrorCode,
-    readonly constraint?: "action_idempotency",
+    readonly constraint?: "action_idempotency" | "world_cell_idempotency",
   ) {
     super(code);
     this.name = "BridgeRepositoryError";
@@ -64,11 +64,13 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-function safeConstraint(error: unknown): "action_idempotency" | undefined {
+function safeConstraint(error: unknown): "action_idempotency" | "world_cell_idempotency" | undefined {
   if (typeof error !== "object" || error === null) return undefined;
   const record = error as Record<string, unknown>;
   const text = [record.sqlMessage, record.message, record.constraint].filter((value) => typeof value === "string").join(" ");
-  return text.includes("uq_action_requests_server_idempotency") ? "action_idempotency" : undefined;
+  if (text.includes("uq_action_requests_server_idempotency")) return "action_idempotency";
+  if (text.includes("uq_world_cell_commands_server_idempotency")) return "world_cell_idempotency";
+  return undefined;
 }
 
 export async function repositoryOperation<T>(operation: () => Promise<T>): Promise<T> {

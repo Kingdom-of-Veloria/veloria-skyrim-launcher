@@ -39,6 +39,125 @@ afterAll(async () => {
 });
 
 describe("SkyMP bridge schema", () => {
+  it("creates the ten normalized authoritative world-cell tables with closed invariants", async () => {
+    const tableNames = [
+      "world_zones", "world_cells", "world_zone_server_memberships", "world_object_definitions",
+      "world_object_allowed_states", "world_cell_states", "world_object_states", "world_cell_leases",
+      "world_cell_commands", "world_object_state_changes",
+    ];
+    const [tables] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, engine FROM information_schema.tables
+      WHERE table_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+      ORDER BY table_name
+    `, tableNames);
+    expect(tables.map((row) => row.table_name)).toEqual(expect.arrayContaining(tableNames));
+    expect(tables).toHaveLength(tableNames.length);
+    expect(tables.every((row) => row.engine === "InnoDB")).toBe(true);
+
+    const [columns] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, column_name, data_type, column_type, character_set_name, collation_name
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+    `, tableNames);
+    const forbidden = /json|float|double|decimal/iu;
+    expect(columns.some((row) => forbidden.test(String(row.data_type)))).toBe(false);
+    expect(columns.some((row) => /coordinate|actor|character|binding|inventory|world_drop|redis|stream/iu.test(String(row.column_name)))).toBe(false);
+    const keyColumns = columns.filter((row) => ["zone_key", "cell_key", "object_key", "state_key", "from_state_key", "to_state_key"].includes(String(row.column_name)));
+    expect(keyColumns.length).toBeGreaterThanOrEqual(7);
+    expect(keyColumns.every((row) => row.character_set_name === "ascii" && row.collation_name === "ascii_bin")).toBe(true);
+    expect(columns).toEqual(expect.arrayContaining([
+      expect.objectContaining({ table_name: "world_cell_commands", column_name: "response_body", data_type: "mediumblob" }),
+      expect.objectContaining({ table_name: "world_cell_leases", column_name: "fencing_token", column_type: "bigint(20) unsigned" }),
+      expect.objectContaining({ table_name: "world_object_states", column_name: "object_version", column_type: "bigint(20) unsigned" }),
+    ]));
+
+    const [identifierChecks] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT constraint_name FROM information_schema.table_constraints
+      WHERE constraint_schema = DATABASE() AND constraint_type = 'CHECK'
+        AND constraint_name IN (
+          'chk_world_zones_zone_key', 'chk_world_cells_cell_key', 'chk_world_object_definitions_object_key',
+          'chk_world_object_allowed_states_state_key', 'chk_world_object_states_state_key',
+          'chk_world_object_state_changes_from_state_key', 'chk_world_object_state_changes_to_state_key'
+        )
+      ORDER BY constraint_name
+    `);
+    expect(identifierChecks.map((row) => row.constraint_name)).toEqual(expect.arrayContaining([
+      "chk_world_cells_cell_key",
+      "chk_world_object_allowed_states_state_key",
+      "chk_world_object_definitions_object_key",
+      "chk_world_object_state_changes_from_state_key",
+      "chk_world_object_state_changes_to_state_key",
+      "chk_world_object_states_state_key",
+      "chk_world_zones_zone_key",
+    ]));
+    expect(identifierChecks).toHaveLength(7);
+
+    const [indexes] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, index_name, non_unique, GROUP_CONCAT(column_name ORDER BY seq_in_index) AS columns_list
+      FROM information_schema.statistics
+      WHERE table_schema = DATABASE() AND table_name IN ('world_cell_commands', 'world_object_state_changes')
+      GROUP BY table_name, index_name, non_unique
+    `);
+    expect(indexes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ table_name: "world_cell_commands", index_name: "uq_world_cell_commands_server_idempotency", non_unique: "0", columns_list: "server_id,idempotency_key" }),
+      expect.objectContaining({ table_name: "world_object_state_changes", index_name: "uq_world_object_state_changes_cell_revision", non_unique: "0", columns_list: "cell_id,cell_revision" }),
+    ]));
+
+    const [foreignKeys] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT constraint_name, delete_rule FROM information_schema.referential_constraints
+      WHERE constraint_schema = DATABASE() AND table_name IN (${tableNames.map(() => "?").join(", ")})
+    `, tableNames);
+    expect(foreignKeys.length).toBeGreaterThan(12);
+    expect(foreignKeys.every((row) => row.delete_rule === "RESTRICT")).toBe(true);
+
+    const [triggers] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT event_manipulation FROM information_schema.triggers
+      WHERE trigger_schema = DATABASE() AND event_object_table = 'world_object_state_changes'
+      ORDER BY event_manipulation
+    `);
+    expect(triggers.map((row) => row.event_manipulation)).toEqual(["DELETE", "UPDATE"]);
+  });
+
+  it("enforces the approved ASCII identifier grammar at provisioning boundaries", async () => {
+    const zoneId = binaryUuid("01987056-0000-7000-8000-000000002431");
+    const cellId = binaryUuid("01987056-0000-7000-8000-000000002432");
+    const objectId = binaryUuid("01987056-0000-7000-8000-000000002433");
+    const at = new Date("2026-08-09T00:00:00.000Z");
+    await connection.beginTransaction();
+    try {
+      await expect(connection.execute(
+        "INSERT INTO world_zones (id, zone_key, definition_version, status, created_at, updated_at) VALUES (?, '-invalid', 1, 'active', ?, ?)",
+        [zoneId, at, at],
+      )).rejects.toThrow();
+      await connection.execute(
+        "INSERT INTO world_zones (id, zone_key, definition_version, status, created_at, updated_at) VALUES (?, 'Valid.Zone:1', 1, 'active', ?, ?)",
+        [zoneId, at, at],
+      );
+      await expect(connection.execute(
+        "INSERT INTO world_cells (id, zone_id, cell_key, definition_version, status, created_at, updated_at) VALUES (?, ?, 'invalid key', 1, 'active', ?, ?)",
+        [cellId, zoneId, at, at],
+      )).rejects.toThrow();
+      await connection.execute(
+        "INSERT INTO world_cells (id, zone_id, cell_key, definition_version, status, created_at, updated_at) VALUES (?, ?, 'Valid_Cell-1', 1, 'active', ?, ?)",
+        [cellId, zoneId, at, at],
+      );
+      await expect(connection.execute(
+        "INSERT INTO world_object_definitions (id, cell_id, object_key, definition_version, status, created_at, updated_at) VALUES (?, ?, 'invalid$', 1, 'active', ?, ?)",
+        [objectId, cellId, at, at],
+      )).rejects.toThrow();
+      await connection.execute(
+        "INSERT INTO world_object_definitions (id, cell_id, object_key, definition_version, status, created_at, updated_at) VALUES (?, ?, 'Object.1', 1, 'active', ?, ?)",
+        [objectId, cellId, at, at],
+      );
+      await expect(connection.execute(
+        "INSERT INTO world_object_allowed_states (object_definition_id, state_key, created_at) VALUES (?, 'invalid/state', ?)",
+        [objectId, at],
+      )).rejects.toThrow();
+    } finally {
+      await connection.rollback();
+    }
+  });
+
   it("creates authoritative inventory and single-use world-drop persistence", async () => {
     const tableNames = [
       "item_definitions",

@@ -12,6 +12,13 @@ import {
 import { createSecurityNonce } from "../../src/bridge/repositories/nonces.js";
 import { lockEconomyTransferAuthority, persistEconomyTransfer } from "../../src/bridge/repositories/economy.js";
 import {
+  WorldCellRepositoryError,
+  createWorldCellCommand,
+  decodeWorldCellLease,
+  decodeWorldObjectState,
+  findWorldCellCommand,
+} from "../../src/bridge/repositories/world-cells.js";
+import {
   createSkyMpServer,
   findSkyMpServer,
   MySqlSkyMpServerMetadataProvider,
@@ -23,6 +30,56 @@ function binaryUuid(value: string): Buffer {
 }
 
 describe("SkyMP bridge repository boundary", () => {
+  it("strictly decodes world-cell UUID buffers and unsigned decimal versions", () => {
+    const lease = decodeWorldCellLease({
+      cell_id: binaryUuid("01987056-0000-7000-8000-000000002401"),
+      zone_id: binaryUuid("01987056-0000-7000-8000-000000002402"),
+      holder_server_id: binaryUuid("01987056-0000-7000-8000-000000002403"),
+      lease_id: binaryUuid("01987056-0000-7000-8000-000000002404"),
+      fencing_token: "9007199254740993",
+      acquired_at: new Date("2026-08-09T00:00:00.000Z"),
+      renewed_at: new Date("2026-08-09T00:00:00.000Z"),
+      expires_at: new Date("2026-08-09T00:00:30.000Z"),
+    });
+    expect(lease).toMatchObject({ fencingToken: 9_007_199_254_740_993n, leaseId: "[redacted]" });
+    expect(Object.values(lease)).not.toContain("01987056-0000-7000-8000-000000002404");
+    expect(() => decodeWorldObjectState({
+      object_definition_id: Buffer.alloc(15), cell_id: binaryUuid("01987056-0000-7000-8000-000000002401"),
+      state_key: "closed", object_version: "01", updated_at: new Date(),
+    })).toThrow("temporarily_unavailable");
+  });
+
+  it("maps only the world-cell idempotency constraint and never exposes SQL text", async () => {
+    const privateMessage = "Duplicate entry secret for uq_world_cell_commands_server_idempotency SQL INSERT private";
+    const connection = { execute: async () => { const error = new Error(privateMessage) as Error & { code: string }; error.code = "ER_DUP_ENTRY"; throw error; } };
+    const failure = await createWorldCellCommand(connection as never, {
+      id: "01987056-0000-7000-8000-000000002410", serverId: "01987056-0000-7000-8000-000000002411",
+      idempotencyKey: "01987056-0000-7000-8000-000000002412", requestDigest: Buffer.alloc(32),
+      commandType: "world-cell.acquire-lease.v1", commandVersion: 1, cellId: "01987056-0000-7000-8000-000000002413",
+      correlationId: "01987056-0000-7000-8000-000000002414", receivedAt: new Date("2026-08-09T00:00:00.000Z"),
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(WorldCellRepositoryError);
+    expect(failure).toMatchObject({ code: "conflict", constraint: "world_cell_idempotency" });
+    expect(JSON.stringify(failure)).not.toContain(privateMessage);
+  });
+
+  it("fails closed when a stored world-cell command has an unknown command type", async () => {
+    const connection = { execute: async () => [[{
+      id: binaryUuid("01987056-0000-7000-8000-000000002410"),
+      server_id: binaryUuid("01987056-0000-7000-8000-000000002411"),
+      idempotency_key: binaryUuid("01987056-0000-7000-8000-000000002412"),
+      request_digest: Buffer.alloc(32), command_type: "world-cell.unknown.v1", command_version: 1,
+      cell_id: binaryUuid("01987056-0000-7000-8000-000000002413"),
+      correlation_id: binaryUuid("01987056-0000-7000-8000-000000002414"),
+      state: "received", http_status: null, response_code: null, response_body: null, response_digest: null,
+      received_at: new Date("2026-08-09T00:00:00.000Z"), completed_at: null,
+    }]] };
+    await expect(findWorldCellCommand(connection as never, {
+      serverId: "01987056-0000-7000-8000-000000002411",
+      idempotencyKey: "01987056-0000-7000-8000-000000002412",
+    })).rejects.toMatchObject({ code: "temporarily_unavailable" });
+  });
+
   it("keeps inventory persistence behind UUID and bigint domain values", async () => {
     const modulePath = new URL("../../src/bridge/repositories/inventory.js", import.meta.url).href;
     const inventory = await import(/* @vite-ignore */ modulePath) as Record<string, unknown>;
