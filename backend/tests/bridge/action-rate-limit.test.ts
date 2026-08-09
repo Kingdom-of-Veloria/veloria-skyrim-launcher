@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ActionRateLimitError,
   ActionRateLimiter,
+  ReplayQueryRateLimiter,
   type ActionRateLimitStore,
 } from "../../src/bridge/security/action-rate-limit.js";
 import { IoredisStore } from "../../src/redis/ioredis-store.js";
@@ -73,5 +74,48 @@ describe("registry-owned SkyMP action rate limiting", () => {
     }) as never);
     await expect(unavailable.consume({ key: "scope", nowMs: 1_000, windowMs: 10_000, limit: 2, entryId: "entry" }))
       .rejects.toThrow("redis_unavailable");
+  });
+});
+
+describe("authenticated durable replay query limiting", () => {
+  it("uses an independent Redis scope and limits every database probe", async () => {
+    const store = new SyntheticSlidingWindowStore();
+    const limiter = new ReplayQueryRateLimiter(store, {
+      limit: 2,
+      windowSeconds: 10,
+      maximumEmergencyScopes: 2,
+      emergencyTtlSeconds: 30,
+    });
+
+    await expect(limiter.consume("server-one", 1_000, "fresh-nonce-one")).resolves.toEqual({ retryAfterSeconds: 0 });
+    await expect(limiter.consume("server-one", 2_000, "fresh-nonce-two")).resolves.toEqual({ retryAfterSeconds: 0 });
+    await expect(limiter.consume("server-one", 3_000, "fresh-nonce-three"))
+      .rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 8 });
+    await expect(limiter.consume("server-two", 3_000, "fresh-nonce-four")).resolves.toEqual({ retryAfterSeconds: 0 });
+
+    expect([...store.entries.keys()].sort()).toEqual([
+      "bridge:action:replay-query:server-one",
+      "bridge:action:replay-query:server-two",
+    ]);
+  });
+
+  it("uses a TTL- and capacity-bounded emergency budget without returning unavailable", async () => {
+    const store = new SyntheticSlidingWindowStore();
+    store.unavailable = true;
+    const limiter = new ReplayQueryRateLimiter(store, {
+      limit: 2,
+      windowSeconds: 10,
+      maximumEmergencyScopes: 1,
+      emergencyTtlSeconds: 30,
+    });
+
+    await expect(limiter.consume("server-one", 1_000, "fresh-nonce-one")).resolves.toEqual({ retryAfterSeconds: 0 });
+    await expect(limiter.consume("server-one", 2_000, "fresh-nonce-two")).resolves.toEqual({ retryAfterSeconds: 0 });
+    await expect(limiter.consume("server-one", 3_000, "fresh-nonce-three"))
+      .rejects.toMatchObject({ code: "rate_limited", retryAfterSeconds: 8 });
+    await expect(limiter.consume("server-two", 3_000, "fresh-nonce-four"))
+      .rejects.toMatchObject({ code: "rate_limited" });
+    await expect(limiter.consume("server-two", 31_001, "fresh-nonce-five"))
+      .resolves.toEqual({ retryAfterSeconds: 0 });
   });
 });

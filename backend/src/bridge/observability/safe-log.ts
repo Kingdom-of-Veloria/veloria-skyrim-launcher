@@ -1,9 +1,12 @@
 const environmentValues = new Set(["development", "test", "production"]);
 const statusValues = new Set(["active", "disabled", "draining"]);
 const events = new Set(["operator_action", "operator_attempt", "operator_outcome", "bridge_health"]);
-const outcomes = new Set(["accepted", "rejected", "failed", "conflict", "healthy", "unhealthy"]);
+const outcomes = new Set([
+  "accepted", "rejected", "failed", "conflict", "replay", "insufficient_funds",
+  "balance_limit_exceeded", "healthy", "unhealthy",
+]);
 const actions = new Set([
-  "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
+  "economy.transfer.v1", "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
   "bridge.quarantine.inspect.v1", "bridge.quarantine.release.v1",
   "bridge.cursor.inspect.v1", "bridge.channel.disconnect.v1",
 ]);

@@ -14,6 +14,12 @@ import { runMigrations } from "../../../src/db/migrate.js";
 import { withTransaction } from "../../../src/db/transaction.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
 import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
+import {
+  AuthoritativeSnapshotProvider,
+  MySqlSnapshotReplay,
+  MySqlSnapshotRepository,
+  SnapshotMacVerifier,
+} from "../../../src/bridge/events/snapshot-provider.js";
 
 const now = new Date("2026-08-04T12:00:00.000Z");
 const serverOne = "01989c70-0000-7000-8000-000000000001";
@@ -72,6 +78,104 @@ beforeAll(async () => {
 afterAll(async () => { await database?.stop(); });
 
 describe("durable reconnect replay", () => {
+  it("serves a covering wallet snapshot only to its active owning server and retains replay after the boundary", async () => {
+    const walletAccount = uuid();
+    const walletStream = uuid();
+    const walletBinding = uuid();
+    await database.pool.execute(
+      `INSERT INTO accounts (id, email_display, email_normalized, character_name_display, character_name_normalized,
+        password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready, whitelist_state,
+        version, auth_version, created_at, updated_at)
+       VALUES (?, ?, ?, 'Replay Wallet', 'replay wallet', '$argon2id$synthetic', ?, 'seven-edicts-v1', ?,
+         'active', 1, 'approved', 1, 1, ?, ?)`,
+      [uuidToBuffer(walletAccount), `${walletAccount}@example.test`, `${walletAccount}@example.test`, now, now, now, now],
+    );
+    await database.pool.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, 800, 4, ?, ?)",
+      [uuidToBuffer(walletAccount), now, now],
+    );
+    await database.pool.execute(
+      "INSERT INTO character_event_streams (id, character_id, stream_kind, next_sequence, created_at, updated_at) VALUES (?, ?, 'character', 1, ?, ?)",
+      [uuidToBuffer(walletStream), uuidToBuffer(walletAccount), now, now],
+    );
+    await database.pool.execute(
+      `INSERT INTO game_connections (id, server_id, account_id, character_id, game_ticket_id, actor_reference,
+        state, version, created_at, expires_at, closed_at)
+       VALUES (?, ?, ?, ?, NULL, ?, 'active', 1, ?, DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 5 MINUTE), NULL)`,
+      [uuidToBuffer(walletBinding), uuidToBuffer(serverOne), uuidToBuffer(walletAccount), uuidToBuffer(walletAccount),
+        `actor:${walletBinding}`, now],
+    );
+    const keys = { async getChannelKeys() {
+      return { current: { version: "channel-v1", secret: Buffer.alloc(32, 0x62) } };
+    } };
+    for (let index = 0; index < 2; index += 1) {
+      await withTransaction(database.pool, (connection) => appendEvent(connection, {
+        streamId: walletStream,
+        eventType: "bridge.observation.accepted.v1",
+        payload: { version: 1, actionType: "bridge.observation.v1", bindingId: walletBinding,
+          characterId: walletAccount, observationKind: "presence" },
+        correlationId: uuid(),
+      }, { clock: { now: () => new Date(now.getTime() + index * 1_000) },
+        random: { bytes: (length) => Buffer.alloc(length, 0x63), uuidV7: uuid }, channelKeys: keys }));
+    }
+    const repository = new MySqlSnapshotRepository(database.pool, keys);
+    const provider = new AuthoritativeSnapshotProvider({
+      repository,
+      replay: new MySqlSnapshotReplay(database.pool),
+      verifier: new SnapshotMacVerifier(keys),
+      clock: { now: () => new Date() },
+      random: { uuidV7: uuid },
+    });
+
+    await expect(provider.recover({ serverId: serverTwo, streamId: walletStream, expectedSequence: "1" }))
+      .rejects.toMatchObject({ code: "snapshot_denied" });
+    const offered = await provider.recover({ serverId: serverOne, streamId: walletStream, expectedSequence: "1" });
+    expect(offered).toMatchObject({
+      deliveredThroughSequence: "2",
+      snapshot: {
+        throughSequence: "2",
+        aggregateVersion: "2",
+        payload: {
+          snapshotType: "economy.wallet.snapshot.v1",
+          characterId: walletAccount,
+          balanceMinor: "800",
+          walletVersion: "4",
+          streamSequence: "2",
+        },
+      },
+    });
+    await withTransaction(database.pool, (connection) => appendEvent(connection, {
+      streamId: walletStream,
+      eventType: "bridge.observation.accepted.v1",
+      payload: { version: 1, actionType: "bridge.observation.v1", bindingId: walletBinding,
+        characterId: walletAccount, observationKind: "presence" },
+      correlationId: uuid(),
+    }, { clock: { now: () => new Date(now.getTime() + 3_000) },
+      random: { bytes: (length) => Buffer.alloc(length, 0x64), uuidV7: uuid }, channelKeys: keys }));
+    expect((await new MySqlSnapshotReplay(database.pool).loadAfterSnapshot({
+      serverId: serverOne, streamId: walletStream, afterSequence: "2", limit: 100,
+    })).map((item) => item.sequence)).toEqual(["3"]);
+    const [retained] = await database.pool.execute<RowDataPacket[]>(
+      "SELECT sequence_number FROM outbox_events WHERE stream_id = ? ORDER BY sequence_number",
+      [uuidToBuffer(walletStream)],
+    );
+    expect(retained.map((row) => String(row.sequence_number))).toEqual(["1", "2", "3"]);
+
+    await database.pool.execute(
+      "DELETE FROM bridge_snapshot_recoveries WHERE server_id = ? AND stream_id = ?",
+      [uuidToBuffer(serverOne), uuidToBuffer(walletStream)],
+    );
+    const refreshed = await provider.recover({ serverId: serverOne, streamId: walletStream, expectedSequence: "3" });
+    expect(refreshed).toMatchObject({
+      deliveredThroughSequence: "3",
+      snapshot: { throughSequence: "3", aggregateVersion: "3", payload: { streamSequence: "3" } },
+    });
+
+    await database.pool.execute("UPDATE game_connections SET expires_at = DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 SECOND) WHERE id = ?", [uuidToBuffer(walletBinding)]);
+    await expect(provider.recover({ serverId: serverOne, streamId: walletStream, expectedSequence: "1" }))
+      .rejects.toMatchObject({ code: "snapshot_denied" });
+  });
+
   it("rejects a first acknowledgement that would leap from durable cursor zero to sequence ten", async () => {
     const acknowledgements = new AcknowledgementService(new MySqlAcknowledgementRepository(database.pool));
     await expect(acknowledgements.acknowledge({

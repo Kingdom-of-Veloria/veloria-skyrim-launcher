@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import type { RowDataPacket } from "mysql2/promise";
+import { Redis } from "ioredis";
+import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ActionRegistry, type RegisteredAction } from "../../../src/bridge/actions/action-registry.js";
+import { createEconomyTransferRegistration } from "../../../src/bridge/actions/economy-transfer.js";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
 import { createNoopObservationRegistration, type BridgeObservationResultV1 } from "../../../src/bridge/actions/noop-observation.js";
-import type { ActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
+import type { ActionEnvelopeV1, EconomyTransferActionEnvelopeV1 } from "../../../src/bridge/protocol/action-envelope.js";
 import type { AuthenticatedSkyMpServer } from "../../../src/bridge/security/hmac.js";
 import type { ActionRateLimitStore } from "../../../src/bridge/security/action-rate-limit.js";
 import { runMigrations } from "../../../src/db/migrate.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
 import type { RedisStore } from "../../../src/redis/redis-store.js";
+import { IoredisStore } from "../../../src/redis/ioredis-store.js";
 import type { ChannelKeyProvider } from "../../../src/bridge/events/event-mac.js";
 import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
 
@@ -97,17 +101,53 @@ function envelope(bindingId: string, actorReference: string, idempotencyKey = uu
   };
 }
 
-function authenticated(body: ActionEnvelopeV1, nonce: string): AuthenticatedSkyMpServer {
+function economyEnvelope(
+  bindingId: string,
+  sourceActorReference: string,
+  targetActorReference: string,
+  idempotencyKey = uuid(),
+): EconomyTransferActionEnvelopeV1 {
+  return {
+    contractVersion: 1,
+    actionVersion: 1,
+    bindingId,
+    idempotencyKey,
+    correlationId: uuid(),
+    actionType: "economy.transfer.v1",
+    targets: [{ type: "actor", reference: targetActorReference }],
+    observation: { actorReference: sourceActorReference, worldInstance: "world:synthetic", observedAt: now.toISOString() },
+    intent: { amountMinor: "1" },
+  };
+}
+
+function authenticatedRaw(body: ActionEnvelopeV1, rawBody: Buffer, nonce: string): AuthenticatedSkyMpServer {
   const server = {
     id: serverId, environment: "test", publicName: "Synthetic", capabilities: ["actions"], keyVersion: "v1",
   } as AuthenticatedSkyMpServer;
   Object.defineProperties(server, {
-    requestDigest: { value: createHash("sha256").update(JSON.stringify(body)).digest() },
+    requestDigest: { value: createHash("sha256").update(rawBody).digest() },
     requestTimestamp: { value: now },
     nonceDigest: { value: createHash("sha256").update(nonce).digest() },
     nonceExpiresAt: { value: new Date("2026-08-04T12:02:00.000Z") },
   });
   return Object.freeze(server);
+}
+
+function authenticated(
+  body: ActionEnvelopeV1,
+  nonce: string,
+  serverCapabilities: readonly string[] = ["actions"],
+): AuthenticatedSkyMpServer {
+  const server = authenticatedRaw(body, Buffer.from(JSON.stringify(body)), nonce) as AuthenticatedSkyMpServer;
+  if (serverCapabilities.length === 1 && serverCapabilities[0] === "actions") return server;
+  const changed = { ...server, capabilities: [...serverCapabilities] } as AuthenticatedSkyMpServer;
+  Object.defineProperties(changed, {
+    requestDigest: { value: server.requestDigest },
+    requestTimestamp: { value: server.requestTimestamp },
+    nonceDigest: { value: server.nonceDigest },
+    nonceExpiresAt: { value: server.nonceExpiresAt },
+  });
+  return Object.freeze(changed);
 }
 
 function authenticatedWithDigest(body: ActionEnvelopeV1, nonce: string, digestSuffix: string): AuthenticatedSkyMpServer {
@@ -122,12 +162,18 @@ function authenticatedWithDigest(body: ActionEnvelopeV1, nonce: string, digestSu
   return Object.freeze(changed);
 }
 
-function service(redis = new HintRedis(), registry?: ActionRegistry) {
+function service(
+  redis = new HintRedis(),
+  registry?: ActionRegistry,
+  rateLimitStore: ActionRateLimitStore = distinctIntentRateStore,
+  replayQueryLimit?: number,
+) {
   return new MySqlSkyMpActionService({
-    pool: database.pool, redis, rateLimitStore: distinctIntentRateStore,
+    pool: database.pool, redis, rateLimitStore,
     clock: { now: () => new Date(now) }, random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
     channelKeys,
     registry,
+    replayQueryLimit,
   });
 }
 
@@ -141,7 +187,11 @@ function registryReturning(transform: (valid: BridgeObservationResultV1) => unkn
     type: registration.type,
     version: registration.version,
     async execute(...args: Parameters<typeof registration.handler.execute>) {
-      return transform(await registration.handler.execute(...args));
+      const value = await registration.handler.execute(...args);
+      if ("kind" in value) {
+        return value.kind === "accepted" ? { kind: "accepted" as const, result: transform(value.result) } : value;
+      }
+      return transform(value);
     },
   };
   return new ActionRegistry([{ ...registration, handler } as RegisteredAction]);
@@ -212,14 +262,179 @@ describe("MariaDB SkyMP action idempotency", () => {
       "SELECT outcome, before_version, after_version FROM gameplay_audit WHERE character_id = ? ORDER BY created_at, outcome",
       [uuidToBuffer(binding.accountId)],
     );
-    expect(audits.map((audit) => audit.outcome).sort()).toEqual(["accepted", "rejected"]);
-    expect(audits.find((audit) => audit.outcome === "rejected")).toMatchObject({ before_version: null, after_version: null });
+    expect(audits.map((audit) => audit.outcome)).toEqual(["accepted", "rejected"]);
   });
 
-  it("counts same-key/different-digest collisions as distinct limited intents", async () => {
+  it("writes a sanitized observation rejection audit for an exact-body digest conflict", async () => {
     const binding = await createBinding();
     const request = envelope(binding.bindingId, binding.actorReference);
+    const compact = Buffer.from(JSON.stringify(request));
+    const pretty = Buffer.from(JSON.stringify(request, null, 2));
     const executor = service();
+
+    await executor.execute({ envelope: request, server: authenticatedRaw(request, compact, "task5-audit-first-nonce-00001") });
+    await expect(executor.execute({
+      envelope: request,
+      server: authenticatedRaw(request, pretty, "task5-audit-conflict-nonce-01"),
+    })).rejects.toMatchObject({ code: "conflict" });
+
+    const [audits] = await database.pool.query<RowDataPacket[]>(
+      `SELECT action_type, aggregate_type, aggregate_id, before_version, after_version, outcome
+       FROM gameplay_audit
+       WHERE correlation_id = ? AND outcome = 'rejected'`,
+      [uuidToBuffer(request.correlationId)],
+    );
+    expect(audits).toEqual([{
+      action_type: "bridge.observation.v1",
+      aggregate_type: "bridge-observation",
+      aggregate_id: binding.accountId,
+      before_version: null,
+      after_version: null,
+      outcome: "rejected",
+    }]);
+    expect(JSON.stringify(audits)).not.toContain(request.idempotencyKey);
+    expect(JSON.stringify(audits)).not.toContain(createHash("sha256").update(pretty).digest("hex"));
+    expect(JSON.stringify(audits)).not.toContain(pretty.toString("utf8"));
+  });
+
+  it("binds an idempotency key to the exact authenticated raw bytes", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const compact = Buffer.from(JSON.stringify(request));
+    const pretty = Buffer.from(JSON.stringify(request, null, 2));
+    const executor = service();
+
+    await executor.execute({ envelope: request, server: authenticatedRaw(request, compact, "task5-raw-first-nonce-000001") });
+    await expect(executor.execute({
+      envelope: request,
+      server: authenticatedRaw(request, pretty, "task5-raw-second-nonce-00001"),
+    })).rejects.toMatchObject({ code: "conflict" });
+    expect(await counts(binding.accountId)).toEqual({ actions: 1, audits: 2, events: 1, nextSequence: "2" });
+  });
+
+  it("replays a durable outcome before entering the mutation limiter", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    let mutationCalls = 0;
+    const mutationStore: ActionRateLimitStore = {
+      async consume(input) {
+        if (input.key.includes(":replay-query:")) return { allowed: true, retryAfterSeconds: 0 };
+        mutationCalls += 1;
+        if (mutationCalls > 1) throw new Error("synthetic_mutation_limiter_unavailable");
+        return { allowed: true, retryAfterSeconds: 0 };
+      },
+    };
+    const executor = service(new HintRedis(), undefined, mutationStore);
+
+    const first = await executor.execute({ envelope: request, server: authenticated(request, "task5-mutation-first-nonce-001") });
+    const replay = await executor.execute({ envelope: request, server: authenticated(request, "task5-mutation-replay-nonce-01") });
+
+    expect(replay).toMatchObject({ replayed: true });
+    expect(replay.body.equals(first.body)).toBe(true);
+    expect(mutationCalls).toBe(1);
+  });
+
+  it("recovers a winner's durable replay after the loser misses then loses a real-Redis limiter race", async () => {
+    const binding = await createBinding();
+    const target = await createBinding();
+    const request = economyEnvelope(binding.bindingId, binding.actorReference, target.actorReference);
+    let redisContainer: StartedTestContainer | undefined;
+    let redisClient: Redis | undefined;
+    let releaseLoser: (() => void) | undefined;
+    try {
+      await database.pool.execute(
+        "UPDATE skymp_servers SET capabilities = '{\"version\":1,\"allowed\":[\"actions\",\"economy.transfer\"]}' WHERE id = ?",
+        [uuidToBuffer(serverId)],
+      );
+      await database.pool.execute(
+        `INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at)
+         VALUES (?, 500, 1, ?, ?), (?, 0, 1, ?, ?)`,
+        [uuidToBuffer(binding.accountId), now, now, uuidToBuffer(target.accountId), now, now],
+      );
+      redisContainer = await new GenericContainer("redis:7.4-alpine")
+        .withExposedPorts(6379)
+        .withWaitStrategy(Wait.forLogMessage(/Ready to accept connections/u))
+        .start();
+      const redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getMappedPort(6379)}`;
+      redisClient = new Redis(redisUrl, { enableOfflineQueue: false, lazyConnect: true, maxRetriesPerRequest: 1 });
+      redisClient.on("error", () => {});
+      await redisClient.connect();
+      const realRedis = new IoredisStore(redisUrl, () => redisClient!);
+      let firstMutationLimit = true;
+      let unavailableMutationLimitCalls = 0;
+      let enteredLoserMutationLimit!: () => void;
+      const loserAtMutationLimit = new Promise<void>((resolve) => { enteredLoserMutationLimit = resolve; });
+      const delayedRateStore: ActionRateLimitStore = {
+        async consume(input) {
+          if (input.key.includes(":replay-query:")) return await realRedis.consume(input);
+          if (firstMutationLimit) {
+            firstMutationLimit = false;
+            enteredLoserMutationLimit();
+            await new Promise<void>((resolve) => { releaseLoser = resolve; });
+          }
+          try {
+            return await realRedis.consume(input);
+          } catch (error) {
+            unavailableMutationLimitCalls += 1;
+            throw error;
+          }
+        },
+      };
+      const executor = service(realRedis, new ActionRegistry([createEconomyTransferRegistration({
+        pool: database.pool,
+        clock: { now: () => new Date(now) },
+        random: { bytes: (length) => Buffer.alloc(length, 0x55), uuidV7: uuid },
+        channelKeys,
+      })]), delayedRateStore);
+      const loser = executor.execute({
+        envelope: request,
+        server: authenticated(request, "task5-loser-race-nonce-000001", ["actions", "economy.transfer"]),
+      });
+      await loserAtMutationLimit;
+      expect(await counts(binding.accountId)).toEqual({ actions: 0, audits: 0, events: 0, nextSequence: "1" });
+
+      const winner = await executor.execute({
+        envelope: request,
+        server: authenticated(request, "task5-winner-race-nonce-0001", ["actions", "economy.transfer"]),
+      });
+      expect(winner.replayed).toBe(false);
+      await redisContainer.stop();
+      redisClient.disconnect(false);
+      releaseLoser();
+
+      await expect(loser).resolves.toMatchObject({ replayed: true, statusCode: 200 });
+      const replay = await loser;
+      expect(replay.body.equals(winner.body)).toBe(true);
+      expect(unavailableMutationLimitCalls).toBe(1);
+      expect(await counts(binding.accountId)).toEqual({ actions: 1, audits: 1, events: 1, nextSequence: "2" });
+    } finally {
+      releaseLoser?.();
+      redisClient?.disconnect(false);
+      await redisContainer?.stop().catch(() => {});
+      await database.pool.execute(
+        "UPDATE skymp_servers SET capabilities = '{\"version\":1,\"allowed\":[\"actions\"]}' WHERE id = ?",
+        [uuidToBuffer(serverId)],
+      );
+    }
+  }, 180_000);
+
+  it("bounds same-key/different-digest database probes with the replay-query budget", async () => {
+    const binding = await createBinding();
+    const request = envelope(binding.bindingId, binding.actorReference);
+    const isolatedEntries = new Map<string, Map<string, number>>();
+    const isolatedRateStore: ActionRateLimitStore = {
+      async consume(input) {
+        const retained = new Map(
+          [...(isolatedEntries.get(input.key) ?? new Map())].filter(([, at]) => at > input.nowMs - input.windowMs),
+        );
+        if (retained.has(input.entryId)) return { allowed: true, retryAfterSeconds: 0 };
+        if (retained.size >= input.limit) return { allowed: false, retryAfterSeconds: 60 };
+        retained.set(input.entryId, input.nowMs);
+        isolatedEntries.set(input.key, retained);
+        return { allowed: true, retryAfterSeconds: 0 };
+      },
+    };
+    const executor = service(new HintRedis(), undefined, isolatedRateStore, 20);
     await executor.execute({ envelope: request, server: authenticated(request, "task5-limit-first-nonce-0001") });
     for (let index = 1; index < 20; index += 1) {
       await expect(executor.execute({

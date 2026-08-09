@@ -3,8 +3,10 @@ import type { FastifyInstance } from "fastify";
 import type { SkyMpActionService } from "../../bridge/actions/execute-action.js";
 import { ActionEnvelopeV1Schema } from "../../bridge/protocol/action-envelope.js";
 import {
+  actionResultStatusV1Bytes,
   BridgeObservationActionResultV1Schema,
-  isCanonicalBridgeObservationActionResultV1Bytes,
+  EconomyTransferAcceptedActionResultV1Schema,
+  EconomyTransferRejectedActionResultV1Schema,
 } from "../../bridge/protocol/action-result.js";
 import type { BridgeTelemetry } from "../../bridge/observability/metrics.js";
 
@@ -40,11 +42,11 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
         schema: {
           body: ActionEnvelopeV1Schema,
           response: {
-            200: BridgeObservationActionResultV1Schema,
+            200: Type.Union([BridgeObservationActionResultV1Schema, EconomyTransferAcceptedActionResultV1Schema]),
             400: Type.Union([errorSchema("request_invalid"), errorSchema("invalid_body"), errorSchema("invalid_action")]),
             401: errorSchema("skymp_auth_failed"),
             403: errorSchema("permission_denied"),
-            409: errorSchema("conflict"),
+            409: Type.Union([errorSchema("conflict"), EconomyTransferRejectedActionResultV1Schema]),
             413: errorSchema("request_too_large"),
             415: errorSchema("unsupported_media_type"),
             429: errorSchema("rate_limited"),
@@ -54,21 +56,24 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
       },
       async (request, reply) => {
         const started = instrumentation?.now?.() ?? performance.now();
+        const actionType = request.body.actionType;
         const server = request.skyMpServer;
         if (!server) return reply.code(401).send({ code: "skymp_auth_failed" });
         try {
           const outcome = await service.execute({ envelope: request.body, server });
-          if (!isCanonicalBridgeObservationActionResultV1Bytes(outcome.body)) {
+          const durableResponseStatus = actionResultStatusV1Bytes(outcome.body);
+          const statusCode = outcome.statusCode ?? durableResponseStatus;
+          if (durableResponseStatus === null || statusCode !== durableResponseStatus) {
             throw new Error("action_result_invalid");
           }
-          return reply.code(200).type("application/json; charset=utf-8").send(outcome.body);
+          return reply.code(statusCode).type("application/json; charset=utf-8").send(outcome.body);
         } catch (error) {
           const code = property(error, "code");
           if (code === "request_invalid" || code === "invalid_action") return reply.code(400).send({ code });
           if (code === "permission_denied") return reply.code(403).send({ code });
           if (code === "conflict") {
             instrumentation?.telemetry.observe("idempotency_conflict_total", 1, {
-              actionType: "bridge.observation.v1", outcomeCode: "conflict", environment: instrumentation.environment,
+              actionType, outcomeCode: "conflict", environment: instrumentation.environment,
             });
             return reply.code(409).send({ code });
           }
@@ -82,7 +87,7 @@ export async function registerSkyMpActionRoutes(app: FastifyInstance, service: S
           return reply.code(503).send({ code: "temporarily_unavailable" });
         } finally {
           instrumentation?.telemetry.observe("action_latency_ms", Math.max(0, (instrumentation.now?.() ?? performance.now()) - started), {
-            actionType: "bridge.observation.v1", environment: instrumentation.environment,
+            actionType, environment: instrumentation.environment,
           });
         }
       },

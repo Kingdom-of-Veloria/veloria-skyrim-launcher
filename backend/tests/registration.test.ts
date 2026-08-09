@@ -166,6 +166,8 @@ describe("POST /auth/register", () => {
       createdAt: now,
     });
     expect(repository.verifications).toHaveLength(1);
+    // The HTTP contract only observes the queued verification; the real repository
+    // integration test verifies account, wallet, verification, and outbox atomicity.
     expect(repository.verifications[0]?.tokenDigest).toHaveLength(32);
     expect(mailer.sent).toHaveLength(0);
     const queuedMail = decryptVerificationMail(repository.accounts[0]!.outbox, keys.outboxEncryptionKey);

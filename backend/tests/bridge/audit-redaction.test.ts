@@ -27,6 +27,20 @@ function validInput(): GameplayAuditInput {
   };
 }
 
+function validEconomyInput(outcomeCode: "accepted" | "rejected" = "accepted"): GameplayAuditInput {
+  return {
+    serverId,
+    characterId,
+    actionType: "economy.transfer.v1",
+    aggregateType: "character-wallet",
+    aggregateId: characterId,
+    beforeVersion: outcomeCode === "accepted" ? 7n : null,
+    afterVersion: outcomeCode === "accepted" ? 8n : null,
+    outcomeCode,
+    correlationId,
+  };
+}
+
 function compileFixture(name: string) {
   const tsc = fileURLToPath(new URL("../../node_modules/typescript/lib/tsc.js", import.meta.url));
   const fixture = fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url));
@@ -84,10 +98,18 @@ describe("allow-listed gameplay audit", () => {
     ]);
   });
 
+  it.each(["accepted", "rejected"] as const)("allows the registered economy wallet %s projection without balances or actor references", async (outcomeCode) => {
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const connection = { execute: async (sql: string, values: unknown[]) => { calls.push({ sql, values }); return [{ affectedRows: 1 }]; } };
+    await expect(writeGameplayAudit(connection as never, validEconomyInput(outcomeCode), { id: auditId, createdAt }))
+      .resolves.toMatchObject({ actionType: "economy.transfer.v1", aggregateType: "character-wallet", outcomeCode });
+    expect(JSON.stringify(calls)).not.toMatch(/actor|idempotency|balance_minor/iu);
+  });
+
   it.each([
     "request", "response", "error", "headers", "account", "intent", "payload", "ticket",
     "password", "cookie", "authorization", "hmac", "databaseUrl", "redisUrl", "email", "ip",
-    "nonce", "idempotencyDigest", "inventory",
+    "nonce", "idempotencyDigest", "idempotencyKey", "actorReference", "balanceMinor", "inventory",
   ])("rejects the forbidden runtime field %s before SQL", async (forbiddenField) => {
     let sqlCalled = false;
     const connection = { execute: async () => { sqlCalled = true; return [{ affectedRows: 1 }]; } };

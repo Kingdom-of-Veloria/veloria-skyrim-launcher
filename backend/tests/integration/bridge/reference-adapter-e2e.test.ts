@@ -4,7 +4,7 @@ import { Redis } from "ioredis";
 import { GenericContainer, type StartedTestContainer, Wait } from "testcontainers";
 import { v7 as uuidV7 } from "uuid";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildApp } from "../../../src/app.js";
+import { buildApp, createAuthoritativeActionRegistry } from "../../../src/app.js";
 import { MySqlSkyMpActionService } from "../../../src/bridge/actions/execute-action.js";
 import { appendEvent } from "../../../src/bridge/events/append-event.js";
 import { AcknowledgementService, MySqlAcknowledgementRepository } from "../../../src/bridge/events/acknowledge.js";
@@ -20,7 +20,9 @@ import { withTransaction } from "../../../src/db/transaction.js";
 import { uuidToBuffer } from "../../../src/db/uuid.js";
 import {
   createReferenceSkyMpAdapter,
+  ReferenceHttpSigner,
   type DurableSequenceStore,
+  type DurableStreamPosition,
   type PendingActionRecord,
   type PendingActionStore,
   type ReferenceEventConnection,
@@ -35,6 +37,9 @@ import { startMariaDb, type TestMariaDb } from "../../helpers/mariadb.js";
 const now = new Date();
 const serverId = "01989ca0-0000-7000-8000-000000000001";
 const accountId = "01989ca0-0000-7000-8000-000000000101";
+const targetAccountId = "01989ca0-0000-7000-8000-000000000102";
+const targetBindingId = "01989ca0-0000-7000-8000-000000000103";
+const targetStreamId = "01989ca0-0000-7000-8000-000000000104";
 const ticketId = "01989ca0-0000-7000-8000-000000000201";
 const requestSecret = Buffer.alloc(32, 0x71);
 const ticketDigestKey = Buffer.alloc(32, 0x72);
@@ -112,20 +117,26 @@ class ReplayBackedEventTransport implements ReferenceEventTransport {
 class MySqlAdapterSequenceStore implements DurableSequenceStore<PoolConnection> {
   constructor(private readonly pool: Pool) {}
 
-  async load(streamId: string): Promise<string | undefined> {
+  async load(streamId: string): Promise<DurableStreamPosition | undefined> {
     const [rows] = await this.pool.execute<RowDataPacket[]>(
-      "SELECT last_sequence FROM reference_adapter_cursors WHERE stream_id = ?",
+      "SELECT last_sequence, last_identity_sha256 FROM reference_adapter_cursors WHERE stream_id = ?",
       [uuidToBuffer(streamId)],
     );
-    return rows[0] ? String(rows[0].last_sequence) : undefined;
+    const row = rows[0];
+    return row ? {
+      sequence: String(row.last_sequence),
+      ...(row.last_identity_sha256
+        ? { identitySha256: Buffer.from(row.last_identity_sha256 as Uint8Array).toString("hex") }
+        : {}),
+    } : undefined;
   }
 
   async transact<TResult>(
     streamId: string,
     operation: (
       transaction: PoolConnection,
-      currentSequence: string,
-    ) => Promise<{ result: TResult; appliedSequence?: string }>,
+      currentPosition: DurableStreamPosition,
+    ) => Promise<{ result: TResult; appliedPosition?: DurableStreamPosition }>,
   ): Promise<TResult> {
     const connection = await this.pool.getConnection();
     try {
@@ -135,14 +146,20 @@ class MySqlAdapterSequenceStore implements DurableSequenceStore<PoolConnection> 
         [uuidToBuffer(streamId)],
       );
       const [rows] = await connection.execute<RowDataPacket[]>(
-        "SELECT last_sequence FROM reference_adapter_cursors WHERE stream_id = ? FOR UPDATE",
+        "SELECT last_sequence, last_identity_sha256 FROM reference_adapter_cursors WHERE stream_id = ? FOR UPDATE",
         [uuidToBuffer(streamId)],
       );
-      const outcome = await operation(connection, String(rows[0]!.last_sequence));
-      if (outcome.appliedSequence !== undefined) {
+      const row = rows[0]!;
+      const outcome = await operation(connection, {
+        sequence: String(row.last_sequence),
+        ...(row.last_identity_sha256
+          ? { identitySha256: Buffer.from(row.last_identity_sha256 as Uint8Array).toString("hex") }
+          : {}),
+      });
+      if (outcome.appliedPosition !== undefined) {
         await connection.execute(
-          "UPDATE reference_adapter_cursors SET last_sequence = ? WHERE stream_id = ?",
-          [outcome.appliedSequence, uuidToBuffer(streamId)],
+          "UPDATE reference_adapter_cursors SET last_sequence = ?, last_identity_sha256 = UNHEX(?) WHERE stream_id = ?",
+          [outcome.appliedPosition.sequence, outcome.appliedPosition.identitySha256, uuidToBuffer(streamId)],
         );
       }
       await connection.commit();
@@ -210,7 +227,7 @@ async function seedAuthority(): Promise<void> {
        id, environment, status, public_name, current_key_version, next_key_version,
        capabilities, created_at, updated_at
      ) VALUES (?, 'test', 'active', 'Task Nine Synthetic', 'v1', NULL,
-       '{"version":1,"allowed":["admission","actions","events"]}', ?, ?)`,
+       '{"version":1,"allowed":["admission","actions","economy.transfer","events"]}', ?, ?)`,
     [uuidToBuffer(serverId), now, now],
   );
   await database.pool.execute(
@@ -230,6 +247,34 @@ async function seedAuthority(): Promise<void> {
        '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
     [uuidToBuffer(accountId), now, now, now, now],
   );
+  await database.pool.execute(
+    `INSERT INTO accounts (
+       id, email_display, email_normalized, character_name_display, character_name_normalized,
+       password_hash, email_verified_at, terms_version, terms_accepted_at, state, game_ready,
+       whitelist_state, version, auth_version, created_at, updated_at
+     ) VALUES (?, 'task9-target@example.test', 'task9-target@example.test', 'Task Nine Target', 'task nine target',
+       '$argon2id$synthetic', ?, 'seven-edicts-v1', ?, 'active', 1, 'approved', 1, 1, ?, ?)`,
+    [uuidToBuffer(targetAccountId), now, now, now, now],
+  );
+  await database.pool.execute(
+    `INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at)
+     VALUES (?, 500, 1, ?, ?), (?, 0, 1, ?, ?)`,
+    [uuidToBuffer(accountId), now, now, uuidToBuffer(targetAccountId), now, now],
+  );
+  await database.pool.execute(
+    `INSERT INTO character_event_streams
+       (id, character_id, stream_kind, next_sequence, created_at, updated_at)
+     VALUES (?, ?, 'character', 1, ?, ?)`,
+    [uuidToBuffer(targetStreamId), uuidToBuffer(targetAccountId), now, now],
+  );
+  await database.pool.execute(
+    `INSERT INTO game_connections (
+       id, server_id, account_id, character_id, game_ticket_id, actor_reference,
+       state, version, created_at, expires_at, closed_at
+     ) VALUES (?, ?, ?, ?, NULL, 'actor:task-nine-target', 'active', 1, ?, ?, NULL)`,
+    [uuidToBuffer(targetBindingId), uuidToBuffer(serverId), uuidToBuffer(targetAccountId),
+      uuidToBuffer(targetAccountId), now, new Date(now.getTime() + 50_000)],
+  );
   const ticketDigest = createHmac("sha256", ticketDigestKey)
     .update("veloria:game-ticket:v1\0", "utf8").update(ticket, "utf8").digest();
   await database.pool.execute(
@@ -242,7 +287,8 @@ async function seedAuthority(): Promise<void> {
   await database.pool.execute(
     `CREATE TABLE reference_adapter_cursors (
        stream_id BINARY(16) NOT NULL PRIMARY KEY,
-       last_sequence BIGINT UNSIGNED NOT NULL
+       last_sequence BIGINT UNSIGNED NOT NULL,
+       last_identity_sha256 BINARY(32) NULL
      )`,
   );
   await database.pool.execute(
@@ -298,6 +344,7 @@ describe("reference adapter against disposable authority services", () => {
       repository: new MySqlChannelCredentialRepository(database.pool), servers, clock, random,
     });
     const replay = new ReplayService(new MySqlReplayRepository(database.pool));
+    const registry = createAuthoritativeActionRegistry({ pool: database.pool, clock, random, channelKeys });
     const actionService = new MySqlSkyMpActionService({
       pool: database.pool,
       redis,
@@ -305,6 +352,7 @@ describe("reference adapter against disposable authority services", () => {
       clock,
       random,
       channelKeys,
+      registry,
     });
     const app = await buildApp({
       mode: "test",
@@ -331,6 +379,7 @@ describe("reference adapter against disposable authority services", () => {
         connection, serverId, parsed.streamId as string, BigInt(parsed.sequence as string), now,
       ));
     });
+    const pendingActions = new MySqlPendingActionStore(database.pool);
     const adapter = createReferenceSkyMpAdapter<PoolConnection>({
       serverId,
       keyVersion: "v1",
@@ -339,7 +388,7 @@ describe("reference adapter against disposable authority services", () => {
       http,
       events,
       durableStore: new MySqlAdapterSequenceStore(database.pool),
-      pendingActions: new MySqlPendingActionStore(database.pool),
+      pendingActions,
       clock,
       random: { nonce: () => randomBytes(24).toString("base64url"), uuidV7 },
     });
@@ -399,7 +448,8 @@ describe("reference adapter against disposable authority services", () => {
       await events.deliver(2, authoritative[0]!);
 
       const [state] = await database.pool.execute<RowDataPacket[]>(
-        `SELECT aggregate.mutations, adapter_cursor.last_sequence, ticket.consumed_at,
+        `SELECT aggregate.mutations, adapter_cursor.last_sequence,
+           LOWER(HEX(adapter_cursor.last_identity_sha256)) AS last_identity_sha256, ticket.consumed_at,
            binding.state AS binding_state,
            (SELECT COUNT(*) FROM action_requests) AS actions,
            (SELECT COUNT(*) FROM outbox_events) AS events,
@@ -414,6 +464,7 @@ describe("reference adapter against disposable authority services", () => {
       expect(state[0]).toMatchObject({
         mutations: "1",
         last_sequence: "1",
+        last_identity_sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
         consumed_at: now,
         binding_state: "active",
         actions: "1",
@@ -456,13 +507,105 @@ describe("reference adapter against disposable authority services", () => {
         { type: "replay_request", version: 1, streamId: binding.eventStreamId, expectedSequence: "102" },
       ]);
       const [pagedState] = await database.pool.execute<RowDataPacket[]>(
-        `SELECT aggregate.mutations, adapter_cursor.last_sequence
+        `SELECT aggregate.mutations, adapter_cursor.last_sequence,
+           LOWER(HEX(adapter_cursor.last_identity_sha256)) AS last_identity_sha256
          FROM reference_adapter_aggregate aggregate
          JOIN reference_adapter_cursors adapter_cursor ON adapter_cursor.stream_id = ?
          WHERE aggregate.character_id = ?`,
         [uuidToBuffer(binding.eventStreamId), uuidToBuffer(accountId)],
       );
-      expect(pagedState).toEqual([{ mutations: "105", last_sequence: "105" }]);
+      expect(pagedState).toEqual([{
+        mutations: "105",
+        last_sequence: "105",
+        last_identity_sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      }]);
+
+      const economy = adapter.economy(binding);
+      expect(() => adapter.economy({ ...binding })).toThrow("binding_not_found");
+      const economyPrepared = await economy.createTransfer({
+        targetActorReference: "actor:task-nine-target",
+        worldInstance: "world:task-nine",
+        amountMinor: "100",
+      });
+      const economyResult = await economy.submitTransfer(economyPrepared);
+      expect(economyResult).toMatchObject({
+        code: "accepted",
+        actionType: "economy.transfer.v1",
+        result: { amountMinor: "100", balanceMinor: "400", walletVersion: "2" },
+      });
+      expect(adapter.walletState(binding.bindingId)).toEqual({
+        characterId: accountId, balanceMinor: "400", walletVersion: "2",
+      });
+      const economyEnvelope = JSON.parse(http.actionBodies.at(-1)!.toString("utf8")) as Record<string, unknown>;
+      expect(economyEnvelope).toMatchObject({
+        bindingId: binding.bindingId,
+        actionType: "economy.transfer.v1",
+        targets: [{ type: "actor", reference: "actor:task-nine-target" }],
+        observation: {
+          actorReference: "actor:task-nine",
+          worldInstance: "world:task-nine",
+          observedAt: now.toISOString(),
+        },
+        intent: { amountMinor: "100" },
+      });
+      for (const forbidden of ["sourceCharacterId", "targetCharacterId", "balanceMinor"]) {
+        expect(JSON.stringify(economyEnvelope)).not.toContain(forbidden);
+      }
+      await expect(economy.createTransfer({
+        targetActorReference: "actor:task-nine-target",
+        worldInstance: "world:task-nine",
+        amountMinor: "1",
+        sourceCharacterId: accountId,
+      } as unknown as { targetActorReference: string; worldInstance: string; amountMinor: string }))
+        .rejects.toThrow("action_invalid");
+
+      const insufficient = await economy.submitTransfer(await economy.createTransfer({
+        targetActorReference: "actor:task-nine-target",
+        worldInstance: "world:task-nine",
+        amountMinor: "401",
+      }));
+      expect(insufficient.code).toBe("insufficient_funds");
+      if (insufficient.code !== "insufficient_funds") throw new Error("economy_rejection_expected");
+      const insufficientAmount: string = insufficient.result.amountMinor;
+      expect(insufficientAmount).toBe("401");
+      // @ts-expect-error Durable economy rejections never disclose a balance.
+      void insufficient.result.balanceMinor;
+
+      await database.pool.execute(
+        "UPDATE character_wallets SET balance_minor = 9223372036854775807 WHERE character_id = ?",
+        [uuidToBuffer(targetAccountId)],
+      );
+      const limitExceeded = await economy.submitTransfer(await economy.createTransfer({
+        targetActorReference: "actor:task-nine-target",
+        worldInstance: "world:task-nine",
+        amountMinor: "1",
+      }));
+      expect(limitExceeded.code).toBe("balance_limit_exceeded");
+      if (limitExceeded.code !== "balance_limit_exceeded") throw new Error("economy_rejection_expected");
+      const limitedAmount: string = limitExceeded.result.amountMinor;
+      expect(limitedAmount).toBe("1");
+      // @ts-expect-error Durable economy rejections never disclose a wallet version.
+      void limitExceeded.result.walletVersion;
+      const [economyState] = await database.pool.execute<RowDataPacket[]>(
+        `SELECT
+           (SELECT balance_minor FROM character_wallets WHERE character_id = ?) AS source_balance,
+           (SELECT balance_minor FROM character_wallets WHERE character_id = ?) AS target_balance,
+           (SELECT COUNT(*) FROM economy_transactions) AS transfers,
+           (SELECT COUNT(*) FROM economy_ledger_entries) AS ledger_entries`,
+        [uuidToBuffer(accountId), uuidToBuffer(targetAccountId)],
+      );
+      expect(economyState).toEqual([{
+        source_balance: "400", target_balance: "9223372036854775807", transfers: "1", ledger_entries: "2",
+      }]);
+
+      const [sourceEconomyEvent] = await replay.loadPage({
+        serverId, streamId: binding.eventStreamId, expectedSequence: "106", limit: 100,
+      });
+      expect(sourceEconomyEvent?.eventType).toBe("economy.transfer.committed.v1");
+      await events.deliver(2, sourceEconomyEvent!);
+      expect(adapter.walletState(binding.bindingId)).toEqual({
+        characterId: accountId, balanceMinor: "400", walletVersion: "2",
+      });
 
       await adapter.close(binding.bindingId);
       const [closed] = await database.pool.execute<RowDataPacket[]>(

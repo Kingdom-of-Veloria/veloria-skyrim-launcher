@@ -46,10 +46,13 @@ function unsignedVersion(value: unknown): value is bigint | null {
 }
 
 function validate(input: GameplayAuditInput, trusted: TrustedGameplayAuditFields): void {
+  const registeredAggregate =
+    (input.actionType === "bridge.observation.v1" && input.aggregateType === "bridge-observation") ||
+    (input.actionType === "economy.transfer.v1" && input.aggregateType === "character-wallet");
   if (
     typeof input.serverId !== "string" || !uuidPattern.test(input.serverId) ||
     (input.characterId !== null && (typeof input.characterId !== "string" || !uuidPattern.test(input.characterId))) ||
-    input.actionType !== "bridge.observation.v1" || input.aggregateType !== "bridge-observation" ||
+    !registeredAggregate ||
     typeof input.aggregateId !== "string" || !uuidPattern.test(input.aggregateId) ||
     !unsignedVersion(input.beforeVersion) || !unsignedVersion(input.afterVersion) ||
     !["accepted", "rejected", "failed"].includes(input.outcomeCode) ||

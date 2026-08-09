@@ -3,7 +3,8 @@ import { fileURLToPath } from "node:url";
 import type { Pool, PoolOptions } from "mysql2/promise";
 import { describe, expect, it } from "vitest";
 import { buildConfiguredAppForTest } from "../src/bootstrap.js";
-import { buildApp } from "../src/app.js";
+import { buildApp, createAuthoritativeActionRegistry } from "../src/app.js";
+import type { ChannelKeyProvider } from "../src/bridge/events/event-mac.js";
 import { loadConfig } from "../src/config.js";
 import { createDatabasePoolForTest, DatabaseConfigurationError } from "../src/db/pool.js";
 
@@ -50,6 +51,67 @@ function productionConfig() {
 }
 
 describe("production server bootstrap", () => {
+  it("composes observation and economy registrations with their required capabilities", () => {
+    const channelKeys: ChannelKeyProvider = {
+      async getChannelKeys() {
+        return { current: { version: "channel-v1", secret: Buffer.alloc(32, 0x51) } };
+      },
+    };
+    const registry = createAuthoritativeActionRegistry({
+      pool: { execute: async () => [[], []] },
+      clock: { now: () => new Date("2026-08-05T12:00:00.000Z") },
+      random: {
+        bytes: (length: number) => Buffer.alloc(length, 0x52),
+        uuidV7: () => "01989c50-0000-7000-8000-000000000501",
+      },
+      channelKeys,
+    });
+
+    expect(registry.resolve("bridge.observation.v1", 1).requiredCapabilities).toEqual(["actions"]);
+    expect(registry.resolve("economy.transfer.v1", 1).requiredCapabilities)
+      .toEqual(["actions", "economy.transfer"]);
+  });
+
+  it("keeps economy actions behind the signed internal route with no public transfer route", async () => {
+    const app = await buildApp({
+      mode: "test",
+      skyMpAuthentication: {
+        serverKeys: { async getServerKeys() { throw new Error("unsigned_request_reached_key_lookup"); } },
+        servers: { async findServerById() { throw new Error("unsigned_request_reached_server_lookup"); } },
+      },
+      skyMpActions: { async execute() { throw new Error("unsigned_request_reached_semantics"); } },
+    });
+    const envelope = {
+      contractVersion: 1,
+      actionVersion: 1,
+      bindingId: "01989c50-0000-7000-8000-000000000101",
+      idempotencyKey: "01989c50-0000-7000-8000-000000000102",
+      correlationId: "01989c50-0000-7000-8000-000000000103",
+      actionType: "economy.transfer.v1",
+      targets: [{ type: "actor", reference: "actor:target" }],
+      observation: {
+        actorReference: "actor:source",
+        worldInstance: "world:veloria",
+        observedAt: "2026-08-05T12:00:00.000Z",
+      },
+      intent: { amountMinor: "100" },
+    };
+    try {
+      const unsigned = await app.inject({
+        method: "POST", url: "/internal/skymp/v1/actions", payload: envelope,
+      });
+      expect(unsigned.statusCode).toBe(401);
+      expect(unsigned.json()).toEqual({ code: "skymp_auth_failed" });
+
+      const publicRequest = await app.inject({
+        method: "POST", url: "/api/v1/economy/transfer", payload: envelope,
+      });
+      expect(publicRequest.statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("binds all account dependencies and exposes every Task 4 through Task 6 route without production contact", async () => {
     const config = productionConfig();
     const pool = { end: async () => {} } as Pool;

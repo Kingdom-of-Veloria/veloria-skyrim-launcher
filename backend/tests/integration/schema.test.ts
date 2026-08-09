@@ -50,6 +50,9 @@ describe("unified account migrations", () => {
       "email_changes",
       "password_recovery_requests",
       "password_recovery_queue_guard",
+      "character_wallets",
+      "economy_transactions",
+      "economy_ledger_entries",
     ]));
 
     const [migrations] = await database.pool.query<RowDataPacket[]>(
@@ -76,6 +79,7 @@ describe("unified account migrations", () => {
       { version: 18, name: "018_bridge_event_recovery.sql" },
       { version: 19, name: "019_snapshot_recovery_sessions.sql" },
       { version: 20, name: "020_bridge_operator_audit.sql" },
+      { version: 21, name: "021_authoritative_economy.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -344,6 +348,10 @@ describe("unified account migrations", () => {
       "bridge_stream_recovery.correlation_id",
       "security_nonces.id", "security_nonces.server_id",
       "gameplay_audit.id", "gameplay_audit.server_id", "gameplay_audit.account_id", "gameplay_audit.character_id", "gameplay_audit.correlation_id",
+      "character_wallets.character_id",
+      "economy_transactions.id", "economy_transactions.action_request_id",
+      "economy_transactions.source_character_id", "economy_transactions.target_character_id", "economy_transactions.correlation_id",
+      "economy_ledger_entries.transaction_id", "economy_ledger_entries.character_id",
     ].sort();
     const [binaryColumns] = await database.pool.query<RowDataPacket[]>(`
       SELECT table_name, column_name
@@ -425,9 +433,50 @@ describe("unified account migrations", () => {
         { version: 18, name: "018_bridge_event_recovery.sql", checksum_length: 32 },
         { version: 19, name: "019_snapshot_recovery_sessions.sql", checksum_length: 32 },
         { version: 20, name: "020_bridge_operator_audit.sql", checksum_length: 32 },
+        { version: 21, name: "021_authoritative_economy.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();
+    }
+  }, 180_000);
+
+  it("backfills exactly one zero-balance wallet for every account that predates migration 021", async () => {
+    const upgradeDatabase = await startMariaDb();
+    const sourceDirectory = fileURLToPath(new URL("../../src/db/migrations", import.meta.url));
+    const versionTwentyDirectory = await mkdtemp(join(tmpdir(), "veloria-economy-version-twenty-"));
+    try {
+      const migrationNames = await readdir(sourceDirectory);
+      for (let version = 1; version <= 20; version += 1) {
+        const prefix = String(version).padStart(3, "0");
+        const name = migrationNames.find((candidate) => candidate.startsWith(`${prefix}_`))!;
+        await cp(join(sourceDirectory, name), join(versionTwentyDirectory, name));
+      }
+      await runMigrations(upgradeDatabase.pool, { migrationsDirectory: versionTwentyDirectory });
+      const firstAccountId = Buffer.from("01987056000070008000000000002101", "hex");
+      const secondAccountId = Buffer.from("01987056000070008000000000002102", "hex");
+      const at = new Date("2026-08-05T00:00:00.000Z");
+      for (const [id, suffix] of [[firstAccountId, "one"], [secondAccountId, "two"]] as const) {
+        await upgradeDatabase.pool.execute(
+          `INSERT INTO accounts (
+            id, email_display, email_normalized, character_name_display, character_name_normalized,
+            password_hash, terms_version, terms_accepted_at, state, game_ready, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, '$argon2id$synthetic', 'seven-edicts-v1', ?, 'active', 1, ?, ?)`,
+          [id, `${suffix}@wallet.example.test`, Buffer.from(`${suffix}@wallet.example.test`), `${suffix} wallet`, Buffer.from(`${suffix} wallet`), at, at, at],
+        );
+      }
+
+      await runMigrations(upgradeDatabase.pool);
+
+      const [wallets] = await upgradeDatabase.pool.query<RowDataPacket[]>(
+        "SELECT character_id, balance_minor, version FROM character_wallets ORDER BY character_id",
+      );
+      expect(wallets).toEqual([
+        { character_id: firstAccountId, balance_minor: "0", version: "1" },
+        { character_id: secondAccountId, balance_minor: "0", version: "1" },
+      ]);
+    } finally {
+      await upgradeDatabase.stop();
+      await rm(versionTwentyDirectory, { recursive: true, force: true });
     }
   }, 180_000);
 

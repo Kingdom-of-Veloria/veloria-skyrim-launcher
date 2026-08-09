@@ -5,7 +5,12 @@ import type { ChannelKeyProvider } from "../bridge/events/event-mac.js";
 import type { SnapshotEnvelopeV1 } from "../bridge/events/snapshot-provider.js";
 import { stableJsonBytes } from "../bridge/protocol/action-result.js";
 import type { AdmissionBinding } from "./admission-client.js";
-import { EventApplier, type AuthoritativeEventHandler, type DurableSequenceStore } from "./event-applier.js";
+import {
+  EventApplier,
+  type AuthoritativeEventHandler,
+  type DurableSequenceStore,
+  type RetainedAuthoritativeWallet,
+} from "./event-applier.js";
 import { decodeJsonResponse, responseError, type ReferenceHttpSigner, type ReferenceHttpTransport } from "./http-signer.js";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -102,6 +107,7 @@ export class EventClient<TTransaction = unknown> {
     events: ReferenceEventTransport;
     channelKeys: ChannelKeyProvider;
     durableStore: DurableSequenceStore<TTransaction>;
+    walletForBinding?: (bindingId: string) => RetainedAuthoritativeWallet | undefined;
   }) {}
 
   async connect(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel> {
@@ -116,6 +122,7 @@ export class EventClient<TTransaction = unknown> {
       channelKeys: this.options.channelKeys,
       durableStore: this.options.durableStore,
       handler,
+      wallet: this.options.walletForBinding?.(binding.bindingId),
     });
     let connection: ReferenceEventConnection | undefined;
     let closed = false;
@@ -217,7 +224,7 @@ export class EventClient<TTransaction = unknown> {
     connection: ReferenceEventConnection,
   ): Promise<SocketReplayState | undefined> {
     for (let pageNumber = 0; pageNumber < maximumRecoveryPages; pageNumber += 1) {
-      const before = (await this.options.durableStore.load(binding.eventStreamId)) ?? "0";
+      const before = (await this.options.durableStore.load(binding.eventStreamId))?.sequence ?? "0";
       const expectedSequence = (sequence(before) + 1n).toString();
       const target = `/internal/skymp/v1/events?streamId=${binding.eventStreamId}&expectedSequence=${expectedSequence}&limit=${replayPageLimit}`;
       const response = await this.options.http.request(this.options.signer.sign("GET", target, Buffer.alloc(0)));
@@ -249,7 +256,7 @@ export class EventClient<TTransaction = unknown> {
         const result = await applier.applyEvent(event);
         if (result.outcome === "gap") throw new Error("snapshot_invalid");
       }
-      const durable = (await this.options.durableStore.load(binding.eventStreamId)) ?? "0";
+      const durable = (await this.options.durableStore.load(binding.eventStreamId))?.sequence ?? "0";
       if (durable !== page.deliveredThroughSequence || sequence(durable) <= sequence(before)) {
         throw new Error("snapshot_invalid");
       }

@@ -5,7 +5,7 @@ import { buildApp } from "../../src/app.js";
 import type { SkyMpActionService } from "../../src/bridge/actions/execute-action.js";
 import type { SkyMpServerMetadata } from "../../src/bridge/security/hmac.js";
 import { ActionEnvelopeV1Schema } from "../../src/bridge/protocol/action-envelope.js";
-import { BridgeObservationActionResultV1Schema, stableJsonBytes } from "../../src/bridge/protocol/action-result.js";
+import { ActionResultV1Schema, BridgeObservationActionResultV1Schema, stableJsonBytes } from "../../src/bridge/protocol/action-result.js";
 
 const validEnvelope = {
   contractVersion: 1,
@@ -75,6 +75,10 @@ describe("SkyMP action v1 contract", () => {
       result: { observed: true, aggregateVersion: "1", unexpected: true },
     })).toBe(false);
     expect(Value.Check(BridgeObservationActionResultV1Schema, { version: 1 })).toBe(false);
+    expect(Value.Check(ActionResultV1Schema, {
+      version: 1, code: "accepted", actionType: "economy.transfer.v1", actionVersion: 1,
+      correlationId: validEnvelope.correlationId, result: {},
+    })).toBe(false);
   });
 
   it("authenticates exact bytes before schema semantics and returns no-store bytes without cookies", async () => {

@@ -2,15 +2,24 @@ import { randomBytes } from "node:crypto";
 import { v7 as uuidV7 } from "uuid";
 import type { ChannelKeyProvider } from "../bridge/events/event-mac.js";
 import { stableJsonBytes } from "../bridge/protocol/action-result.js";
+import { isEconomyTransferAcceptedActionResultV1 } from "../bridge/protocol/action-result.js";
 import {
   ActionClient,
+  BindingScopedActionClient,
   type ActionIntent,
   type ActionResult,
+  type EconomyTransferActionResult,
+  type EconomyTransferCommand,
   type PendingActionStore,
   type PreparedActionIntent,
 } from "./action-client.js";
 import { AdmissionClient, type AdmissionBinding, type RetainedAdmissionBinding } from "./admission-client.js";
-import type { AuthoritativeEventHandler, DurableSequenceStore } from "./event-applier.js";
+import {
+  RetainedAuthoritativeWallet,
+  type AuthoritativeEventHandler,
+  type AuthoritativeWalletState,
+  type DurableSequenceStore,
+} from "./event-applier.js";
 import { EventClient, type EventChannel, type ReferenceEventTransport } from "./event-client.js";
 import {
   ReferenceHttpSigner,
@@ -26,8 +35,16 @@ export interface SkyMpBridgeClient<TTransaction = unknown> {
     bindingId: string,
     action: ActionIntent<TIntent> | PreparedActionIntent<TIntent>,
   ): Promise<ActionResult<TResult>>;
+  economy(binding: AdmissionBinding): SkyMpEconomySession;
   connectEvents(binding: AdmissionBinding, handler: AuthoritativeEventHandler<TTransaction>): Promise<EventChannel>;
+  walletState(bindingId: string): AuthoritativeWalletState | undefined;
   close(bindingId: string): Promise<void>;
+}
+
+export interface SkyMpEconomySession {
+  createTransfer(command: EconomyTransferCommand): Promise<PreparedActionIntent<EconomyTransferCommand>>;
+  submitTransfer(prepared: PreparedActionIntent<EconomyTransferCommand>): Promise<EconomyTransferActionResult>;
+  cancelTransfer(prepared: PreparedActionIntent<EconomyTransferCommand>): Promise<void>;
 }
 
 export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
@@ -54,6 +71,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
     random,
   });
   const bindings = new Map<string, RetainedAdmissionBinding>();
+  const wallets = new Map<string, RetainedAuthoritativeWallet>();
   const admission = new AdmissionClient({ signer, http: options.http, bindings });
   const actions = new ActionClient({
     signer, http: options.http, random, bindings, pendingActions: options.pendingActions,
@@ -64,19 +82,65 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
     events: options.events,
     channelKeys: options.channelKeys,
     durableStore: options.durableStore,
+    walletForBinding: (bindingId) => wallets.get(bindingId),
   });
+  const reconcileEconomyWallet = async (bindingId: string, result: unknown): Promise<void> => {
+    if (!isEconomyTransferAcceptedActionResultV1(result)) return;
+    const wallet = wallets.get(bindingId);
+    if (!wallet) throw new Error("binding_not_found");
+    try {
+      await wallet.reconcile({
+        characterId: wallet.characterId,
+        balanceMinor: result.result.balanceMinor,
+        walletVersion: result.result.walletVersion,
+      });
+    } catch { throw new Error("authoritative_wallet_invalid"); }
+  };
 
   return Object.freeze({
-    admit: async (ticket: string, actorRef: string) => await admission.admit(ticket, actorRef),
+    admit: async (ticket: string, actorRef: string) => {
+      const binding = await admission.admit(ticket, actorRef);
+      wallets.set(binding.bindingId, new RetainedAuthoritativeWallet(binding.character.id));
+      return binding;
+    },
     prepare: async <TIntent>(bindingId: string, action: ActionIntent<TIntent>) =>
       await actions.prepare(bindingId, action),
-    submit: async <TIntent, TResult>(bindingId: string, action: ActionIntent<TIntent>) =>
-      await actions.submit<TIntent, TResult>(bindingId, action),
+    submit: async <TIntent, TResult>(
+      bindingId: string,
+      action: ActionIntent<TIntent> | PreparedActionIntent<TIntent>,
+    ) => {
+      const result = await actions.submit<TIntent, TResult>(bindingId, action);
+      await reconcileEconomyWallet(bindingId, result);
+      return result;
+    },
+    economy: (binding: AdmissionBinding): SkyMpEconomySession => {
+      const retained = bindings.get(binding.bindingId);
+      if (!retained || retained.binding !== binding || !wallets.has(binding.bindingId)) throw new Error("binding_not_found");
+      const scoped = new BindingScopedActionClient({
+        signer,
+        http: options.http,
+        random,
+        clock: options.clock,
+        binding: retained,
+        pendingActions: options.pendingActions,
+        delegate: actions,
+      });
+      return Object.freeze({
+        createTransfer: async (command: EconomyTransferCommand) => await scoped.createEconomyTransferEnvelope(command),
+        submitTransfer: async (prepared: PreparedActionIntent<EconomyTransferCommand>) => {
+          const result = await scoped.submitEconomyTransfer(prepared);
+          await reconcileEconomyWallet(binding.bindingId, result);
+          return result;
+        },
+        cancelTransfer: async (prepared: PreparedActionIntent<EconomyTransferCommand>) => await scoped.cancel(prepared),
+      });
+    },
     connectEvents: async (binding: AdmissionBinding, handler: AuthoritativeEventHandler) => {
       const retained = bindings.get(binding.bindingId);
-      if (!retained || retained.binding !== binding) throw new Error("binding_not_found");
+      if (!retained || retained.binding !== binding || !wallets.has(binding.bindingId)) throw new Error("binding_not_found");
       return await eventClient.connect(binding, handler);
     },
+    walletState: (bindingId: string) => wallets.get(bindingId)?.current(),
     close: async (bindingId: string) => {
       if (!bindings.has(bindingId)) throw new Error("binding_not_found");
       const response = await options.http.request(signer.sign(
@@ -85,6 +149,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
       if (response.statusCode !== 200) throw responseError(response);
       await eventClient.closeBinding(bindingId);
       bindings.delete(bindingId);
+      wallets.delete(bindingId);
     },
   });
 }
@@ -100,9 +165,16 @@ export type { AdmissionBinding } from "./admission-client.js";
 export type {
   ActionIntent,
   ActionResult,
+  EconomyTransferActionResult,
+  EconomyTransferCommand,
   PendingActionRecord,
   PendingActionStore,
   PreparedActionIntent,
 } from "./action-client.js";
-export type { AuthoritativeEventHandler, DurableSequenceStore } from "./event-applier.js";
+export type {
+  AuthoritativeEventHandler,
+  AuthoritativeWalletState,
+  DurableSequenceStore,
+  DurableStreamPosition,
+} from "./event-applier.js";
 export type { EventChannel, ReferenceEventConnection, ReferenceEventTransport } from "./event-client.js";

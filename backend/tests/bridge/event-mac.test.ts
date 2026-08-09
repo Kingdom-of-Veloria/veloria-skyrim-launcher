@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,19 @@ import {
   type ChannelKeyProvider,
   type ChannelKeys,
 } from "../../src/bridge/events/event-mac.js";
+
+const economyFixture = JSON.parse(readFileSync(new URL("../fixtures/economy-event-hmac-v1.json", import.meta.url), "utf8")) as {
+  createdAt: string;
+  events: Array<{
+    direction: "debit" | "credit";
+    eventId: string;
+    streamId: string;
+    sequence: string;
+    payload: Record<string, unknown>;
+    payloadSha256: string;
+    mac: string;
+  }>;
+};
 
 const eventId = "01989c50-0000-7000-8000-000000000203";
 const streamId = "01989c50-0000-7000-8000-000000000204";
@@ -83,6 +97,23 @@ afterEach(async () => {
 });
 
 describe("canonical authoritative event v1", () => {
+  it.each(economyFixture.events)("matches the $direction economy transfer golden digest and MAC", async (vector) => {
+    const unsignedEvent = {
+      eventId: vector.eventId,
+      streamId: vector.streamId,
+      sequence: vector.sequence,
+      schemaVersion: 1 as const,
+      eventType: "economy.transfer.committed.v1" as const,
+      createdAt: economyFixture.createdAt,
+      payload: vector.payload,
+    };
+    expect(payloadSha256V1(unsignedEvent.eventType, unsignedEvent.payload as never)).toBe(vector.payloadSha256);
+    const event = await signAuthoritativeEventV1(unsignedEvent as never, provider({ current }));
+    expect(event.payloadSha256).toBe(vector.payloadSha256);
+    expect(event.mac).toBe(vector.mac);
+    await expect(verifyAuthoritativeEventV1(event, provider({ current }))).resolves.toBe(true);
+  });
+
   it("uses closed canonical payload bytes and the fixed digest vector", () => {
     expect(canonicalPayloadBytesV1("bridge.observation.accepted.v1", payload).toString("utf8"))
       .toBe(expectedPayload);

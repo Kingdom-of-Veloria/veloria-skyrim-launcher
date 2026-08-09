@@ -15,6 +15,9 @@ import {
   type AuthoritativeEventV1,
   type BridgeObservationAcceptedPayloadV2,
   type BridgeObservationAcceptedPayloadV1,
+  type BridgeObservationAcceptedEventV1,
+  type EconomyTransferCommittedEventV1,
+  type EconomyTransferCommittedPayloadV1,
 } from "./event-contract.js";
 
 const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -42,7 +45,9 @@ export interface ChannelKeyProvider {
   getChannelKeys(): Promise<ChannelKeys>;
 }
 
-export type UnsignedAuthoritativeEventV1 = Omit<AuthoritativeEventV1, "payloadSha256" | "keyVersion" | "mac">;
+export type UnsignedAuthoritativeEventV1 =
+  | Omit<BridgeObservationAcceptedEventV1, "payloadSha256" | "keyVersion" | "mac">
+  | Omit<EconomyTransferCommittedEventV1, "payloadSha256" | "keyVersion" | "mac">;
 export type UnsignedAuthoritativeEventV2 = Omit<AuthoritativeEventV2, "payloadSha256" | "keyVersion" | "mac">;
 
 export interface AuthoritativeEventMacFieldsV1 {
@@ -178,7 +183,7 @@ function validDecimal(value: string): boolean {
 
 function validMacFields(input: AuthoritativeEventMacFieldsV1): boolean {
   return uuidPattern.test(input.eventId) && uuidPattern.test(input.streamId) && validDecimal(input.sequence) &&
-    input.schemaVersion === 1 && input.eventType === "bridge.observation.accepted.v1" &&
+    input.schemaVersion === 1 && (input.eventType === "bridge.observation.accepted.v1" || input.eventType === "economy.transfer.committed.v1") &&
     isoPattern.test(input.createdAt) && !Number.isNaN(new Date(input.createdAt).getTime()) &&
     digestPattern.test(input.payloadSha256);
 }
@@ -199,13 +204,35 @@ export function canonicalizeAuthoritativeEventV1(input: AuthoritativeEventMacFie
 
 export function payloadSha256V1(
   eventType: AuthoritativeEventTypeV1,
-  payload: BridgeObservationAcceptedPayloadV1,
+  payload: BridgeObservationAcceptedPayloadV1 | EconomyTransferCommittedPayloadV1,
 ): string {
-  return createHash("sha256").update(canonicalPayloadBytesV1(eventType, payload)).digest("hex");
+  return createHash("sha256").update(canonicalPayloadBytesV1(eventType as never, payload as never)).digest("hex");
 }
 
 function macFor(input: AuthoritativeEventMacFieldsV1, secret: Uint8Array): string {
   return createHmac("sha256", secret).update(canonicalizeAuthoritativeEventV1(input), "utf8").digest("base64url");
+}
+
+function normalizeV1(input: UnsignedAuthoritativeEventV1): UnsignedAuthoritativeEventV1 {
+  if (input.eventType === "bridge.observation.accepted.v1") {
+    return {
+      eventId: input.eventId, streamId: input.streamId, sequence: input.sequence, schemaVersion: input.schemaVersion,
+      eventType: input.eventType, createdAt: input.createdAt,
+      payload: {
+        version: input.payload.version, actionType: input.payload.actionType, aggregateVersion: input.payload.aggregateVersion,
+        bindingId: input.payload.bindingId, characterId: input.payload.characterId, observationKind: input.payload.observationKind,
+      },
+    };
+  }
+  return {
+    eventId: input.eventId, streamId: input.streamId, sequence: input.sequence, schemaVersion: input.schemaVersion,
+    eventType: input.eventType, createdAt: input.createdAt,
+    payload: {
+      version: input.payload.version, actionType: input.payload.actionType, aggregateVersion: input.payload.aggregateVersion,
+      amountMinor: input.payload.amountMinor, balanceMinor: input.payload.balanceMinor, characterId: input.payload.characterId,
+      direction: input.payload.direction, transactionId: input.payload.transactionId, walletVersion: input.payload.walletVersion,
+    },
+  };
 }
 
 export async function signAuthoritativeEventV1(
@@ -215,22 +242,7 @@ export async function signAuthoritativeEventV1(
   try {
     if (!hasExactOwnDataProperties(input, unsignedEventKeys)) return fail();
     const payloadSha256 = payloadSha256V1(input.eventType, input.payload);
-    const normalized = {
-      eventId: input.eventId,
-      streamId: input.streamId,
-      sequence: input.sequence,
-      schemaVersion: input.schemaVersion,
-      eventType: input.eventType,
-      createdAt: input.createdAt,
-      payload: {
-        version: input.payload.version,
-        actionType: input.payload.actionType,
-        aggregateVersion: input.payload.aggregateVersion,
-        bindingId: input.payload.bindingId,
-        characterId: input.payload.characterId,
-        observationKind: input.payload.observationKind,
-      },
-    };
+    const normalized = normalizeV1(input);
     const keys = checkedKeys(await provider.getChannelKeys());
     const fields = {
       eventId: normalized.eventId,
@@ -241,18 +253,9 @@ export async function signAuthoritativeEventV1(
       createdAt: normalized.createdAt,
       payloadSha256,
     };
-    const event = {
-      eventId: normalized.eventId,
-      streamId: normalized.streamId,
-      sequence: normalized.sequence,
-      schemaVersion: normalized.schemaVersion,
-      eventType: normalized.eventType,
-      createdAt: normalized.createdAt,
-      payload: normalized.payload,
-      payloadSha256,
-      keyVersion: keys.current.version,
-      mac: macFor(fields, keys.current.secret),
-    };
+    const event: AuthoritativeEventV1 = normalized.eventType === "bridge.observation.accepted.v1"
+      ? { ...normalized, payloadSha256, keyVersion: keys.current.version, mac: macFor(fields, keys.current.secret) }
+      : { ...normalized, payloadSha256, keyVersion: keys.current.version, mac: macFor(fields, keys.current.secret) };
     if (!isAuthoritativeEventV1(event)) return fail();
     return event;
   } catch {
@@ -266,25 +269,7 @@ export async function verifyAuthoritativeEventV1(
 ): Promise<boolean> {
   try {
     if (!isAuthoritativeEventV1(event)) return false;
-    const normalized: AuthoritativeEventV1 = {
-      eventId: event.eventId,
-      streamId: event.streamId,
-      sequence: event.sequence,
-      schemaVersion: event.schemaVersion,
-      eventType: event.eventType,
-      createdAt: event.createdAt,
-      payload: {
-        version: event.payload.version,
-        actionType: event.payload.actionType,
-        aggregateVersion: event.payload.aggregateVersion,
-        bindingId: event.payload.bindingId,
-        characterId: event.payload.characterId,
-        observationKind: event.payload.observationKind,
-      },
-      payloadSha256: event.payloadSha256,
-      keyVersion: event.keyVersion,
-      mac: event.mac,
-    };
+    const normalized: AuthoritativeEventV1 = { ...normalizeV1(event), payloadSha256: event.payloadSha256, keyVersion: event.keyVersion, mac: event.mac };
     if (payloadSha256V1(normalized.eventType, normalized.payload) !== normalized.payloadSha256) return false;
     const keys = checkedKeys(await provider.getChannelKeys());
     const key = keys.current.version === normalized.keyVersion ? keys.current : keys.next?.version === normalized.keyVersion ? keys.next : undefined;

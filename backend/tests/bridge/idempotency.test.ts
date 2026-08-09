@@ -1,9 +1,13 @@
 import { Type } from "@sinclair/typebox";
+import Fastify from "fastify";
 import { describe, expect, it } from "vitest";
+import type { SkyMpActionService } from "../../src/bridge/actions/execute-action.js";
 import { ActionRegistry } from "../../src/bridge/actions/action-registry.js";
 import { createNoopObservationRegistration } from "../../src/bridge/actions/noop-observation.js";
+import { stableJsonBytes } from "../../src/bridge/protocol/action-result.js";
 import { createActionRequest } from "../../src/bridge/repositories/actions.js";
 import { BridgeRepositoryError } from "../../src/bridge/repositories/boundary.js";
+import { registerSkyMpActionRoutes } from "../../src/routes/internal/skymp-actions.js";
 
 describe("SkyMP action registry", () => {
   it("owns the observation handler version, risk, rate limit, and intent bound", () => {
@@ -62,5 +66,59 @@ describe("SkyMP action registry", () => {
       correlationId: "01989c50-0000-4000-8000-000000000094",
       createdAt: new Date("2026-08-04T12:00:00.000Z"), updatedAt: new Date("2026-08-04T12:00:00.000Z"),
     })).rejects.toSatisfy((error: unknown) => error instanceof BridgeRepositoryError && error.constraint === "action_idempotency");
+  });
+});
+
+describe("durable action response transport", () => {
+  it("returns a canonical durable rejection with its frozen status and no-store", async () => {
+    const correlationId = "019b1000-0000-7000-8000-000000000001";
+    const body = stableJsonBytes({
+      version: 1,
+      code: "insufficient_funds",
+      actionType: "economy.transfer.v1",
+      actionVersion: 1,
+      correlationId,
+      result: { amountMinor: "100" },
+    });
+    const service: SkyMpActionService = {
+      async execute() { return { body, replayed: false, statusCode: 409 }; },
+    };
+    const app = Fastify();
+    app.addHook("preHandler", async (request) => {
+      request.skyMpServer = Object.freeze({
+        id: "019b1000-0000-7000-8000-000000000002",
+        environment: "test",
+        publicName: "Synthetic",
+        capabilities: ["actions", "economy.transfer"],
+        keyVersion: "v1",
+      }) as never;
+    });
+    await registerSkyMpActionRoutes(app, service);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/internal/skymp/v1/actions",
+      headers: { "content-type": "application/json" },
+      payload: {
+        contractVersion: 1,
+        actionVersion: 1,
+        bindingId: "019b1000-0000-7000-8000-000000000003",
+        idempotencyKey: "019b1000-0000-7000-8000-000000000004",
+        correlationId,
+        actionType: "economy.transfer.v1",
+        targets: [{ type: "actor", reference: "actor:target" }],
+        observation: {
+          actorReference: "actor:source",
+          worldInstance: "world:test",
+          observedAt: "2026-08-05T12:00:00.000Z",
+        },
+        intent: { amountMinor: "100" },
+      },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.rawPayload.equals(body)).toBe(true);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    await app.close();
   });
 });

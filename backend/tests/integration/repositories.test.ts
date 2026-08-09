@@ -88,7 +88,7 @@ afterAll(async () => {
 });
 
 describe("registration repository", () => {
-  it("commits the pending account, verification digest, and encrypted outbox atomically", async () => {
+  it("commits the pending account, zero-balance wallet, verification digest, and encrypted outbox atomically", async () => {
     const token = "repository-registration-token";
     const registrationId = "01987056-0000-7000-8000-000000000430";
     await registrations.createPending({
@@ -107,8 +107,10 @@ describe("registration repository", () => {
       outbox: outbox("01987056-0000-7000-8000-000000000431", "registration", createdAt),
     });
     const [rows] = await database.pool.query<RowDataPacket[]>(
-      `SELECT a.terms_version, a.terms_accepted_at, v.token_digest, o.status AS outbox_status
+      `SELECT a.terms_version, a.terms_accepted_at, w.balance_minor, w.version AS wallet_version,
+         v.token_digest, o.status AS outbox_status
        FROM accounts a JOIN email_verifications v ON v.account_id = a.id
+       JOIN character_wallets w ON w.character_id = a.id
        JOIN email_outbox o ON o.id = v.id
        WHERE a.id = ?`,
       [binaryUuid(registrationId)],
@@ -116,35 +118,62 @@ describe("registration repository", () => {
     expect(rows).toEqual([{
       terms_version: "seven-edicts-v1",
       terms_accepted_at: createdAt,
+      balance_minor: "0",
+      wallet_version: "1",
       token_digest: digest(token),
       outbox_status: "pending",
     }]);
     expect(JSON.stringify(rows)).not.toContain(token);
   });
 
-  it("rolls back both account and token when the atomic outbox enqueue fails", async () => {
+  it("rolls back account, verification, and mail when wallet creation fails", async () => {
     const registrationId = "01987056-0000-7000-8000-000000000432";
-    const failure = await registrations.createPending({
-      accountId: registrationId,
-      emailDisplay: "Rollback@example.test",
-      emailNormalized: "rollback@example.test",
-      characterNameDisplay: "Rollback Hero",
-      characterNameNormalized: "rollback hero",
-      passwordHash: "$argon2id$synthetic-rollback",
-      termsVersion: "seven-edicts-v1",
-      termsAcceptedAt: createdAt,
-      verificationId: "01987056-0000-7000-8000-000000000433",
-      tokenDigest: digest("mail-failure-token"),
-      verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
-      createdAt,
-      outbox: outbox("01987056-0000-7000-8000-000000000433", "registration", createdAt),
-    }).catch((error: unknown) => error);
-    expect(failure).toMatchObject({ code: "repository_conflict" });
-    const [rows] = await database.pool.query<RowDataPacket[]>(
-      "SELECT id FROM accounts WHERE id = ?",
-      [binaryUuid(registrationId)],
-    );
-    expect(rows).toEqual([]);
+    const outboxId = "01987056-0000-7000-8000-000000000433";
+    await database.pool.query(`
+      CREATE TRIGGER fail_registration_wallet
+      BEFORE INSERT ON character_wallets
+      FOR EACH ROW
+      BEGIN
+        IF NEW.character_id = UNHEX('01987056000070008000000000000432') THEN
+          SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected wallet failure';
+        END IF;
+      END
+    `);
+    try {
+      const failure = await registrations.createPending({
+        accountId: registrationId,
+        emailDisplay: "Rollback@example.test",
+        emailNormalized: "rollback@example.test",
+        characterNameDisplay: "Rollback Hero",
+        characterNameNormalized: "rollback hero",
+        passwordHash: "$argon2id$synthetic-rollback",
+        termsVersion: "seven-edicts-v1",
+        termsAcceptedAt: createdAt,
+        verificationId: outboxId,
+        tokenDigest: digest("wallet-failure-token"),
+        verificationExpiresAt: new Date("2026-08-04T02:00:00.000Z"),
+        createdAt,
+        outbox: outbox(outboxId, "wallet-failure", createdAt),
+      }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "repository_unavailable" });
+      const [rows] = await database.pool.query<RowDataPacket[]>(
+        `SELECT a.id, w.character_id, v.id AS verification_id, o.id AS outbox_id
+         FROM accounts a
+         LEFT JOIN character_wallets w ON w.character_id = a.id
+         LEFT JOIN email_verifications v ON v.account_id = a.id
+         LEFT JOIN email_outbox o ON o.id = v.id
+         WHERE a.id = ?`,
+        [binaryUuid(registrationId)],
+      );
+      expect(rows).toEqual([]);
+      const [outboxRows] = await database.pool.query<RowDataPacket[]>(
+        "SELECT id FROM email_outbox WHERE id = ?",
+        [binaryUuid(outboxId)],
+      );
+      expect(outboxRows).toEqual([]);
+    } finally {
+      await database.pool.query("DROP TRIGGER fail_registration_wallet");
+    }
   });
 
   it("replaces prior tokens transactionally and consumes only the current token once", async () => {

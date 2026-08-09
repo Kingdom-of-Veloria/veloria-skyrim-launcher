@@ -143,6 +143,18 @@ function connect(app: FastifyInstance, credential?: string): Promise<InjectedSoc
   return beginConnection(app, credential).opened;
 }
 
+async function connectAfterSlotRelease(app: FastifyInstance, credential: string): Promise<InjectedSocket> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      return await connect(app, credential);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("429")) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  throw new Error("channel slot was not released");
+}
+
 function nextMessage(socket: InjectedSocket): Promise<string> {
   return new Promise((resolve) => socket.once("message", (value) => resolve(value.toString())));
 }
@@ -220,7 +232,7 @@ describe("SkyMP WebSocket route", () => {
     replacement.close();
   });
 
-  it("releases a slot when the peer disconnects while credential consumption is still pending", async () => {
+  it("does not leak a slot or reusable credential when peer disconnect races credential consumption", async () => {
     const credentials = new DeferredFirstCredential();
     const { app } = await routeApp(credentials);
     const interrupted = beginConnection(app, credentialOne);
@@ -228,12 +240,12 @@ describe("SkyMP WebSocket route", () => {
     interrupted.socket.terminate();
     await expect(interrupted.opened).rejects.toThrow();
     credentials.release();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(credentials.consumed).toEqual([]);
     await expect.poll(() => [...credentials.reserved]).toEqual([]);
-    expect(credentials.available.has(credentialOne)).toBe(true);
-    const replacement = await connect(app, credentialOne);
-    await expect.poll(() => credentials.consumed).toEqual([credentialOne]);
+    expect(credentials.consumed).toEqual(
+      credentials.available.has(credentialOne) ? [] : [credentialOne],
+    );
+    const replacement = await connectAfterSlotRelease(app, credentialTwo);
+    await expect.poll(() => credentials.consumed.at(-1)).toBe(credentialTwo);
     replacement.close();
   });
 

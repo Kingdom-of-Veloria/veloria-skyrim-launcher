@@ -3,18 +3,33 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { withTransaction } from "../../db/transaction.js";
 import { bufferToUuid, uuidToBuffer } from "../../db/uuid.js";
 import type { RedisStore } from "../../redis/redis-store.js";
-import { createActionRequest, completeActionRequest } from "../repositories/actions.js";
+import {
+  actionRequestExists,
+  completeActionRequest,
+  createActionRequest,
+  rejectActionRequest,
+} from "../repositories/actions.js";
 import { writeGameplayAudit } from "../audit/write-gameplay-audit.js";
 import type { ChannelKeyProvider } from "../events/event-mac.js";
-import { BridgeRepositoryError } from "../repositories/boundary.js";
 import { createSecurityNonce } from "../repositories/nonces.js";
 import type { AuthenticatedSkyMpServer } from "../security/hmac.js";
-import { ActionRateLimiter, type ActionRateLimitStore } from "../security/action-rate-limit.js";
+import {
+  ActionRateLimiter,
+  ReplayQueryRateLimiter,
+  type ActionRateLimitStore,
+} from "../security/action-rate-limit.js";
 import type { BridgeClock, BridgeRandom } from "../types.js";
 import type { ActionEnvelopeV1 } from "../protocol/action-envelope.js";
-import { stableJsonBytes, type ActionResultV1 } from "../protocol/action-result.js";
-import { ActionRegistry, ActionRegistryError, type RegisteredAction } from "./action-registry.js";
-import { createNoopObservationRegistration, type BridgeObservationResultV1 } from "./noop-observation.js";
+import { stableJsonBytes, type ActionResultCodeV1, type ActionResultV1 } from "../protocol/action-result.js";
+import {
+  ActionRegistry,
+  ActionRegistryError,
+  type ActionAuditProjectionEntry,
+  type ActionContext,
+  type ActionDomainOutcome,
+  type RegisteredAction,
+} from "./action-registry.js";
+import { createNoopObservationRegistration } from "./noop-observation.js";
 
 export class SkyMpActionError extends Error {
   constructor(
@@ -30,13 +45,20 @@ export interface SkyMpActionService {
   execute(input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer }): Promise<{
     body: Buffer;
     replayed: boolean;
+    statusCode?: 200 | 409;
   }>;
 }
 
 interface BindingIdentity { accountId: string; characterId: string; actorReference: string }
-interface StoredOutcome { conflict: boolean; body?: Buffer; replayed?: true }
+interface StoredOutcome { conflict: boolean; body?: Buffer; replayed?: true; statusCode?: 200 | 409 }
 
 class StaleRedisHintError extends Error {}
+class MissingDurableOutcomeError extends Error {}
+
+const durableStatus = {
+  insufficient_funds: 409,
+  balance_limit_exceeded: 409,
+} as const;
 
 function capabilities(value: unknown): readonly string[] {
   try {
@@ -51,6 +73,10 @@ function capabilities(value: unknown): readonly string[] {
   } catch {
     throw new SkyMpActionError("temporarily_unavailable");
   }
+}
+
+function hasRequiredCapabilities(available: readonly string[], required: readonly string[]): boolean {
+  return required.every((capability) => available.includes(capability));
 }
 
 function validSecurityContext(server: AuthenticatedSkyMpServer, now: Date): boolean {
@@ -68,6 +94,7 @@ function storedPayload(value: unknown): unknown {
 export class MySqlSkyMpActionService implements SkyMpActionService {
   readonly #registry: ActionRegistry;
   readonly #limiter: ActionRateLimiter;
+  readonly #replayLimiter: ReplayQueryRateLimiter;
 
   constructor(private readonly options: {
     pool: Pool;
@@ -77,10 +104,18 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     random: BridgeRandom;
     channelKeys: ChannelKeyProvider;
     maximumEmergencyScopes?: number;
+    replayQueryLimit?: number;
+    replayQueryWindowSeconds?: number;
     registry?: ActionRegistry;
   }) {
     this.#registry = options.registry ?? new ActionRegistry([createNoopObservationRegistration(options)]);
     this.#limiter = new ActionRateLimiter(options.rateLimitStore, {
+      maximumEmergencyScopes: options.maximumEmergencyScopes ?? 1_024,
+      emergencyTtlSeconds: 120,
+    });
+    this.#replayLimiter = new ReplayQueryRateLimiter(options.rateLimitStore, {
+      limit: options.replayQueryLimit ?? 120,
+      windowSeconds: options.replayQueryWindowSeconds ?? 60,
       maximumEmergencyScopes: options.maximumEmergencyScopes ?? 1_024,
       emergencyTtlSeconds: 120,
     });
@@ -91,66 +126,125 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     if (!(startedAt instanceof Date) || Number.isNaN(startedAt.getTime()) || !validSecurityContext(input.server, startedAt)) {
       throw new SkyMpActionError("temporarily_unavailable");
     }
-    if (!input.server.capabilities.includes("actions")) throw new SkyMpActionError("permission_denied");
     const registration = this.registration(input.envelope);
+    if (!hasRequiredCapabilities(input.server.capabilities, registration.requiredCapabilities)) {
+      throw new SkyMpActionError("permission_denied");
+    }
     const identity = await this.readActiveIdentity(input.server, input.envelope.bindingId, startedAt);
     if (identity.accountId !== identity.characterId || identity.actorReference !== input.envelope.observation.actorReference) {
       throw new SkyMpActionError("permission_denied");
     }
 
     const digest = Buffer.from(input.server.requestDigest).toString("hex");
-    const rateMember = createHash("sha256")
-      .update(input.envelope.idempotencyKey, "utf8").update("\0", "utf8").update(digest, "ascii").digest("hex");
-    try {
-      await this.#limiter.consume(
-        { serverId: input.server.id, characterId: identity.characterId, actionType: registration.type },
-        { ...registration.rateLimit, risk: registration.risk },
-        startedAt.getTime(),
-        rateMember,
-      );
-    } catch (error) {
-      if (typeof error === "object" && error !== null && "code" in error) {
-        const code = (error as { code?: unknown }).code;
-        if (code === "rate_limited" || code === "temporarily_unavailable") {
-          throw new SkyMpActionError(code, (error as { retryAfterSeconds?: number }).retryAfterSeconds);
-        }
-      }
-      throw new SkyMpActionError("temporarily_unavailable");
-    }
-
+    await this.consumeReplayQueryLimit(
+      input.server.id,
+      startedAt.getTime(),
+      Buffer.from(input.server.nonceDigest).toString("hex"),
+    );
     const hintKey = `bridge:action:complete:${input.server.id}:${input.envelope.idempotencyKey}`;
-    let hint: string | null = null;
-    try { hint = await this.options.redis.get(hintKey); } catch { /* MySQL remains authoritative. */ }
-    if (hint !== null) {
+    let hinted = false;
+    try { hinted = await this.options.redis.get(hintKey) !== null; } catch { /* MariaDB remains authoritative. */ }
+    if (hinted) {
       try {
-        const hinted = await this.replayTransaction(input, identity, registration, digest, true);
-        if (hinted.conflict) throw new SkyMpActionError("conflict");
-        return { body: hinted.body!, replayed: true };
+        const stored = await this.replayTransaction(input, identity, registration, digest, true);
+        if (stored.conflict) throw new SkyMpActionError("conflict");
+        return { body: stored.body!, replayed: true, statusCode: stored.statusCode! };
       } catch (error) {
         if (!(error instanceof StaleRedisHintError)) throw this.safeError(error);
       }
     }
+    let storedExists: boolean;
+    try {
+      storedExists = await actionRequestExists(this.options.pool, input.server.id, input.envelope.idempotencyKey);
+    } catch {
+      throw new SkyMpActionError("temporarily_unavailable");
+    }
+    if (storedExists) {
+      try {
+        const stored = await this.replayTransaction(input, identity, registration, digest, false);
+        if (stored.conflict) throw new SkyMpActionError("conflict");
+        return { body: stored.body!, replayed: true, statusCode: stored.statusCode! };
+      } catch (error) {
+        throw this.safeError(error);
+      }
+    }
 
     try {
-      const fresh = await this.freshTransaction(input, identity, registration, digest);
+      const rateMember = createHash("sha256")
+        .update(input.envelope.idempotencyKey, "utf8").update("\0", "utf8").update(digest, "ascii").digest("hex");
+      await this.consumeMutationLimit(input, identity, registration, startedAt.getTime(), rateMember);
+      const prepared = await registration.prepare({
+        ...this.context(input, identity, digest),
+        targets: input.envelope.targets,
+        observation: input.envelope.observation,
+      }, input.envelope.intent);
+      const fresh = await this.freshTransaction(input, identity, registration, digest, prepared);
       try { await this.options.redis.setIfAbsent(hintKey, digest, 120); } catch { /* Fast hint only. */ }
       return fresh;
     } catch (error) {
-      if (
-        error instanceof BridgeRepositoryError &&
-        error.code === "bridge_repository_conflict" && error.constraint === "action_idempotency"
-      ) {
-        try {
-          const recovered = await this.replayTransaction(input, identity, registration, digest, false);
-          if (recovered.conflict) throw new SkyMpActionError("conflict");
+      try {
+        const recovered = await this.recoverDurableOutcomeAfterInitialMiss(input, identity, registration, digest);
+        if (recovered) {
           try { await this.options.redis.setIfAbsent(hintKey, digest, 120); } catch { /* Fast hint only. */ }
-          return { body: recovered.body!, replayed: true };
-        } catch (recoveryError) {
-          throw this.safeError(recoveryError);
+          return recovered;
         }
+      } catch (recoveryError) {
+        throw this.safeError(recoveryError);
       }
       throw this.safeError(error);
     }
+  }
+
+  private async consumeReplayQueryLimit(serverId: string, nowMs: number, entryId: string): Promise<void> {
+    try {
+      await this.#replayLimiter.consume(serverId, nowMs, entryId);
+    } catch (error) {
+      throw this.rateLimitError(error);
+    }
+  }
+
+  private async consumeMutationLimit(
+    input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
+    identity: BindingIdentity,
+    registration: RegisteredAction,
+    nowMs: number,
+    entryId: string,
+  ): Promise<void> {
+    try {
+      await this.#limiter.consume(
+        { serverId: input.server.id, characterId: identity.characterId, actionType: registration.type },
+        { ...registration.rateLimit, risk: registration.risk },
+        nowMs,
+        entryId,
+      );
+    } catch (error) {
+      throw this.rateLimitError(error);
+    }
+  }
+
+  private rateLimitError(error: unknown): SkyMpActionError {
+    if (typeof error === "object" && error !== null && "code" in error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === "rate_limited" || code === "temporarily_unavailable") {
+        return new SkyMpActionError(code, (error as { retryAfterSeconds?: number }).retryAfterSeconds);
+      }
+    }
+    return new SkyMpActionError("temporarily_unavailable");
+  }
+
+  private context(
+    input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
+    identity: BindingIdentity,
+    digest: string,
+  ): ActionContext {
+    return {
+      serverId: input.server.id,
+      characterId: identity.characterId,
+      bindingId: input.envelope.bindingId,
+      idempotencyKey: input.envelope.idempotencyKey,
+      correlationId: input.envelope.correlationId,
+      requestDigest: digest,
+    };
   }
 
   private registration(envelope: ActionEnvelopeV1): RegisteredAction {
@@ -174,9 +268,20 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     identity: BindingIdentity,
     registration: RegisteredAction,
     digest: string,
-  ): Promise<{ body: Buffer; replayed: false }> {
+    prepared: unknown,
+  ): Promise<{ body: Buffer; replayed: false; statusCode: 200 | 409 }> {
     return withTransaction(this.options.pool, async (connection) => {
-      const transactionNow = await this.lockAuthority(connection, input, identity);
+      const context = this.context(input, identity, digest);
+      let authority: unknown;
+      let transactionNow: Date;
+      if (registration.risk === "high") {
+        authority = await registration.lockAuthority(connection, context, prepared);
+        await this.validateLockedServerAuthority(connection, input.server, registration);
+        transactionNow = this.transactionTime(input.server);
+      } else {
+        transactionNow = await this.lockAuthority(connection, input, identity, registration);
+        authority = await registration.lockAuthority(connection, context, prepared);
+      }
       await this.storeNonce(connection, input.server, transactionNow);
       const actionRequestId = this.options.random.uuidV7();
       await createActionRequest(connection, {
@@ -186,28 +291,33 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
         responseCode: null, responsePayload: null, amountMinor: null,
         correlationId: input.envelope.correlationId, createdAt: transactionNow, updatedAt: transactionNow,
       });
-      const result = await registration.handler.execute(connection, {
-        serverId: input.server.id, characterId: identity.characterId,
-        bindingId: input.envelope.bindingId, idempotencyKey: input.envelope.idempotencyKey,
-        correlationId: input.envelope.correlationId, requestDigest: digest,
-      }, input.envelope.intent);
-      this.#registry.validateResult(registration, result);
-      const response: ActionResultV1<unknown> = {
-        version: 1, code: "accepted", actionType: registration.type,
-        actionVersion: registration.version, correlationId: input.envelope.correlationId, result,
+      const outcome = await registration.handler.execute(connection, context, input.envelope.intent, authority) as
+        ActionDomainOutcome<unknown, unknown>;
+      this.#registry.validateOutcome(registration, outcome);
+      const code: ActionResultCodeV1 = outcome.kind === "accepted" ? "accepted" : outcome.code;
+      const response: ActionResultV1<unknown, ActionResultCodeV1> = {
+        version: 1, code, actionType: registration.type,
+        actionVersion: registration.version, correlationId: input.envelope.correlationId, result: outcome.result,
       };
       const canonical = this.canonicalResponse(registration, response, input.envelope.correlationId);
-      const validatedResult = canonical.response.result as BridgeObservationResultV1;
-      const afterVersion = BigInt(validatedResult.aggregateVersion);
-      await writeGameplayAudit(connection, {
-        serverId: input.server.id,
-        characterId: identity.characterId,
-        actionType: registration.type, aggregateType: "bridge-observation", aggregateId: identity.characterId,
-        beforeVersion: afterVersion - 1n, afterVersion, outcomeCode: "accepted",
-        correlationId: input.envelope.correlationId,
-      }, { id: this.options.random.uuidV7(), createdAt: transactionNow });
-      await completeActionRequest(connection, actionRequestId, "accepted", canonical.response, transactionNow);
-      return { body: canonical.body, replayed: false as const };
+      await this.writeAuditProjection(
+        connection,
+        registration,
+        context,
+        input.envelope.intent,
+        outcome,
+        transactionNow,
+      );
+      if (outcome.kind === "accepted") {
+        await completeActionRequest(connection, actionRequestId, code, canonical.response, transactionNow);
+      } else {
+        await rejectActionRequest(connection, actionRequestId, code, canonical.response, transactionNow);
+      }
+      return {
+        body: canonical.body,
+        replayed: false as const,
+        statusCode: outcome.kind === "accepted" ? 200 as const : durableStatus[outcome.code],
+      };
     });
   }
 
@@ -217,17 +327,35 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     registration: RegisteredAction,
     digest: string,
     allowMissingHint: boolean,
+    allowMissingOutcome = false,
   ): Promise<StoredOutcome> {
     return withTransaction(this.options.pool, async (connection) => {
-      const transactionNow = await this.lockAuthority(connection, input, identity);
+      const transactionNow = await this.lockAuthority(connection, input, identity, registration);
       await this.storeNonce(connection, input.server, transactionNow);
       const stored = await this.readStoredOutcome(connection, input, identity, registration, digest, transactionNow);
       if (!stored) {
         if (allowMissingHint) throw new StaleRedisHintError();
+        if (allowMissingOutcome) throw new MissingDurableOutcomeError();
         throw new SkyMpActionError("temporarily_unavailable");
       }
       return stored;
     });
+  }
+
+  private async recoverDurableOutcomeAfterInitialMiss(
+    input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
+    identity: BindingIdentity,
+    registration: RegisteredAction,
+    digest: string,
+  ): Promise<{ body: Buffer; replayed: true; statusCode: 200 | 409 } | null> {
+    try {
+      const recovered = await this.replayTransaction(input, identity, registration, digest, false, true);
+      if (recovered.conflict) throw new SkyMpActionError("conflict");
+      return { body: recovered.body!, replayed: true, statusCode: recovered.statusCode! };
+    } catch (error) {
+      if (error instanceof MissingDurableOutcomeError) return null;
+      throw error;
+    }
   }
 
   private async readStoredOutcome(
@@ -247,13 +375,14 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     const row = rows[0];
     if (!row) return null;
     if (String(row.request_digest).toLowerCase() !== digest) {
-      await writeGameplayAudit(connection, {
-        serverId: input.server.id,
-        characterId: identity.characterId,
-        actionType: input.envelope.actionType, aggregateType: "bridge-observation",
-        aggregateId: identity.characterId, beforeVersion: null, afterVersion: null,
-        outcomeCode: "rejected", correlationId: input.envelope.correlationId,
-      }, { id: this.options.random.uuidV7(), createdAt: transactionNow });
+      const context = this.context(input, identity, digest);
+      await this.writeConflictAuditProjection(
+        connection,
+        registration,
+        context,
+        input.envelope.intent,
+        transactionNow,
+      );
       return { conflict: true };
     }
     let correlationId: string;
@@ -264,15 +393,28 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     } catch {
       throw new SkyMpActionError("temporarily_unavailable");
     }
-    const parsed = storedPayload(row.response_payload);
+    const state = row.state;
+    const responseCode = row.response_code;
     if (
-      row.state !== "completed" || row.response_code !== "accepted" ||
+      (state !== "completed" && state !== "rejected") ||
+      (state === "completed" && responseCode !== "accepted") ||
+      (state === "rejected" && (typeof responseCode !== "string" || !(responseCode in durableStatus))) ||
       row.action_type !== registration.type || Number(row.action_version) !== registration.version ||
-      correlationId !== input.envelope.correlationId || characterId !== identity.characterId ||
-      parsed === null || typeof parsed !== "object"
+      correlationId !== input.envelope.correlationId || characterId !== identity.characterId
     ) throw new SkyMpActionError("temporarily_unavailable");
+    const parsed = storedPayload(row.response_payload);
+    if (parsed === null || typeof parsed !== "object") throw new SkyMpActionError("temporarily_unavailable");
     const canonical = this.canonicalResponse(registration, parsed, input.envelope.correlationId);
-    return { conflict: false, body: canonical.body, replayed: true };
+    if (canonical.response.code !== responseCode) throw new SkyMpActionError("temporarily_unavailable");
+    if (typeof row.response_payload === "string" && !Buffer.from(row.response_payload, "utf8").equals(canonical.body)) {
+      throw new SkyMpActionError("temporarily_unavailable");
+    }
+    return {
+      conflict: false,
+      body: canonical.body,
+      replayed: true,
+      statusCode: responseCode === "accepted" ? 200 : durableStatus[responseCode as keyof typeof durableStatus],
+    };
   }
 
   private canonicalResponse(
@@ -293,10 +435,79 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     return { body, response: reparsed };
   }
 
+  private async writeAuditProjection(
+    connection: PoolConnection,
+    registration: RegisteredAction,
+    context: ActionContext,
+    intent: unknown,
+    outcome: ActionDomainOutcome<unknown, unknown>,
+    createdAt: Date,
+  ): Promise<void> {
+    await this.writeAuditEntries(connection, registration, context, registration.auditProjection(context, intent, outcome), createdAt);
+  }
+
+  private async writeConflictAuditProjection(
+    connection: PoolConnection,
+    registration: RegisteredAction,
+    context: ActionContext,
+    intent: unknown,
+    createdAt: Date,
+  ): Promise<void> {
+    await this.writeAuditEntries(connection, registration, context, registration.conflictAuditProjection(context, intent), createdAt);
+  }
+
+  private async writeAuditEntries(
+    connection: PoolConnection,
+    registration: RegisteredAction,
+    context: ActionContext,
+    projections: readonly ActionAuditProjectionEntry[],
+    createdAt: Date,
+  ): Promise<void> {
+    for (const projection of projections) {
+      await writeGameplayAudit(connection, {
+        serverId: context.serverId,
+        characterId: projection.characterId,
+        actionType: registration.type,
+        aggregateType: projection.aggregateType,
+        aggregateId: projection.aggregateId,
+        beforeVersion: projection.beforeVersion,
+        afterVersion: projection.afterVersion,
+        outcomeCode: projection.outcomeCode,
+        correlationId: context.correlationId,
+      }, { id: this.options.random.uuidV7(), createdAt });
+    }
+  }
+
+  private transactionTime(server: AuthenticatedSkyMpServer): Date {
+    const transactionNow = this.options.clock.now();
+    if (
+      !(transactionNow instanceof Date) || Number.isNaN(transactionNow.getTime()) ||
+      !validSecurityContext(server, transactionNow)
+    ) throw new SkyMpActionError("permission_denied");
+    return transactionNow;
+  }
+
+  private async validateLockedServerAuthority(
+    connection: PoolConnection,
+    server: AuthenticatedSkyMpServer,
+    registration: RegisteredAction,
+  ): Promise<void> {
+    const [rows] = await connection.execute<RowDataPacket[]>(
+      "SELECT environment, status, capabilities FROM skymp_servers WHERE id = ? LIMIT 1 FOR UPDATE",
+      [uuidToBuffer(server.id)],
+    );
+    const locked = rows[0];
+    if (
+      rows.length !== 1 || !locked || locked.environment !== server.environment || locked.status !== "active" ||
+      !hasRequiredCapabilities(capabilities(locked.capabilities), registration.requiredCapabilities)
+    ) throw new SkyMpActionError("permission_denied");
+  }
+
   private async lockAuthority(
     connection: PoolConnection,
     input: { envelope: ActionEnvelopeV1; server: AuthenticatedSkyMpServer },
     identity: BindingIdentity,
+    registration: RegisteredAction,
   ): Promise<Date> {
     const [accountRows] = await connection.execute<RowDataPacket[]>(
       `SELECT id, state, game_ready, whitelist_state, email_verified_at
@@ -316,7 +527,8 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
     const server = serverRows[0];
     if (
       serverRows.length !== 1 || !server || server.environment !== input.server.environment ||
-      server.status !== "active" || !capabilities(server.capabilities).includes("actions")
+      server.status !== "active" ||
+      !hasRequiredCapabilities(capabilities(server.capabilities), registration.requiredCapabilities)
     ) throw new SkyMpActionError("permission_denied");
 
     const [bindingRows] = await connection.execute<RowDataPacket[]>(
@@ -351,6 +563,12 @@ export class MySqlSkyMpActionService implements SkyMpActionService {
 
   private safeError(error: unknown): SkyMpActionError {
     if (error instanceof SkyMpActionError) return error;
+    if (typeof error === "object" && error !== null && "code" in error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === "request_invalid" || code === "permission_denied" || code === "temporarily_unavailable") {
+        return new SkyMpActionError(code);
+      }
+    }
     return new SkyMpActionError("temporarily_unavailable");
   }
 

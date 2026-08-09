@@ -1,0 +1,44 @@
+{
+  "createdAt": "2026-08-05T12:00:00.000Z",
+  "keyVersion": "channel-v1",
+  "events": [
+    {
+      "direction": "debit",
+      "eventId": "019b0000-0000-7000-8000-000000000005",
+      "streamId": "019b0000-0000-7000-8000-000000000001",
+      "sequence": "5",
+      "payload": {
+        "version": 1,
+        "actionType": "economy.transfer.v1",
+        "aggregateVersion": "5",
+        "amountMinor": "100",
+        "balanceMinor": "400",
+        "characterId": "019b0000-0000-7000-8000-000000000002",
+        "direction": "debit",
+        "transactionId": "019b0000-0000-7000-8000-000000000004",
+        "walletVersion": "2"
+      },
+      "payloadSha256": "e4f0da21d560f436e2e6e1918f34c81c645194cc21dd0ed9cfa841b5395762fc",
+      "mac": "xxKbGGiwE-5fsGamCiiXN7Z5VSvzIGeigfZ7PKWE-Ss"
+    },
+    {
+      "direction": "credit",
+      "eventId": "019b0000-0000-7000-8000-000000000006",
+      "streamId": "019b0000-0000-7000-8000-000000000010",
+      "sequence": "9",
+      "payload": {
+        "version": 1,
+        "actionType": "economy.transfer.v1",
+        "aggregateVersion": "9",
+        "amountMinor": "100",
+        "balanceMinor": "600",
+        "characterId": "019b0000-0000-7000-8000-000000000003",
+        "direction": "credit",
+        "transactionId": "019b0000-0000-7000-8000-000000000004",
+        "walletVersion": "8"
+      },
+      "payloadSha256": "f0a19d6bda95c2d52d69a5cdc7f653e82706da579d71a7ff795862b99d69df95",
+      "mac": "wnJA49ZRrwv6pQGJwF66A-1HFLg8CqjZQd6X0lUJKew"
+    }
+  ]
+}

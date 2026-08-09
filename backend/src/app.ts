@@ -86,6 +86,10 @@ import { registerBridgeOperationsRoutes, type BridgeOperations } from "./routes/
 import { FileOperatorCapabilityProvider } from "./bridge/operations/operator-capabilities.js";
 import { MySqlBridgeOperations } from "./bridge/operations/mysql-bridge-operations.js";
 import { InProcessBridgeMetrics } from "./bridge/observability/metrics.js";
+import { ActionRegistry } from "./bridge/actions/action-registry.js";
+import { createNoopObservationRegistration } from "./bridge/actions/noop-observation.js";
+import { createEconomyTransferRegistration } from "./bridge/actions/economy-transfer.js";
+import type { ChannelKeyProvider } from "./bridge/events/event-mac.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -284,6 +288,18 @@ function defaultDependencies(
   };
 }
 
+export function createAuthoritativeActionRegistry(dependencies: {
+  pool: Pool;
+  clock: BridgeClock;
+  random: BridgeRandom;
+  channelKeys: ChannelKeyProvider;
+}): ActionRegistry {
+  return new ActionRegistry([
+    createNoopObservationRegistration(dependencies),
+    createEconomyTransferRegistration(dependencies),
+  ]);
+}
+
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
   if (options.skyMpAuthentication && options.mode !== "test") {
     throw new Error("bridge_dependencies_required");
@@ -388,13 +404,20 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       environment: options.mode,
       intervalMs: 5_000,
     }));
+    const channelKeys = new FileChannelKeyProvider(channelKeysFile);
     skyMpActions = new MySqlSkyMpActionService({
       pool,
       redis: productionRedis,
       rateLimitStore: productionRedis,
       clock: dependencies.clock,
       random: dependencies.random,
-      channelKeys: new FileChannelKeyProvider(channelKeysFile),
+      channelKeys,
+      registry: createAuthoritativeActionRegistry({
+        pool,
+        clock: dependencies.clock,
+        random: dependencies.random,
+        channelKeys,
+      }),
     });
   }
   if (options.authoritativeSkyMpAuthentication) {

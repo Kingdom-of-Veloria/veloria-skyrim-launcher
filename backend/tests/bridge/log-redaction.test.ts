@@ -48,4 +48,26 @@ describe("safe bridge logging", () => {
       actionType: "attacker.action.123",
     })).toEqual({});
   });
+
+  it.each(["accepted", "insufficient_funds", "balance_limit_exceeded", "conflict", "replay"])(
+    "retains the bounded economy outcome %s while dropping identities",
+    (outcomeCode) => {
+      expect(createSafeBridgeLogRecord({
+        event: "operator_outcome",
+        outcomeCode,
+        actionType: "economy.transfer.v1",
+        correlationId: "01989c50-0000-7000-8000-000000000104",
+        characterId: "01989c50-0000-7000-8000-000000000201",
+        sourceActorReference: "actor:river-01",
+        targetActorReference: "actor:ember-02",
+        amountMinor: "100",
+        balanceMinor: "400",
+      })).toEqual({
+        event: "operator_outcome",
+        outcomeCode,
+        actionType: "economy.transfer.v1",
+        correlationId: "01989c50-0000-7000-8000-000000000104",
+      });
+    },
+  );
 });

@@ -33,4 +33,24 @@ describe("bridge metrics", () => {
     expect(() => metrics.observe("replay_total", 1, { outcomeCode: "attacker-controlled value" }))
       .toThrow("bridge_metric_invalid");
   });
+
+  it.each(["accepted", "insufficient_funds", "balance_limit_exceeded", "conflict", "replay"])(
+    "records the bounded economy transfer outcome %s without identity labels",
+    (outcomeCode) => {
+      const metrics = new InProcessBridgeMetrics();
+      metrics.observe("action_latency_ms", 12, {
+        actionType: "economy.transfer.v1",
+        outcomeCode,
+        environment: "test",
+      });
+      expect(metrics.snapshot()).toEqual([expect.objectContaining({
+        name: "action_latency_ms",
+        labels: {
+          actionType: "economy.transfer.v1",
+          environment: "test",
+          outcomeCode,
+        },
+      })]);
+    },
+  );
 });

@@ -29,12 +29,13 @@ const metricNames = new Set<BridgeMetricName>([
 ]);
 const labelNames = new Set(["actionType", "outcomeCode", "environment", "serverStatus"]);
 const actionTypes = new Set([
-  "bridge.observation.v1", "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
+  "bridge.observation.v1", "economy.transfer.v1", "bridge.server.disable.v1", "bridge.server.key_metadata.rotate.v1",
   "bridge.quarantine.inspect.v1", "bridge.quarantine.release.v1", "bridge.cursor.inspect.v1",
   "bridge.channel.disconnect.v1",
 ]);
 const outcomes = new Set([
   "accepted", "rejected", "failed", "invalid", "conflict", "replay",
+  "insufficient_funds", "balance_limit_exceeded",
   "snapshot", "slow_consumer", "quarantined", "healthy", "unhealthy",
 ]);
 const environments = new Set(["development", "test", "production"]);

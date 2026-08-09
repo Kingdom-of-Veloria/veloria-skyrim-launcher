@@ -77,6 +77,12 @@ export class MySqlRegistrationRepository implements RegistrationRepository {
         createdAt: input.createdAt,
       }, transaction);
       await transaction.execute(
+        `INSERT INTO character_wallets
+           (character_id, balance_minor, version, created_at, updated_at)
+         VALUES (?, 0, 1, ?, ?)`,
+        [uuidBytes(input.accountId), input.createdAt, input.createdAt],
+      );
+      await transaction.execute(
         `INSERT INTO email_verifications (
           id, token_digest, account_id, expires_at, created_at
         ) VALUES (?, ?, ?, ?, ?)`,

@@ -1,4 +1,5 @@
 import { Type, type Static } from "@sinclair/typebox";
+import { EconomyTransferIntentV1Schema, type EconomyTransferIntentV1 } from "../actions/economy-contract.js";
 
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 const uuidV7Pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
@@ -24,7 +25,7 @@ export const BridgeObservationIntentV1Schema = Type.Object({
   ]),
 }, { additionalProperties: false });
 
-export const ActionEnvelopeV1Schema = Type.Object({
+export const BridgeObservationActionEnvelopeV1Schema = Type.Object({
   contractVersion: Type.Literal(1),
   actionVersion: Type.Literal(1),
   bindingId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
@@ -36,5 +37,27 @@ export const ActionEnvelopeV1Schema = Type.Object({
   intent: BridgeObservationIntentV1Schema,
 }, { additionalProperties: false });
 
+export const EconomyTransferActionEnvelopeV1Schema = Type.Object({
+  contractVersion: Type.Literal(1),
+  actionVersion: Type.Literal(1),
+  bindingId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  idempotencyKey: Type.String({ minLength: 36, maxLength: 36, pattern: uuidV7Pattern }),
+  correlationId: Type.String({ minLength: 36, maxLength: 36, pattern: uuidPattern }),
+  actionType: Type.Literal("economy.transfer.v1"),
+  targets: Type.Tuple([Type.Object({
+    type: Type.Literal("actor"),
+    reference: Type.String({ minLength: 1, maxLength: 128, pattern: referencePattern }),
+  }, { additionalProperties: false })]),
+  observation: TrustedObservationContextV1Schema,
+  intent: EconomyTransferIntentV1Schema,
+}, { additionalProperties: false });
+
+export const ActionEnvelopeV1Schema = Type.Union([
+  BridgeObservationActionEnvelopeV1Schema,
+  EconomyTransferActionEnvelopeV1Schema,
+]);
+
 export type ActionEnvelopeV1 = Static<typeof ActionEnvelopeV1Schema>;
 export type BridgeObservationIntentV1 = Static<typeof BridgeObservationIntentV1Schema>;
+export type EconomyTransferActionEnvelopeV1 = Static<typeof EconomyTransferActionEnvelopeV1Schema>;
+export type { EconomyTransferIntentV1 } from "../actions/economy-contract.js";

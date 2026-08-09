@@ -6,7 +6,6 @@ import { redactedConnection, uuidBuffer } from "../repositories/boundary.js";
 import {
   buildAuthoritativePayloadV1,
   hasExactOwnDataProperties,
-  type AuthoritativeEventTypeV1,
   type BridgeObservationAcceptedPayloadDraftV1,
 } from "./event-contract.js";
 import {
@@ -21,7 +20,7 @@ const inputKeys = ["correlationId", "eventType", "payload", "streamId"].sort();
 
 export interface AppendAuthoritativeEventInput {
   streamId: string;
-  eventType: AuthoritativeEventTypeV1;
+  eventType: "bridge.observation.accepted.v1";
   payload: BridgeObservationAcceptedPayloadDraftV1;
   correlationId: string;
 }

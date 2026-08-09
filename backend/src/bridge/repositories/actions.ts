@@ -1,4 +1,4 @@
-import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import {
   BridgeRepositoryError,
   invalidRecord,
@@ -143,6 +143,19 @@ export async function findActionRequest(
   }
 }
 
+export async function actionRequestExists(
+  suppliedConnection: Pool | PoolConnection,
+  serverId: string,
+  idempotencyKey: string,
+): Promise<boolean> {
+  const connection = redactedConnection(suppliedConnection as PoolConnection);
+  const [rows] = await connection.execute<RowDataPacket[]>(
+    "SELECT 1 AS present FROM action_requests WHERE server_id = ? AND idempotency_key = ? LIMIT 1",
+    [uuidBuffer(serverId), uuidBuffer(idempotencyKey)],
+  );
+  return rows.length === 1 && Number(rows[0]?.present) === 1;
+}
+
 export async function createActionRequest(
   connection: PoolConnection,
   request: ActionRequest,
@@ -183,12 +196,36 @@ export async function completeActionRequest(
   responsePayload: VersionedPayload,
   completedAt: Date,
 ): Promise<void> {
+  return finalizeActionRequest(connection, actionRequestId, "completed", responseCode, responsePayload, completedAt);
+}
+
+export async function rejectActionRequest(
+  connection: PoolConnection,
+  actionRequestId: string,
+  responseCode: string,
+  responsePayload: VersionedPayload,
+  rejectedAt: Date,
+): Promise<void> {
+  return finalizeActionRequest(connection, actionRequestId, "rejected", responseCode, responsePayload, rejectedAt);
+}
+
+async function finalizeActionRequest(
+  connection: PoolConnection,
+  actionRequestId: string,
+  state: "completed" | "rejected",
+  responseCode: string,
+  responsePayload: VersionedPayload,
+  completedAt: Date,
+): Promise<void> {
   connection = redactedConnection(connection);
   requireVersionedPayload(responsePayload);
-  await connection.execute(
+  const [result] = await connection.execute<ResultSetHeader>(
     `UPDATE action_requests
-     SET state = 'completed', response_code = ?, response_payload = ?, updated_at = ?
+     SET state = ?, response_code = ?, response_payload = ?, updated_at = ?
      WHERE id = ? AND state IN ('received', 'processing')`,
-    [responseCode, JSON.stringify(responsePayload), completedAt, uuidBuffer(actionRequestId)],
+    [state, responseCode, JSON.stringify(responsePayload), completedAt, uuidBuffer(actionRequestId)],
   );
+  if (result.affectedRows !== 1) {
+    throw new BridgeRepositoryError("bridge_repository_invalid_record");
+  }
 }

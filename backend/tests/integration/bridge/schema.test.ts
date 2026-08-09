@@ -1,6 +1,7 @@
 import type mysql from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { acquireWorkerLease } from "../../../src/bridge/repositories/events.js";
+import { countMissingWallets, createMissingWallets } from "../../../src/bridge/repositories/economy.js";
 import { MySqlSkyMpServerMetadataProvider } from "../../../src/bridge/repositories/servers.js";
 import { runMigrations } from "../../../src/db/migrate.js";
 import { withTransaction } from "../../../src/db/transaction.js";
@@ -38,6 +39,135 @@ afterAll(async () => {
 });
 
 describe("SkyMP bridge schema", () => {
+  it("creates signed bigint wallets and immutable balanced economy ledger constraints", async () => {
+    const [columns] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, column_name, column_type
+      FROM information_schema.columns
+      WHERE table_schema = DATABASE() AND table_name IN (
+        'character_wallets', 'economy_transactions', 'economy_ledger_entries'
+      )
+      ORDER BY table_name, ordinal_position
+    `);
+    expect(columns).toEqual(expect.arrayContaining([
+      { table_name: "character_wallets", column_name: "character_id", column_type: "binary(16)" },
+      { table_name: "character_wallets", column_name: "balance_minor", column_type: "bigint(20)" },
+      { table_name: "economy_transactions", column_name: "id", column_type: "binary(16)" },
+      { table_name: "economy_transactions", column_name: "action_request_id", column_type: "binary(16)" },
+      { table_name: "economy_transactions", column_name: "source_character_id", column_type: "binary(16)" },
+      { table_name: "economy_transactions", column_name: "target_character_id", column_type: "binary(16)" },
+      { table_name: "economy_ledger_entries", column_name: "transaction_id", column_type: "binary(16)" },
+      { table_name: "economy_ledger_entries", column_name: "character_id", column_type: "binary(16)" },
+    ]));
+
+    const [indexes] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT table_name, index_name, non_unique, seq_in_index, column_name
+      FROM information_schema.statistics
+      WHERE table_schema = DATABASE() AND table_name IN ('economy_transactions', 'economy_ledger_entries')
+      ORDER BY table_name, index_name, seq_in_index
+    `);
+    expect(indexes.filter((row) => row.table_name === "economy_transactions" && row.index_name === "uq_economy_transactions_action_request"))
+      .toEqual([expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "action_request_id" })]);
+    expect(indexes.filter((row) => row.table_name === "economy_ledger_entries" && row.index_name === "uq_economy_ledger_entries_transaction_character"))
+      .toEqual([
+        expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "transaction_id" }),
+        expect.objectContaining({ non_unique: "0", seq_in_index: 2, column_name: "character_id" }),
+      ]);
+    expect(indexes.filter((row) => row.table_name === "economy_ledger_entries" && row.index_name === "PRIMARY"))
+      .toEqual([
+        expect.objectContaining({ non_unique: "0", seq_in_index: 1, column_name: "transaction_id" }),
+        expect.objectContaining({ non_unique: "0", seq_in_index: 2, column_name: "entry_number" }),
+      ]);
+
+    const [foreignKeys] = await connection.query<mysql.RowDataPacket[]>(`
+      SELECT kcu.table_name, kcu.column_name, kcu.referenced_table_name, rc.delete_rule
+      FROM information_schema.key_column_usage kcu
+      JOIN information_schema.referential_constraints rc
+        ON rc.constraint_schema = kcu.constraint_schema AND rc.constraint_name = kcu.constraint_name
+      WHERE kcu.constraint_schema = DATABASE() AND kcu.table_name IN (
+        'character_wallets', 'economy_transactions', 'economy_ledger_entries'
+      ) AND kcu.referenced_table_name IS NOT NULL
+      ORDER BY kcu.table_name, kcu.column_name
+    `);
+    expect(foreignKeys).toHaveLength(6);
+    expect(foreignKeys.every((foreignKey) => foreignKey.delete_rule === "RESTRICT")).toBe(true);
+  });
+
+  it("rejects invalid wallet and ledger states at the database boundary", async () => {
+    const sourceId = "01987056-0000-7000-8000-000000002111";
+    const targetId = "01987056-0000-7000-8000-000000002112";
+    const serverId = "01987056-0000-7000-8000-000000002113";
+    const actionRequestId = "01987056-0000-7000-8000-000000002114";
+    const transactionId = "01987056-0000-7000-8000-000000002115";
+    const negativeWalletId = "01987056-0000-7000-8000-000000002118";
+    const at = "2026-08-05 00:00:00.000000";
+    await insertAccount(sourceId, "economy-source");
+    await insertAccount(targetId, "economy-target");
+    await insertAccount(negativeWalletId, "economy-negative-wallet");
+    await connection.execute(
+      "INSERT INTO skymp_servers (id, environment, status, public_name, current_key_version, capabilities, created_at, updated_at) VALUES (?, 'test', 'active', 'economy-schema', 'v1', '{\"version\":1,\"allowed\":[]}', ?, ?)",
+      [binaryUuid(serverId), at, at],
+    );
+    await connection.execute(
+      "INSERT INTO action_requests (id, server_id, character_id, idempotency_key, request_digest, action_type, action_version, state, correlation_id, created_at, updated_at) VALUES (?, ?, ?, ?, UNHEX(REPEAT('a', 64)), 'economy.transfer.v1', 1, 'received', ?, ?, ?)",
+      [binaryUuid(actionRequestId), binaryUuid(serverId), binaryUuid(sourceId), binaryUuid("01987056-0000-7000-8000-000000002116"), binaryUuid("01987056-0000-7000-8000-000000002117"), at, at],
+    );
+    await connection.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, 0, 1, ?, ?), (?, 0, 1, ?, ?)",
+      [binaryUuid(sourceId), at, at, binaryUuid(targetId), at, at],
+    );
+    await expect(connection.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, -1, 1, ?, ?)",
+      [binaryUuid(negativeWalletId), at, at],
+    )).rejects.toThrow();
+    await connection.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, 0, 1, ?, ?)",
+      [binaryUuid(negativeWalletId), at, at],
+    );
+    await expect(connection.execute(
+      "INSERT INTO economy_transactions (id, action_request_id, source_character_id, target_character_id, amount_minor, correlation_id, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+      [binaryUuid(transactionId), binaryUuid(actionRequestId), binaryUuid(sourceId), binaryUuid(targetId), binaryUuid("01987056-0000-7000-8000-000000002119"), at],
+    )).rejects.toThrow();
+    await expect(connection.execute(
+      "INSERT INTO economy_transactions (id, action_request_id, source_character_id, target_character_id, amount_minor, correlation_id, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+      [binaryUuid(transactionId), binaryUuid(actionRequestId), binaryUuid(sourceId), binaryUuid(sourceId), binaryUuid("01987056-0000-7000-8000-000000002119"), at],
+    )).rejects.toThrow();
+    await connection.execute(
+      "INSERT INTO economy_transactions (id, action_request_id, source_character_id, target_character_id, amount_minor, correlation_id, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+      [binaryUuid(transactionId), binaryUuid(actionRequestId), binaryUuid(sourceId), binaryUuid(targetId), binaryUuid("01987056-0000-7000-8000-000000002119"), at],
+    );
+    await expect(connection.execute(
+      "INSERT INTO economy_ledger_entries (transaction_id, entry_number, character_id, delta_minor, balance_after_minor, wallet_version) VALUES (?, 0, ?, -1, 0, 2)",
+      [binaryUuid(transactionId), binaryUuid(sourceId)],
+    )).rejects.toThrow();
+    await expect(connection.execute(
+      "INSERT INTO economy_ledger_entries (transaction_id, entry_number, character_id, delta_minor, balance_after_minor, wallet_version) VALUES (?, 1, ?, -1, -1, 2)",
+      [binaryUuid(transactionId), binaryUuid(sourceId)],
+    )).rejects.toThrow();
+  });
+
+  it("reconciles missing wallets without changing existing wallet state", async () => {
+    const existingId = "01987056-0000-7000-8000-000000002121";
+    const missingId = "01987056-0000-7000-8000-000000002122";
+    const at = new Date("2026-08-05T00:00:00.000Z");
+    await insertAccount(existingId, "wallet-existing");
+    await insertAccount(missingId, "wallet-missing");
+    await connection.execute(
+      "INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES (?, 77, 9, ?, ?)",
+      [binaryUuid(existingId), at, at],
+    );
+    await expect(countMissingWallets(connection)).resolves.toBe(1);
+    await expect(createMissingWallets(connection, at)).resolves.toBe(1);
+    await expect(countMissingWallets(connection)).resolves.toBe(0);
+    const [wallets] = await connection.query<mysql.RowDataPacket[]>(
+      "SELECT character_id, balance_minor, version FROM character_wallets WHERE character_id IN (?, ?) ORDER BY character_id",
+      [binaryUuid(existingId), binaryUuid(missingId)],
+    );
+    expect(wallets).toEqual([
+      { character_id: binaryUuid(existingId), balance_minor: "77", version: "9" },
+      { character_id: binaryUuid(missingId), balance_minor: "0", version: "1" },
+    ]);
+  });
+
   it("uses durable UTF-8 tables with the required uniqueness, keys, and indexes", async () => {
     const [tables] = await connection.query<mysql.RowDataPacket[]>(`
       SELECT table_name, engine, table_collation

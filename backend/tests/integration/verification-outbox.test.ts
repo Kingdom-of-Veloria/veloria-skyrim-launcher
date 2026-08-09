@@ -3,9 +3,10 @@ import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RowDataPacket } from "mysql2/promise";
+import type { Pool, RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runMigrations } from "../../src/db/migrate.js";
+import { withTransaction } from "../../src/db/transaction.js";
 import type { Mailer, VerificationMail } from "../../src/mail/mailer.js";
 import { EmailOutboxDispatcher, encryptVerificationMail } from "../../src/mail/outbox.js";
 import {
@@ -66,6 +67,35 @@ function pending(
   };
 }
 
+async function seedVersion4PendingRegistration(pool: Pool, input: PendingRegistration): Promise<void> {
+  await withTransaction(pool, async (connection) => {
+    await connection.execute(
+      `INSERT INTO accounts (
+         id, email_display, email_normalized, character_name_display, character_name_normalized,
+         password_hash, email_verified_at, state, game_ready, version, created_at, updated_at,
+         terms_version, terms_accepted_at
+       ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'active', 0, 1, ?, ?, ?, ?)`,
+      [binaryUuid(input.accountId), input.emailDisplay, Buffer.from(input.emailNormalized),
+        input.characterNameDisplay, Buffer.from(input.characterNameNormalized), input.passwordHash,
+        input.createdAt, input.createdAt, input.termsVersion, input.termsAcceptedAt],
+    );
+    await connection.execute(
+      `INSERT INTO email_verifications (id, token_digest, account_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [binaryUuid(input.verificationId), Buffer.from(input.tokenDigest), binaryUuid(input.accountId),
+        input.verificationExpiresAt, input.createdAt],
+    );
+    await connection.execute(
+      `INSERT INTO email_outbox (
+         id, dedupe_key, nonce, ciphertext, auth_tag, available_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [binaryUuid(input.outbox.id), Buffer.from(input.outbox.dedupeKey), Buffer.from(input.outbox.nonce),
+        Buffer.from(input.outbox.ciphertext), Buffer.from(input.outbox.tag), input.outbox.availableAt,
+        input.outbox.createdAt],
+    );
+  });
+}
+
 class RecordingMailer implements Mailer {
   readonly sent: VerificationMail[] = [];
   async sendVerification(message: VerificationMail): Promise<void> {
@@ -103,17 +133,16 @@ describe("verification-aware email outbox", () => {
         await copyFile(join(source, name), join(legacyMigrations, name));
       }
       await runMigrations(legacyDatabase.pool, { migrationsDirectory: legacyMigrations });
-      const legacyRegistrations = new MySqlRegistrationRepository(legacyDatabase.pool);
       const id = "01987056-0000-7000-8000-000000000751";
       const unleasedId = "01987056-0000-7000-8000-000000000754";
-      await legacyRegistrations.createPending(pending(
+      await seedVersion4PendingRegistration(legacyDatabase.pool, pending(
         "01987056-0000-7000-8000-000000000750",
         id,
         "v4-lease",
         "H".repeat(43),
         new Date("2026-08-04T04:00:00.000Z"),
       ));
-      await legacyRegistrations.createPending(pending(
+      await seedVersion4PendingRegistration(legacyDatabase.pool, pending(
         "01987056-0000-7000-8000-000000000755",
         unleasedId,
         "v4-unleased",

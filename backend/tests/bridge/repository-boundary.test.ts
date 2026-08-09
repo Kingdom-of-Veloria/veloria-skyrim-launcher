@@ -10,6 +10,7 @@ import {
   reserveNextSequence,
 } from "../../src/bridge/repositories/events.js";
 import { createSecurityNonce } from "../../src/bridge/repositories/nonces.js";
+import { lockEconomyTransferAuthority, persistEconomyTransfer } from "../../src/bridge/repositories/economy.js";
 import {
   createSkyMpServer,
   findSkyMpServer,
@@ -264,6 +265,84 @@ describe("SkyMP bridge repository boundary", () => {
       binaryUuid(request.idempotencyKey),
     ]);
     expect(executed[0]?.[11]).toEqual(binaryUuid(request.correlationId));
+  });
+
+  it("persists a balanced economy transfer through one supplied connection using binary UUIDs and bigint strings", async () => {
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        calls.push({ sql, values });
+        return [{ affectedRows: 1 }];
+      },
+    };
+    const input = {
+      transactionId: "01987056-0000-7000-8000-000000000080",
+      actionRequestId: "01987056-0000-7000-8000-000000000081",
+      sourceCharacterId: "01987056-0000-7000-8000-000000000082",
+      targetCharacterId: "01987056-0000-7000-8000-000000000083",
+      amountMinor: 9_007_199_254_740_993n,
+      sourceBeforeMinor: 9_007_199_254_740_994n,
+      sourceAfterMinor: 1n,
+      targetBeforeMinor: 2n,
+      targetAfterMinor: 9_007_199_254_740_995n,
+      sourceBeforeVersion: 5n,
+      sourceAfterVersion: 6n,
+      targetBeforeVersion: 8n,
+      targetAfterVersion: 9n,
+      correlationId: "01987056-0000-7000-8000-000000000084",
+      createdAt: new Date("2026-08-05T00:00:00.000Z"),
+    };
+    await expect(persistEconomyTransfer(connection as never, input)).resolves.toEqual(input);
+    expect(calls).toHaveLength(5);
+    expect(calls.every(({ values }) => values.some((value) => Buffer.isBuffer(value)))).toBe(true);
+    expect(JSON.stringify(calls.map(({ values }) => values.map((value) => typeof value === "string" ? value : null))))
+      .toContain("9007199254740993");
+    expect(calls.map(({ sql }) => sql).join("\n")).not.toMatch(/BEGIN|COMMIT|ROLLBACK/iu);
+  });
+
+  it("locks economy accounts, server, and bindings in deterministic binary order on the supplied connection", async () => {
+    const sourceCharacterId = "01987056-0000-7000-8000-000000000093";
+    const targetCharacterId = "01987056-0000-7000-8000-000000000092";
+    const sourceBindingId = "01987056-0000-7000-8000-000000000091";
+    const targetBindingId = "01987056-0000-7000-8000-000000000090";
+    const serverId = "01987056-0000-7000-8000-000000000094";
+    const at = new Date("2026-08-05T00:00:00.000Z");
+    const calls: Array<{ sql: string; values: unknown[] }> = [];
+    const eligible = (id: string) => ({
+      id: binaryUuid(id), state: "active", game_ready: 1, whitelist_state: "approved", email_verified_at: at,
+    });
+    const binding = (id: string, characterId: string, actorReference: string) => ({
+      id: binaryUuid(id), server_id: binaryUuid(serverId), account_id: binaryUuid(characterId),
+      character_id: binaryUuid(characterId), actor_reference: actorReference, state: "active",
+      expires_at: new Date("2026-08-05T00:05:00.000Z"),
+    });
+    const connection = {
+      execute: async (sql: string, values: unknown[]) => {
+        calls.push({ sql, values });
+        if (sql.includes("FROM accounts")) return [[eligible(targetCharacterId), eligible(sourceCharacterId)]];
+        if (sql.includes("FROM skymp_servers")) return [[{ id: binaryUuid(serverId), status: "active" }]];
+        return [[binding(targetBindingId, targetCharacterId, "actor:target"), binding(sourceBindingId, sourceCharacterId, "actor:source")]];
+      },
+    };
+    await expect(lockEconomyTransferAuthority(connection as never, {
+      serverId,
+      sourceCharacterId,
+      sourceBindingId,
+      hint: {
+        sourceActorReference: "actor:source",
+        targetActorReference: "actor:target",
+        targetBindingId,
+        targetAccountId: targetCharacterId,
+        targetCharacterId,
+      },
+      clock: { now: () => at },
+    })).resolves.toMatchObject({ sourceCharacterId, targetCharacterId });
+    expect(calls.map(({ sql }) => sql.match(/FROM (accounts|skymp_servers|game_connections)/u)?.[1])).toEqual([
+      "accounts", "skymp_servers", "game_connections",
+    ]);
+    expect(calls[0]?.values).toEqual([binaryUuid(targetCharacterId), binaryUuid(sourceCharacterId)]);
+    expect(calls[2]?.values).toEqual([binaryUuid(targetBindingId), binaryUuid(sourceBindingId)]);
+    expect(calls.map(({ sql }) => sql).join("\n")).not.toMatch(/BEGIN|COMMIT|ROLLBACK/iu);
   });
 
   it("fails closed when action JSON is malformed without exposing database details", async () => {
