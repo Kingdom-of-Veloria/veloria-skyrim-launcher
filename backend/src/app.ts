@@ -97,6 +97,7 @@ import { createEconomyTransferRegistration } from "./bridge/actions/economy-tran
 import { createInventoryDropRegistration } from "./bridge/actions/inventory-drop.js";
 import { createWorldDropClaimRegistration } from "./bridge/actions/world-drop-claim.js";
 import type { ChannelKeyProvider } from "./bridge/events/event-mac.js";
+import { BridgeReadiness } from "./bridge/operations/bridge-readiness.js";
 
 export interface BridgeDependencies {
   redis: RedisStore;
@@ -114,6 +115,7 @@ declare module "fastify" {
 
 export interface BuildAppOptions {
   mode: "development" | "production" | "test";
+  readiness?: BridgeReadiness;
   dependencies?: Partial<BridgeDependencies>;
   skyMpAuthentication?: {
     serverKeys: ServerKeyProvider;
@@ -427,6 +429,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   let skyMpWorldCells = options.skyMpWorldCells;
   let skyMpEventChannels = options.skyMpEventChannels;
   let productionLiveChannels: LiveEventChannelRegistry | undefined;
+  let bridgeHealthProbe: BridgeHealthProbeWorker | undefined;
   const productionWorkers: SupervisedWorker[] = [];
   if (options.authoritativeSkyMpAdmission) {
     try {
@@ -447,13 +450,14 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     const pool = options.authoritativeSkyMpAuthentication?.databasePool;
     const channelKeysFile = options.authoritativeSkyMpAuthentication?.channelKeysFile;
     if (!pool || !productionRedis || !channelKeysFile) throw new Error("bridge_dependencies_required");
-    productionWorkers.push(new BridgeHealthProbeWorker({
+    bridgeHealthProbe = new BridgeHealthProbeWorker({
       redis: productionRedis,
       pool,
       telemetry: bridgeMetrics,
       environment: options.mode,
       intervalMs: 5_000,
-    }));
+    });
+    productionWorkers.push(bridgeHealthProbe);
     const channelKeys = new FileChannelKeyProvider(channelKeysFile);
     skyMpActions = new MySqlSkyMpActionService({
       pool,
@@ -654,6 +658,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       }
     : undefined;
   const lifecycle = options.bridgeLifecycle ?? productionLifecycle;
+  let workerSupervisor: WorkerSupervisor | undefined;
   if (lifecycle) {
     const sockets = options.bridgeLifecycle
       ? {
@@ -671,12 +676,26 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       redis: dependencies.redis,
       clock: dependencies.clock,
     });
+    workerSupervisor = supervisor;
     await app.register(createBridgeLifecyclePlugin(supervisor).plugin);
   } else {
     app.addHook("onClose", async () => {
       await dependencies.redis.close();
     });
   }
+  const authoritativePool = options.authoritativeSkyMpAuthentication?.databasePool;
+  const readiness = options.readiness ?? (authoritativePool ? new BridgeReadiness({
+    mysql: { probe: async () => { await authoritativePool.query("SELECT 1 AS healthy"); return true; } },
+    ...(options.authoritativeSkyMpAuthentication?.redisUrl
+      ? { redis: { probe: async () => await dependencies.redis.ping() } }
+      : {}),
+    workerSample: () => {
+      const sample = bridgeHealthProbe?.latestSample();
+      return sample ? { ...sample, failed: sample.failed || workerSupervisor?.workerFailed === true } : undefined;
+    },
+    shutdownStarted: () => app.bridgeLifecycle?.closing === true,
+    clock: { nowMs: () => dependencies.clock.now().getTime() },
+  }) : undefined);
   try {
     await app.register(rawBodyDigestPlugin);
     let allowedOrigins: ReadonlySet<string> | undefined;
@@ -707,7 +726,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       });
       if (!lifecycle) app.addHook("onClose", async () => { await databasePool.end(); });
     }
-    await app.register(healthRoute);
+    await app.register(healthRoute, { readiness });
     if (registrationService) {
       await registerRegistrationRoute(app, registrationService);
       await registerVerificationRoutes(app, registrationService);

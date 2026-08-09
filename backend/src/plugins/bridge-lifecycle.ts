@@ -3,6 +3,7 @@ import type { WorkerSupervisor } from "../workers/worker-supervisor.js";
 
 export interface BridgeLifecycleController {
   readonly closing: boolean;
+  readonly workerFailed: boolean;
   beginShutdown(): Promise<void>;
 }
 
@@ -26,6 +27,7 @@ export function createBridgeLifecyclePlugin(supervisor: WorkerSupervisor): {
 } {
   const controller: BridgeLifecycleController = {
     get closing() { return supervisor.closing; },
+    get workerFailed() { return supervisor.workerFailed; },
     beginShutdown: () => supervisor.shutdown(),
   };
   const plugin: FastifyPluginAsync = async (app) => {

@@ -31,6 +31,7 @@ export class WorkerSupervisor {
   readonly #abort = new AbortController();
   #started = false;
   #closing = false;
+  #workerFailed = false;
   #shutdown: Promise<void> | undefined;
 
   constructor(private readonly options: {
@@ -51,7 +52,7 @@ export class WorkerSupervisor {
     if (this.#started) return;
     this.#started = true;
     for (const worker of this.options.workers) {
-      Promise.resolve(worker.start(this.#abort.signal)).catch(() => {});
+      Promise.resolve(worker.start(this.#abort.signal)).catch(() => { this.#workerFailed = true; });
     }
   }
 
@@ -60,6 +61,7 @@ export class WorkerSupervisor {
   }
 
   get closing(): boolean { return this.#closing; }
+  get workerFailed(): boolean { return this.#workerFailed; }
 
   shutdown(): Promise<void> {
     this.#shutdown ??= this.performShutdown();

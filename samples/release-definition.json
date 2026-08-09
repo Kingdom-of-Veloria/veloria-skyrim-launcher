@@ -13,7 +13,7 @@
     "port": 7777
   },
   "authentication": {
-    "ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"
+    "ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"
   },
   "signing_key_id": "veloria-launcher-test-2026-01",
   "managed_assets": [

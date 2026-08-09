@@ -1,5 +1,5 @@
 {
-  "origin": "https://account.kingdomsofveloria.com",
+  "origin": "https://api.kingdomsofveloria.com",
   "login": {
     "method": "POST",
     "path": "/auth/launcher/login",

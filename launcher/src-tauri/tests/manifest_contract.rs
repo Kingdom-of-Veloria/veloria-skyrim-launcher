@@ -13,7 +13,7 @@ const VALID_MANIFEST: &str = r#"{
   "minimum_launcher_version": "0.1.0",
   "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
   "game_server": {"host": "play.kingdomsofveloria.com", "port": 7777},
-  "authentication": {"ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"},
+  "authentication": {"ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"},
   "signing_key_id": "veloria-launcher-test-2026-01",
   "policy_defaults": {
     "managed-strict": {"enforce_integrity": true, "block_on_mismatch": true, "auto_repair": true},

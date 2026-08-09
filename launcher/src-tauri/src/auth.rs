@@ -5,7 +5,7 @@ use zeroize::Zeroize;
 
 use crate::credentials::RefreshCredential;
 
-const ACCOUNT_ORIGIN: &str = "https://account.kingdomsofveloria.com";
+const ACCOUNT_ORIGIN: &str = "https://api.kingdomsofveloria.com";
 const MAX_REFRESH_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_ACCESS_SECONDS: i64 = 15 * 60;
 

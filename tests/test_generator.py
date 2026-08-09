@@ -18,7 +18,7 @@ def definition_for(path: str = "Data/Veloria/sample-core.txt") -> dict:
         "minimum_launcher_version": "0.1.2",
         "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
         "game_server": {"host": "74.208.126.158", "port": 7777},
-        "authentication": {"ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"},
+        "authentication": {"ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"},
         "signing_key_id": "veloria-launcher-2026-01",
         "managed_assets": [{
             "id": "veloria.sample-core", "name": "Sample", "version": "1.0.0",

@@ -2,16 +2,17 @@ use chrono::{TimeZone, Utc};
 use veloria_launcher_lib::auth::{parse_login_response, AuthErrorCode, AuthPolicy};
 
 #[test]
-fn production_auth_policy_accepts_only_the_account_https_origin() {
+fn production_auth_policy_accepts_only_the_api_https_origin() {
     assert!(AuthPolicy::production()
-        .validate_url("https://account.kingdomsofveloria.com/auth/launcher/login")
+        .validate_url("https://api.kingdomsofveloria.com/auth/launcher/login")
         .is_ok());
 
     for rejected in [
-        "http://account.kingdomsofveloria.com/auth/launcher/login",
+        "http://api.kingdomsofveloria.com/auth/launcher/login",
         "https://evil.example/auth/launcher/login",
-        "https://account.kingdomsofveloria.com.evil.example/auth/launcher/login",
-        "https://user:pass@account.kingdomsofveloria.com/auth/launcher/login",
+        "https://api.kingdomsofveloria.com.evil.example/auth/launcher/login",
+        "https://user:pass@api.kingdomsofveloria.com/auth/launcher/login",
+        "https://account.kingdomsofveloria.com/auth/launcher/login",
     ] {
         assert!(
             AuthPolicy::production().validate_url(rejected).is_err(),

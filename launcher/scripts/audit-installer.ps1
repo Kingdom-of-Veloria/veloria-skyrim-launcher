@@ -111,7 +111,7 @@ foreach ($handler in @('login', 'restore_session', 'verify_installation', 'repai
 }
 
 $authSource = Get-Content -Raw -LiteralPath (Join-Path $launcherRoot 'src-tauri\src\auth.rs')
-if ($authSource.IndexOf('https://account.kingdomsofveloria.com', [StringComparison]::Ordinal) -lt 0) {
+if ($authSource.IndexOf('https://api.kingdomsofveloria.com', [StringComparison]::Ordinal) -lt 0) {
     Add-Failure 'The production account origin is not pinned in the native client.'
 }
 

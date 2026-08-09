@@ -39,6 +39,7 @@ function statisticsRows(result: unknown): readonly OutboxStatisticsRow[] {
 export class BridgeHealthProbeWorker {
   #run: Promise<void> | undefined;
   #activeProbe: Promise<void> = Promise.resolve();
+  #lastSampleAtMs: number | undefined;
 
   constructor(private readonly options: {
     redis: HealthProbeRedis;
@@ -81,7 +82,10 @@ export class BridgeHealthProbeWorker {
       mysqlHealthy = true;
     } catch { /* Runtime outage. */ }
     this.observe("mysql_health", mysqlHealthy ? 1 : 0);
-    if (!mysqlHealthy) return;
+    if (!mysqlHealthy) {
+      this.#lastSampleAtMs = Date.now();
+      return;
+    }
 
     try {
       const result = await this.options.pool.execute(
@@ -141,6 +145,11 @@ export class BridgeHealthProbeWorker {
     } catch {
       // Sampling cannot gate authoritative outbox delivery or stop future probes.
     }
+    this.#lastSampleAtMs = Date.now();
+  }
+
+  latestSample(): { sampledAtMs: number; failed: false } | undefined {
+    return this.#lastSampleAtMs === undefined ? undefined : { sampledAtMs: this.#lastSampleAtMs, failed: false };
   }
 
   private observe(

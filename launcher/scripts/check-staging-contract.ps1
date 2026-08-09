@@ -2,7 +2,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$origin = 'https://account.kingdomsofveloria.com'
+$origin = 'https://api.kingdomsofveloria.com'
 $checks = @(
     @{ Name = 'login'; Path = '/auth/launcher/login'; Body = '{"identity":"","password":""}' },
     @{ Name = 'refresh'; Path = '/auth/launcher/refresh'; Body = '{"refreshToken":""}' },

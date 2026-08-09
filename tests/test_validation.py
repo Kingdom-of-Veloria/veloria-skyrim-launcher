@@ -19,7 +19,7 @@ def valid_definition() -> dict:
         "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
         "game_server": {"host": "74.208.126.158", "port": 7777},
         "authentication": {
-            "ticket_endpoint": "https://account.kingdomsofveloria.com/auth/game-ticket"
+            "ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"
         },
         "signing_key_id": "veloria-launcher-2026-01",
         "managed_assets": [
