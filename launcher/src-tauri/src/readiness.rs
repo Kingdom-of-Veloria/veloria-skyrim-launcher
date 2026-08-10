@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::manifest::ManagedAsset;
+use crate::prerequisites::{GateState, PrerequisiteSummary};
 use crate::verifier::{IntegrityStatus, VerificationReport};
 
 const SKYMP_CLIENT: &str = "Data/Platform/Plugins/skymp5-client.js";
@@ -18,6 +19,59 @@ pub struct ClientReadiness {
 }
 
 pub fn evaluate_client_readiness(
+    assets: &[ManagedAsset],
+    report: &VerificationReport,
+    prerequisites: &PrerequisiteSummary,
+) -> ClientReadiness {
+    let mut missing_components: Vec<String> = prerequisites
+        .gates()
+        .iter()
+        .filter(|gate| gate.state != GateState::Ready)
+        .map(|gate| gate.component_id.clone())
+        .collect();
+    let skse_ready = ["skyrim-runtime", "skse-skymp"]
+        .iter()
+        .all(|component_id| prerequisites.gate(component_id).state == GateState::Ready);
+    let prerequisites_ready = prerequisites.all_ready();
+
+    let required_veloria: Vec<&ManagedAsset> = assets
+        .iter()
+        .filter(|asset| asset.required && asset.redistribution == "veloria-owned")
+        .collect();
+    let veloria_contract_present = !required_veloria.is_empty();
+    let mut veloria_files_valid = true;
+    for asset in required_veloria {
+        let valid = report.components.iter().any(|component| {
+            component.component_id == asset.id && component.status == IntegrityStatus::Valid
+        });
+        if !valid {
+            veloria_files_valid = false;
+            missing_components.push(asset.id.clone());
+        }
+    }
+
+    missing_components.sort();
+    missing_components.dedup();
+    let skymp_ready = prerequisites_ready && veloria_contract_present && veloria_files_valid;
+    let mut blocking_reasons = Vec::new();
+    if !prerequisites_ready {
+        blocking_reasons.push("Resolve the required Skyrim prerequisites manually.".to_owned());
+    }
+    if !veloria_contract_present {
+        blocking_reasons.push("The signed Veloria release is incomplete.".to_owned());
+    } else if !veloria_files_valid {
+        blocking_reasons.push("Repair the signed Veloria files.".to_owned());
+    }
+
+    ClientReadiness {
+        skse_ready,
+        skymp_ready,
+        missing_components,
+        blocking_reasons,
+    }
+}
+
+pub(crate) fn evaluate_production_client_readiness(
     game_root: &Path,
     assets: &[ManagedAsset],
     report: &VerificationReport,

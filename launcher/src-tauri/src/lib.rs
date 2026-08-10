@@ -6,6 +6,7 @@ pub mod launch;
 pub mod local_profile;
 pub mod manifest;
 pub mod paths;
+pub mod prerequisites;
 pub mod readiness;
 pub mod repair;
 pub mod ticket;
