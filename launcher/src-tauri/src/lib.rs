@@ -3,6 +3,7 @@ pub mod auth;
 pub mod commands;
 pub mod credentials;
 pub mod launch;
+pub mod local_profile;
 pub mod manifest;
 pub mod paths;
 pub mod readiness;
