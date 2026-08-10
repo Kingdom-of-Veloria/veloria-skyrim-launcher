@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$LocalReleaseRoot = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $launcherRoot = Split-Path -Parent $PSScriptRoot
@@ -9,6 +11,9 @@ $bundleRoot = Join-Path $launcherRoot 'src-tauri\target\release\bundle'
 $failures = [System.Collections.Generic.List[string]]::new()
 $manifestPath = Join-Path $launcherRoot 'public\manifest-v2.json'
 $signaturePath = Join-Path $launcherRoot 'public\manifest-v2.sig'
+$wallpaperPath = Join-Path $launcherRoot 'src\assets\veloria-local-test-wallpaper.png'
+$expectedWallpaperSha256 = '3e7a63036dbc1eded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288'
+$expectedWallpaperLength = 2728524
 $requiredSource = @(
     'src-tauri\src\auth.rs',
     'src-tauri\src\admission.rs',
@@ -34,6 +39,18 @@ if ($config.version -ne '0.2.0') {
 }
 if ($config.identifier -ne 'com.kingdomsofveloria.launcher') {
     Add-Failure 'The application identifier changed unexpectedly.'
+}
+if ($config.app.windows[0].title -notmatch 'Local Staff Test') {
+    Add-Failure 'The LOCAL STAFF TEST window label is missing.'
+}
+if (-not (Test-Path -LiteralPath $wallpaperPath -PathType Leaf)) {
+    Add-Failure 'The approved local launcher wallpaper is missing.'
+} else {
+    $wallpaper = Get-Item -LiteralPath $wallpaperPath
+    $wallpaperHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $wallpaperPath).Hash.ToLowerInvariant()
+    if ($wallpaperHash -ne $expectedWallpaperSha256 -or $wallpaper.Length -ne $expectedWallpaperLength) {
+        Add-Failure 'The approved local launcher wallpaper bytes changed.'
+    }
 }
 foreach ($relative in $requiredSource) {
     if (-not (Test-Path -LiteralPath (Join-Path $launcherRoot $relative) -PathType Leaf)) {
@@ -78,10 +95,29 @@ $files = foreach ($root in $scanRoots) {
     }
 }
 
-$forbiddenExtensions = @('.esm', '.bsa', '.ba2', '.pem', '.key', '.asar')
+$forbiddenExtensions = @('.esm', '.bsa', '.ba2', '.pem', '.key', '.asar', '.7z')
 foreach ($file in $files) {
     if ($forbiddenExtensions -contains $file.Extension.ToLowerInvariant()) {
         Add-Failure "Forbidden packaged file type: $($file.FullName)"
+    }
+}
+
+$forbiddenBundleNames = @(
+    'local-test-profile.json',
+    'skse64_loader.exe',
+    'Open Cities Skyrim.esp',
+    'auth-data-no-load.js',
+    'cmd.exe',
+    'powershell.exe',
+    'session-ticket.txt',
+    'pairing-code.txt',
+    'password.txt'
+)
+if (Test-Path -LiteralPath $bundleRoot -PathType Container) {
+    foreach ($name in $forbiddenBundleNames) {
+        if (Get-ChildItem -LiteralPath $bundleRoot -Recurse -File -Filter $name) {
+            Add-Failure "Forbidden bundled file detected: $name"
+        }
     }
 }
 
@@ -112,6 +148,38 @@ foreach ($handler in @('login', 'restore_session', 'verify_installation', 'repai
 $authSource = Get-Content -Raw -LiteralPath (Join-Path $launcherRoot 'src-tauri\src\auth.rs')
 if ($authSource.IndexOf('https://api.kingdomsofveloria.com', [StringComparison]::Ordinal) -lt 0) {
     Add-Failure 'The production account origin is not pinned in the native client.'
+}
+
+if ($LocalReleaseRoot) {
+    $resolvedReleaseRoot = (Resolve-Path -LiteralPath $LocalReleaseRoot).Path
+    $profilePath = Join-Path $resolvedReleaseRoot 'local-test-profile.json'
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
+        Add-Failure 'The Local Staff Test capsule profile is missing.'
+    } else {
+        $profile = Get-Content -Raw -LiteralPath $profilePath | ConvertFrom-Json
+        if ($profile.label -ne 'LOCAL STAFF TEST') {
+            Add-Failure 'The capsule is not labeled LOCAL STAFF TEST.'
+        }
+        foreach ($property in @('apiOrigin', 'websocketOrigin', 'manifestUrl')) {
+            $value = [string]$profile.$property
+            $uri = $null
+            if (-not [Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -or
+                @('127.0.0.1', 'localhost') -notcontains $uri.Host) {
+                Add-Failure "The local capsule endpoint is not loopback-only: $property"
+            }
+        }
+        if (@('127.0.0.1', 'localhost') -notcontains [string]$profile.skyMpHost) {
+            Add-Failure 'The local capsule SkyMP host is not loopback-only.'
+        }
+    }
+    $privateFiles = @(Get-ChildItem -LiteralPath $resolvedReleaseRoot -Recurse -File | Where-Object {
+        @('.pem', '.key') -contains $_.Extension.ToLowerInvariant() -or
+        $_.Name -match '(?i)private|secret|ticket|password|pairing-code'
+    })
+    $privateKeyRetained = $privateFiles.Count -gt 0
+    if ($privateKeyRetained) {
+        Add-Failure 'The local capsule retained a private key or plaintext credential artifact.'
+    }
 }
 
 if ($failures.Count -gt 0) {

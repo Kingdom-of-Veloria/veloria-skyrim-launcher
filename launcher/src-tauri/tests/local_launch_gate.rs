@@ -1,6 +1,8 @@
 use chrono::{Duration, TimeZone, Utc};
 use veloria_launcher_lib::readiness::{evaluate_launch_gate, LaunchGateInput};
 
+type GateInvalidator = (&'static str, Box<dyn Fn(&mut LaunchGateInput)>);
+
 fn now() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 8, 10, 12, 0, 0)
         .single()
@@ -32,7 +34,7 @@ fn all_six_fresh_bound_gates_are_required_for_play() {
     assert!(snapshot.all_ready());
     assert!(snapshot.blocking_codes.is_empty());
 
-    let cases: Vec<(&str, Box<dyn Fn(&mut LaunchGateInput)>)> = vec![
+    let cases: Vec<GateInvalidator> = vec![
         (
             "profile_unavailable",
             Box::new(|input| input.profile_expires_at = None),

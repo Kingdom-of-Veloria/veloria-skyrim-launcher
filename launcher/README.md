@@ -1,6 +1,8 @@
 # Kingdoms of Veloria Launcher
 
-This directory contains the Windows-first Tauri 2 launcher integrity milestone.
+This directory contains the Windows-first Tauri 2 launcher. The current Target 1 profile is an **Unsigned Local Staff Test installer** for direct or Vortex deployments only.
+
+SKSE, SkyMP, Open Cities Skyrim, and all Nexus content are third-party prerequisites. These third-party prerequisites are installed manually by each authorized tester. The launcher scans them read-only and never downloads, repairs, bundles, or redistributes them. Mod Organizer 2 is not supported in Target 1; use a direct or Vortex deployment.
 
 ## Current test-build capabilities
 
@@ -50,6 +52,8 @@ pnpm tauri build --bundles nsis
 The setup executable is generated under `src-tauri\target\release\bundle\nsis\`.
 
 This private test installer is not code-signed. Windows may therefore display a Microsoft Defender SmartScreen **Unknown publisher** warning. A successful build proves the local integration only; it does not prove that the production account routes, signed asset release, or two-client SkyMP synchronization are live.
+
+For the exact Local Staff Test sequence, including secure staff credential prompts, ephemeral capsule creation, loopback artifact service, launcher selection, verification, repair, launch, and one-time game link approval, follow `..\ops\staff-alpha\README.md`. Never place a password, signing key, pairing code, or production credential on a command line.
 
 ## Prepare a staff-alpha manifest
 

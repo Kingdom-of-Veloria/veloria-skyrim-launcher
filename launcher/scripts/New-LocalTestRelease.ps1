@@ -43,7 +43,7 @@ try {
     try {
         & $pnpm tauri build --bundles nsis --features local-staff-test
         if ($LASTEXITCODE -ne 0) { throw 'local_launcher_build_failed' }
-        & powershell -NoProfile -ExecutionPolicy Bypass -File '.\scripts\audit-installer.ps1'
+        & powershell -NoProfile -ExecutionPolicy Bypass -File '.\scripts\audit-installer.ps1' -LocalReleaseRoot $releaseRoot
         if ($LASTEXITCODE -ne 0) { throw 'local_installer_audit_failed' }
     } finally { Pop-Location }
     if (Get-ChildItem -LiteralPath $releaseRoot -Recurse -Filter '*.pem') {

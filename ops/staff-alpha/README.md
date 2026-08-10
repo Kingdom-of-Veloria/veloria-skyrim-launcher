@@ -54,7 +54,44 @@ Activate only those two local identities from an interactive console after the s
 
 The wrapper prompts twice without echo, sends the two records only through anonymous child stdin, and stores only Argon2id hashes in `veloria_staff_alpha`. It accepts no password argument and writes no password or hash to evidence.
 
-## 5. Build the deterministic SkyMP bridge package
+The wrapper uses `Read-Host -AsSecureString`; do not substitute plaintext command arguments.
+
+## 5. Build the Local Staff Test launcher and ephemeral capsule
+
+Confirm `node --version` is `v22.23.2` and `pnpm --version` is `11.9.0`, then run:
+
+```powershell
+.\launcher\scripts\New-LocalTestRelease.ps1 `
+  -NodePath 'F:\tools\node-v22.23.2-win-x64\node.exe' `
+  -PnpmPath (Get-Command pnpm.cmd).Source `
+  -PythonPath (Get-Command python).Source
+```
+
+The build embeds the expiring `LOCAL STAFF TEST` profile and its public verification key. The ephemeral private key must be deleted by the capsule builder. The unsigned installer is test-only and is never a trusted production release.
+
+## 6. Start the loopback artifact server
+
+```powershell
+.\launcher\scripts\Start-LocalArtifactServer.ps1 `
+  -ReleaseRoot "$PWD\.staff-alpha\local-release"
+```
+
+Keep this terminal open. It serves exact signed Veloria-owned artifacts only on loopback. Start the Fastify backend and SkyMP server separately using their approved local configuration; the launcher does not start Docker, MariaDB, Redis, Fastify, or SkyMP.
+
+## 7. Launch and approve the game link
+
+Install the unsigned launcher on the staff PC. In the launcher:
+
+1. Select Skyrim from a direct or Vortex deployment.
+2. Resolve SKSE, SkyMP, and Open Cities findings manually. Mod Organizer 2 is not supported in Target 1; use direct or Vortex.
+3. Sign in with a synthetic staff account, then select **Verify**.
+4. Use repair only for signed Veloria-owned files; third-party files remain read-only.
+5. Select **PLAY LOCAL TEST** only when all six fresh gates pass.
+6. After Skyrim starts, enter the displayed code in **Approve Game Link**. The code is cleared before the network request and is never persisted.
+
+Stop immediately if a remote URL appears, the profile is expired, the wallpaper or manifest hash differs, a private key remains, a third-party file changes, or Play unlocks with a failed gate.
+
+## 8. Build the deterministic SkyMP bridge package
 
 ```powershell
 node .\skymp-plugin\packaging\write-package.mjs `
@@ -64,7 +101,7 @@ node .\skymp-plugin\packaging\write-package.mjs `
 
 The writer emits only Veloria bridge files and a SHA-256 inventory. It does not package Skyrim, SKSE, SkyMP, Nexus archives, Open Cities, Immersive Citizens, Populated Cities, Seasons, or any other third-party binary. Those components must be acquired and verified by each authorized tester under their own licenses.
 
-## 6. Run the untrusted test-signing rehearsal
+## 9. Run the untrusted test-signing rehearsal
 
 ```powershell
 .\ops\staff-alpha\Invoke-TestSigningRehearsal.ps1 -PythonPath (Get-Command python).Source
@@ -72,7 +109,7 @@ The writer emits only Veloria bridge files and a SHA-256 inventory. It does not 
 
 This creates a one-hour manifest, signs and verifies it with an ephemeral key, then deletes the private key. The result is deliberately marked `launcherTrusted=false`. A real launcher test release still requires the approved launcher signing key in the approved secret store and a two-person signing ceremony; never copy that key into this repository or chat.
 
-## 7. Run the automated multiplayer simulation
+## 10. Run the automated multiplayer simulation
 
 ```powershell
 .\ops\staff-alpha\Invoke-AutomatedPlaytest.ps1 -NodePath (Get-Command node).Source
@@ -80,7 +117,9 @@ This creates a one-hour manifest, signs and verifies it with an ephemeral key, t
 
 This verifies response-loss idempotency, two-player conservation, reconnect/restart recovery, event ordering/tamper rejection, cell fencing, and no speculative mutation. It is automated simulation evidence, not proof that Skyrim rendered or synchronized correctly.
 
-## 8. Human-only gates
+The sanitized JSON must report `humanPlaytestComplete=false`. It may contain UTC timestamps, test names, and SHA-256 values only—never tokens, private paths, pairing codes, account identifiers, passwords, or connection strings.
+
+## 11. Human-only gates
 
 The following cannot be automated or truthfully marked complete without external authority and people:
 
@@ -92,7 +131,7 @@ The following cannot be automated or truthfully marked complete without external
 
 The immersion-lab profile remains disabled throughout the first human test.
 
-## 9. Stop the local rehearsal
+## 12. Stop the local rehearsal
 
 ```powershell
 docker compose --env-file .staff-alpha\runtime.env -f ops\staff-alpha\compose.yaml down

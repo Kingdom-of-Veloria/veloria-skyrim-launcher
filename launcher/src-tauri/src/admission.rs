@@ -77,8 +77,11 @@ impl AdmissionClient {
             .send()
             .await
             .map_err(|_| AdmissionError)?;
-        if response.status().is_redirection() || !response.status().is_success()
-            || response.content_length().is_some_and(|length| length > 4096)
+        if response.status().is_redirection()
+            || !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|length| length > 4096)
         {
             return Err(AdmissionError);
         }
@@ -140,7 +143,9 @@ mod tests {
             let length = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..length]);
             assert!(request.starts_with("POST /auth/launcher/skymp-admission/approve HTTP/1.1"));
-            assert!(request.to_ascii_lowercase().contains("authorization: bearer access-secret"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer access-secret"));
             assert!(request.contains(r#"{"userCode":"KOV7-M2PX"}"#));
             let body = r#"{"schemaVersion":1,"status":"approved"}"#;
             write!(
