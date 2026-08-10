@@ -56,6 +56,7 @@ pub enum CommandErrorCode {
     StateUnavailable,
     LaunchNotAllowed,
     LaunchFailed,
+    OfficialInstallUnavailable,
 }
 
 #[derive(Debug, thiserror::Error, Serialize)]
@@ -66,7 +67,7 @@ pub struct CommandError {
 }
 
 impl CommandError {
-    fn safe(code: CommandErrorCode, message: &'static str) -> Self {
+    pub(crate) fn safe(code: CommandErrorCode, message: &'static str) -> Self {
         Self { code, message }
     }
 

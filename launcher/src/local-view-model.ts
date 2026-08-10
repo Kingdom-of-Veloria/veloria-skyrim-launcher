@@ -2,6 +2,7 @@ import type {
   AccountSession,
   LaunchGateSnapshot,
   LocalStackReadiness,
+  PrerequisiteAction,
   PrerequisiteSummary,
   ProgressEvent,
 } from "./types";
@@ -25,6 +26,8 @@ export interface ReadinessGateView {
   readonly tone: ReadinessTone;
   readonly statusText: string;
   readonly progressPercent?: number;
+  readonly componentId: string;
+  readonly action: PrerequisiteAction;
 }
 
 export interface LocalLauncherView {
@@ -54,6 +57,8 @@ const missingGate = (id: ReadinessGateView["id"], label: string): ReadinessGateV
   remediation: "Complete the required launcher checks.",
   tone: "blocked",
   statusText: "LOCKED",
+  componentId: id === "open-cities" ? "open-cities-order" : id,
+  action: "none",
 });
 
 export function deriveLocalLauncherView(input: LocalLauncherState): LocalLauncherView {
@@ -77,6 +82,8 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
       remediation: gate.remediation,
       tone,
       statusText: tone === "ready" ? "VERIFIED" : tone === "attention" ? "REVIEW" : "BLOCKED",
+      componentId: nativeId,
+      action: gate.action ?? "none",
     };
   };
 
@@ -119,6 +126,8 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
         tone: "checking",
         statusText: "CHECKING",
         progressPercent: percent,
+        componentId: "veloria-bridge",
+        action: "none",
       }
     : {
         id: "veloria-bridge",
@@ -129,6 +138,8 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
         remediation: "Verify or repair Veloria-owned files.",
         tone: input.launchGate?.veloriaFilesReady ? "ready" : "blocked",
         statusText: input.launchGate?.veloriaFilesReady ? "VERIFIED" : "LOCKED",
+        componentId: "veloria-bridge",
+        action: "none",
       };
 
   const stack = input.localStack;

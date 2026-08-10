@@ -7,6 +7,7 @@ pub mod local_profile;
 pub mod local_stack;
 pub mod manifest;
 pub mod paths;
+pub mod prerequisite_actions;
 pub mod prerequisites;
 pub mod readiness;
 pub mod repair;
@@ -49,6 +50,7 @@ pub fn run() {
             commands::select_game_directory,
             commands::inspect_prerequisites,
             commands::scan_prerequisites,
+            prerequisite_actions::open_prerequisite_action,
             commands::check_local_stack,
             commands::get_launch_gate,
             commands::verify_installation,

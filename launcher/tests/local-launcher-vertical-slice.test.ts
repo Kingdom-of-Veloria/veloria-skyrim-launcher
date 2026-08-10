@@ -37,6 +37,7 @@ it("moves from locked through verification to launch, clears pairing, and relock
     }),
     repairInstallation: vi.fn(), launchGame: vi.fn(async () => ({ launched: true, awaitingGameLink: true })),
     approveGameLink: vi.fn(async () => ({ accepted: true })),
+    openPrerequisiteAction: vi.fn(async () => undefined),
   };
   renderLauncher(bridge, document.querySelector("#app")!);
   await vi.waitFor(() => expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sarah"));

@@ -40,6 +40,7 @@ export interface LauncherBridge {
     verificationId: string,
   ): Promise<LaunchReceipt>;
   approveGameLink(sessionId: string, userCode: string): Promise<GameLinkApproval>;
+  openPrerequisiteAction(componentId: string): Promise<void>;
   scanPrerequisites(
     installationId: string,
     onProgress: (event: ProgressEvent) => void,
@@ -62,12 +63,13 @@ interface ViewState {
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   operationState: LauncherOperationState;
-  busy: "auth" | "select" | "scan" | "verify" | "repair" | "launch" | "approve" | null;
+  busy: "auth" | "select" | "scan" | "verify" | "repair" | "prerequisite-action" | "launch" | "approve" | null;
   gameLaunched: boolean;
   prerequisites: PrerequisiteSummary | null;
   localStack: LocalStackReadiness | null;
   launchGate: LaunchGateSnapshot | null;
   selectedGateId: string | null;
+  officialActionCompletedId: string | null;
   message: string;
   error: string;
 }
@@ -101,6 +103,7 @@ export function createTauriBridge(): LauncherBridge {
       verificationId,
     }),
     approveGameLink: (sessionId, userCode) => invoke("approve_game_link", { sessionId, userCode }),
+    openPrerequisiteAction: (componentId) => invoke("open_prerequisite_action", { componentId }),
     scanPrerequisites: async (installationId, onProgress) => {
       const progress = new Channel<ProgressEvent>();
       progress.onmessage = onProgress;
@@ -129,6 +132,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     localStack: null,
     launchGate: null,
     selectedGateId: null,
+    officialActionCompletedId: null,
     message: "Select your Skyrim installation to begin.",
     error: "",
   };
@@ -252,6 +256,11 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       ? "Required Repair"
       : integrityValid() ? "Client Not Ready" : "Awaiting Verification";
     const selectedGate = localView.gates.find((gate) => gate.id === state.selectedGateId);
+    const selectedActionLabel = selectedGate
+      ? state.officialActionCompletedId === selectedGate.componentId
+        ? "Scan Again"
+        : prerequisiteActionLabel(selectedGate.action)
+      : null;
 
     root.innerHTML = `
       <div class="launcher-shell local-command-center" data-testid="local-command-center">
@@ -279,7 +288,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
                 </button>
               `).join("")}
             </div>
-            ${selectedGate ? `<div class="remediation-card" role="region" aria-live="polite"><strong>${escapeHtml(selectedGate.label)}</strong><p>${escapeHtml(selectedGate.remediation)}</p></div>` : ""}
+            ${selectedGate ? `<div class="remediation-card" role="region" aria-live="polite"><strong>${escapeHtml(selectedGate.label)}</strong><p>${escapeHtml(selectedGate.remediation)}</p>${selectedActionLabel ? `<button class="button secondary" data-action="selected-prerequisite" data-component-id="${escapeHtml(selectedGate.componentId)}" type="button" aria-busy="${state.busy === "prerequisite-action" || state.busy === "scan"}" ${state.busy ? "disabled" : ""}>${selectedActionLabel}</button>` : ""}</div>` : ""}
             <div class="integrity-compat">
               <div data-testid="integrity-summary"><strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">${integrityTitle}</strong><small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small></div>
               <div data-testid="compatibility-warnings"><strong>${warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "No warnings"}</strong><small>${state.verification?.readiness.blockingReasons.length ? escapeHtml(state.verification.readiness.blockingReasons.join(" · ")) : warnings.length ? escapeHtml(warnings.join(" · ")) : "Direct / Vortex Target 1"}</small></div>
@@ -323,6 +332,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.installation = selected;
         state.verification = null;
         state.launchGate = null;
+        state.officialActionCompletedId = null;
         const prerequisites = await bridge.scanPrerequisites(selected.installationId, acceptProgress);
         state.operationState = reduceLauncherState(state.operationState, {
           type: "operation_completed",
@@ -330,6 +340,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           prerequisites,
         });
         state.prerequisites = state.operationState.lastCompletedPrerequisites;
+        state.officialActionCompletedId = null;
         state.localStack = await bridge.checkLocalStack();
         state.message = "Installation selected and installed files scanned.";
       });
@@ -347,7 +358,37 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           prerequisites,
         });
         state.prerequisites = state.operationState.lastCompletedPrerequisites;
+        state.officialActionCompletedId = null;
         state.message = "Installed prerequisite files scanned.";
+      });
+    });
+    root.querySelector('[data-action="selected-prerequisite"]')?.addEventListener("click", () => {
+      if (!selectedGate || !selectedActionLabel) return;
+      if (selectedActionLabel === "Scan Again") {
+        if (!state.installation) return;
+        void run("scan", async () => {
+          const prerequisites = await bridge.scanPrerequisites(
+            state.installation!.installationId,
+            acceptProgress,
+          );
+          state.operationState = reduceLauncherState(state.operationState, {
+            type: "operation_completed",
+            operation: "scan",
+            prerequisites,
+          });
+          state.prerequisites = state.operationState.lastCompletedPrerequisites;
+          state.officialActionCompletedId = null;
+          state.message = "Installed prerequisite files scanned.";
+        });
+        return;
+      }
+      if (selectedGate.action !== "open-official-page" && selectedGate.action !== "install-skyrim") {
+        return;
+      }
+      void run("prerequisite-action", async () => {
+        await bridge.openPrerequisiteAction(selectedGate.componentId);
+        state.officialActionCompletedId = selectedGate.componentId;
+        state.message = "Official prerequisite destination opened. Install it, then scan again.";
       });
     });
     root.querySelector('[data-action="login"]')?.addEventListener("submit", (event) => {
@@ -494,6 +535,12 @@ function trackedOperation(
 ): LauncherOperation | null {
   if (busy === "select" || busy === "scan") return "scan";
   if (busy === "verify" || busy === "repair") return busy;
+  return null;
+}
+
+function prerequisiteActionLabel(action: import("./types").PrerequisiteAction): string | null {
+  if (action === "open-official-page" || action === "install-skyrim") return "Open Official Page";
+  if (action === "scan-again") return "Scan Again";
   return null;
 }
 

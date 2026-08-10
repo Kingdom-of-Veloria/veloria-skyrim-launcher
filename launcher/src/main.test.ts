@@ -60,10 +60,11 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     repairInstallation: vi.fn(async () => validSummary),
     launchGame: vi.fn(async () => ({ launched: true })),
     approveGameLink: vi.fn(async () => ({ accepted: true })),
+    openPrerequisiteAction: vi.fn(async () => undefined),
     scanPrerequisites: vi.fn(async () => ({
       gates: [
         { componentId: "skyrim-runtime", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
-        { componentId: "skse", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skse", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required.", action: "none" as const },
         { componentId: "address-library", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
         { componentId: "sse-engine-fixes", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
         { componentId: "skyrim-platform", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
@@ -423,6 +424,50 @@ describe("launcher interface", () => {
       ["scanning", 0, 8],
       ["complete", 8, 8],
     ]);
+  });
+
+  it("passes only the selected component identifier to the native official action command", async () => {
+    invokeMock.mockResolvedValue(undefined);
+
+    await createTauriBridge().openPrerequisiteAction("skse");
+
+    expect(invokeMock).toHaveBeenCalledWith("open_prerequisite_action", {
+      componentId: "skse",
+    });
+    const [, payload] = invokeMock.mock.calls[0];
+    expect(payload).not.toHaveProperty("url");
+    expect(payload).not.toHaveProperty("path");
+    expect(payload).not.toHaveProperty("executable");
+    expect(payload).not.toHaveProperty("arguments");
+  });
+
+  it("opens the reviewed prerequisite destination then offers Scan Again without auto-passing", async () => {
+    const scanPrerequisites = vi.fn(async () => ({
+      gates: [
+        {
+          componentId: "skse",
+          state: "missing" as const,
+          summary: "A required prerequisite is missing.",
+          remediation: "Install SKSE from its official page.",
+          action: "open-official-page" as const,
+        },
+      ],
+    }));
+    const openPrerequisiteAction = vi.fn(async () => undefined);
+    renderLauncher(
+      fakeBridge({ scanPrerequisites, openPrerequisiteAction }),
+      document.querySelector("#app")!,
+    );
+    await click("Select Skyrim");
+    (document.querySelector('[data-gate-id="skse"]') as HTMLButtonElement).click();
+    await click("Open Official Page");
+
+    expect(openPrerequisiteAction).toHaveBeenCalledWith("skse");
+    expect(scanPrerequisites).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-gate-id="skse"]')?.textContent).toContain("BLOCKED");
+
+    await click("Scan Again");
+    expect(scanPrerequisites).toHaveBeenCalledTimes(2);
   });
 
   it("scans once after selection and permits repeated manual scans without verification", async () => {
