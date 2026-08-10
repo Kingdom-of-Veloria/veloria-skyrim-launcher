@@ -26,6 +26,7 @@ export interface ReadinessGateView {
   readonly tone: ReadinessTone;
   readonly statusText: string;
   readonly progressPercent?: number;
+  readonly progressIndeterminate?: boolean;
   readonly componentId: string;
   readonly action: PrerequisiteAction;
 }
@@ -114,18 +115,21 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
     && !["complete", "failed", "cancelled"].includes(input.progress.stage)
     ? input.progress
     : null;
-  const percent = activeProgress && activeProgress.total > 0
+  const percent = activeProgress && activeProgress.stage !== "preparing" && activeProgress.total > 0
     ? Math.min(100, Math.round((activeProgress.completed / activeProgress.total) * 100))
     : undefined;
   const veloria: ReadinessGateView = activeProgress
     ? {
         id: "veloria-bridge",
         label: "Veloria bridge files",
-        summary: `${stageLabel(activeProgress.stage)} ${percent ?? 0}%`,
+        summary: percent === undefined
+          ? stageLabel(activeProgress.stage)
+          : `${stageLabel(activeProgress.stage)} ${percent}%`,
         remediation: "Keep the launcher open until verification finishes.",
         tone: "checking",
         statusText: "CHECKING",
         progressPercent: percent,
+        progressIndeterminate: percent === undefined,
         componentId: "veloria-bridge",
         action: "none",
       }

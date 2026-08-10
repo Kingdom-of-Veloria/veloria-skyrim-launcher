@@ -4,7 +4,7 @@ import type {
   VerificationSummary,
 } from "./types";
 
-export type LauncherOperation = "scan" | "verify" | "repair";
+export type LauncherOperation = "scan" | "verify" | "repair" | "install";
 
 export type OperationState =
   | { readonly kind: "idle" }

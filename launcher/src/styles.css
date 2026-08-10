@@ -37,6 +37,8 @@ button, input { font: inherit; }
 .tone-checking .gate-icon, .tone-checking .gate-status { color: #6bdae2; }
 .inline-progress { height: 3px; overflow: hidden; background: #153038; }
 .inline-progress i { display: block; height: 100%; background: #61d4db; transition: width 180ms ease; }
+.inline-progress.indeterminate i { width: 34%; animation: prerequisite-progress 1.1s ease-in-out infinite alternate; }
+@keyframes prerequisite-progress { from { transform: translateX(-15%); } to { transform: translateX(210%); } }
 .remediation-card { margin-top: 10px; padding: 12px; border: 1px solid rgba(225,181,94,.42); background: rgba(38,29,14,.9); }
 .remediation-card strong { font-size: .75rem; }
 .remediation-card p { margin: 5px 0 0; color: #dbc99e; font-size: .7rem; line-height: 1.4; }
@@ -46,7 +48,7 @@ button, input { font: inherit; }
 .integrity-compat small { overflow: hidden; color: #8fa6aa; font-size: .6rem; text-overflow: ellipsis; white-space: nowrap; }
 .status-title.ready { color: #73e5ba; }
 .status-title.blocked { color: #f0c873; }
-.verification-actions { display: grid; grid-template-columns: 1fr .7fr 1.4fr; gap: 7px; margin-top: 12px; }
+.verification-actions { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 7px; margin-top: 12px; }
 .side-rail { grid-area: rail; display: grid; gap: 12px; align-self: center; }
 .side-card { display: grid; gap: 5px; padding: 14px; }
 .side-card strong { font-size: .78rem; }

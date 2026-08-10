@@ -38,12 +38,13 @@ it("moves from locked through verification to launch, clears pairing, and relock
     repairInstallation: vi.fn(), launchGame: vi.fn(async () => ({ launched: true, awaitingGameLink: true })),
     approveGameLink: vi.fn(async () => ({ accepted: true })),
     openPrerequisiteAction: vi.fn(async () => undefined),
+    installSignedPrerequisite: vi.fn(async () => ({ gates: [] })),
   };
   renderLauncher(bridge, document.querySelector("#app")!);
   await vi.waitFor(() => expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sarah"));
   expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   await click("Select Skyrim");
-  await click("Verify");
+  await click("Verify Veloria Files");
   await vi.waitFor(() => expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(false));
   (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
   await vi.waitFor(() => expect(document.querySelector('[data-field="game-link-code"]')).toBeTruthy());

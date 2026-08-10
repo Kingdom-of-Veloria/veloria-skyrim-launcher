@@ -77,6 +77,18 @@ describe("local launcher view model", () => {
     expect(view.gates.at(-1)).toMatchObject({ tone: "checking", progressPercent: 75 });
   });
 
+  it("uses an accessible indeterminate state while preparing a signed manifest", () => {
+    const view = deriveLocalLauncherView({
+      ...readyState,
+      progress: { sequence: 1, stage: "preparing", completed: 0, total: 1 },
+    });
+    expect(view.gates.at(-1)).toMatchObject({
+      tone: "checking",
+      progressPercent: undefined,
+      progressIndeterminate: true,
+    });
+  });
+
   it("uses the explicit MO2 remediation and never infers readiness", () => {
     const view = deriveLocalLauncherView({
       ...readyState,
