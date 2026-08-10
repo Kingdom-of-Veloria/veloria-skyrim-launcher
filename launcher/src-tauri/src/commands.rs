@@ -535,7 +535,7 @@ pub fn development_trust_policy() -> TrustPolicy {
     TrustPolicy {
         accepted_schema_versions: BTreeSet::from(["2.0.0".to_owned()]),
         accepted_signing_key_id: "veloria-launcher-development-2026-01".to_owned(),
-        launcher_version: Version::new(0, 1, 0),
+        launcher_version: Version::new(0, 2, 0),
         public_key: VerifyingKey::from_bytes(&DEVELOPMENT_PUBLIC_KEY)
             .expect("embedded development public key must be valid"),
         allowed_download_hosts: BTreeSet::from(["cdn.kingdomsofveloria.com".to_owned()]),

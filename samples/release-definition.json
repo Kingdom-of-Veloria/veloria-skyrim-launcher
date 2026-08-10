@@ -1,21 +1,21 @@
 {
   "schema_version": "2.0.0",
-  "release_id": "veloria-staging-2026.08.03.1",
+  "release_id": "veloria-staff-alpha-template",
   "generated_at": "2026-08-03T12:00:00Z",
   "expires_at": "2026-08-10T12:00:00Z",
-  "minimum_launcher_version": "0.1.2",
+  "minimum_launcher_version": "0.2.0",
   "runtime": {
     "skyrim": "1.6.1170.0",
     "skse": "2.2.6"
   },
   "game_server": {
-    "host": "74.208.126.158",
+    "host": "staging.invalid",
     "port": 7777
   },
   "authentication": {
-    "ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"
+    "ticket_endpoint": "https://api.kingdomsofveloria.com/auth/launcher/skymp-admission/approve"
   },
-  "signing_key_id": "veloria-launcher-test-2026-01",
+  "signing_key_id": "veloria-launcher-development-2026-01",
   "managed_assets": [
     {
       "id": "veloria.sample-core",

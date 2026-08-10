@@ -22,14 +22,16 @@ py -3.11 -m venv .venv
 
 ### Safe sample generation
 
-Create a temporary test key outside any production secret store:
+The tracked sample is deliberately expired and points at the non-routable `staging.invalid` host. Copy it outside the repository, set a short reviewed UTC release window and the approved isolated staging host, then create a temporary test key outside any production secret store:
 
 ```powershell
+Copy-Item samples/release-definition.json $env:TEMP/veloria-release-definition.json
+# Review and update only the temporary copy before continuing.
 openssl genpkey -algorithm ED25519 -out test-signing-key.pem
-.\.venv\Scripts\veloria-manifest.exe generate --definition samples/release-definition.json --staging-root samples/staging --private-key test-signing-key.pem --output manifest.json --signature-output manifest.json.sig
+.\.venv\Scripts\veloria-manifest.exe generate --definition $env:TEMP/veloria-release-definition.json --staging-root samples/staging --private-key test-signing-key.pem --output manifest.json --signature-output manifest.json.sig
 ```
 
-The generated `manifest.json`, `manifest.json.sig`, and `*.pem` files are ignored by Git. Delete the temporary test key after testing. Production private keys must live only in an approved CI secret store and must never be pasted into chat, committed, logged, or copied to the launcher.
+The generator rejects an expired release definition. The generated `manifest.json`, `manifest.json.sig`, and `*.pem` files are ignored by Git. Delete the temporary definition and test key after testing. Production private keys must live only in an approved CI secret store and must never be pasted into chat, committed, logged, or copied to the launcher.
 
 ## Policy boundaries
 
@@ -41,7 +43,7 @@ The repository must not contain Bethesda game files, paid content, third-party m
 
 ## Current deployment status
 
-Production deployment remains intentionally disabled. The public SkyMP listener, permanent ticket bridge, and real two-client synchronization test are separate gates and are not completed by this generator.
+Production deployment remains intentionally disabled. The authority backend and staff-alpha SkyMP bridge are implemented, but a signed real-asset launcher release, isolated canary deployment, and supervised two-player Skyrim rehearsal remain separate approval gates and are not completed by this generator.
 
 ## Account API boundary
 

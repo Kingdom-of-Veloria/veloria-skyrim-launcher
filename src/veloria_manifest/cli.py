@@ -7,12 +7,13 @@ import json
 import os
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 from .generator import build_manifest, canonical_json_bytes
 from .signing import load_private_key, sign_detached
-from .validation import ValidationError
+from .validation import ValidationError, validate_release_window
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -47,6 +48,7 @@ def _generate(arguments: argparse.Namespace) -> int:
         raise ValidationError("manifest and signature outputs must be different paths")
     definition = json.loads(arguments.definition.read_text(encoding="utf-8"))
     manifest = build_manifest(definition, arguments.staging_root)
+    validate_release_window(manifest, datetime.now(timezone.utc))
     payload = canonical_json_bytes(manifest)
     signature = sign_detached(payload, load_private_key(arguments.private_key))
     manifest_temp: Path | None = None

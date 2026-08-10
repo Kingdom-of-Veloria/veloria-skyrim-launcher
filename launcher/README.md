@@ -10,18 +10,18 @@ This directory contains the Windows-first Tauri 2 launcher integrity milestone.
 - Atomically repair only approved redistributable Veloria assets.
 - Store remembered refresh credentials in Windows Credential Manager for no more than 30 days.
 - Require a whitelisted account, approved character, signed SkyMP readiness, and a fresh verification before Play unlocks.
-- Request a short-lived one-time ticket and launch only root-level `skse64_loader.exe` without a shell.
-- Delete the temporary SkyMP ticket handoff automatically after launch.
+- Launch only root-level `skse64_loader.exe` without a shell.
+- Approve the one-time `XXXX-XXXX` game-link code through the authenticated launcher without exposing the internal ticket to Skyrim or the filesystem.
 
-The bundled manifest is a signed offline development fixture with no distributable SkyMP assets. It proves the trust pipeline but intentionally cannot make a real game client ready. Production Play also requires the three account endpoints documented in `tests/fixtures/launcher-auth-contract.json`.
+The bundled manifest is a signed offline development fixture with no distributable SkyMP assets. It proves the trust pipeline but intentionally cannot make a real game client ready. Staff-alpha Play also requires the login, refresh, and game-link approval endpoints documented in `tests/fixtures/launcher-auth-contract.json`.
 
-## Live staging status (August 3, 2026)
+## Deployment status
 
-- `POST /auth/game-ticket` is present and rejects anonymous requests with `401`, as expected.
-- `POST /auth/launcher/login` currently returns `404`.
-- `POST /auth/launcher/refresh` currently returns `404`.
+- This checkout does not claim that a live staging deployment has been verified.
+- Run `scripts\check-staging-contract.ps1 -ContractOnly` to inspect the expected public endpoint contract without making network requests.
+- Run the script without `-ContractOnly` only during an approved isolated staging rehearsal.
 
-The unsigned integration installer may be tested for its local security and interface behavior, but live launcher sign-in remains blocked until the two missing account routes are deployed.
+The unsigned integration installer may be tested for local security and interface behavior. A real staff-alpha release still requires an approved staging host, reviewed redistributable assets, an external signing key, and the supervised two-player gate.
 
 ## Verification
 
@@ -50,3 +50,7 @@ pnpm tauri build --bundles nsis
 The setup executable is generated under `src-tauri\target\release\bundle\nsis\`.
 
 This private test installer is not code-signed. Windows may therefore display a Microsoft Defender SmartScreen **Unknown publisher** warning. A successful build proves the local integration only; it does not prove that the production account routes, signed asset release, or two-client SkyMP synchronization are live.
+
+## Prepare a staff-alpha manifest
+
+`samples/release-definition.json` is deliberately expired and uses the non-routable `staging.invalid` host. Copy it to an approved operator-only location, replace the release window and staging host immediately before signing, and keep the private Ed25519 key outside the repository. The generator refuses to sign an already expired definition. Do not replace `public/manifest-v2.json` or its detached signature until the release owner approves the exact generated artifact hashes.

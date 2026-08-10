@@ -11,9 +11,8 @@ $manifestPath = Join-Path $launcherRoot 'public\manifest-v2.json'
 $signaturePath = Join-Path $launcherRoot 'public\manifest-v2.sig'
 $requiredSource = @(
     'src-tauri\src\auth.rs',
+    'src-tauri\src\admission.rs',
     'src-tauri\src\readiness.rs',
-    'src-tauri\src\ticket.rs',
-    'src-tauri\src\handoff.rs',
     'src-tauri\src\launch.rs'
 )
 

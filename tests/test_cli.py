@@ -53,3 +53,53 @@ def test_generate_command_leaves_no_partial_outputs_on_failure(tmp_path: Path, c
     assert not manifest.exists()
     assert not signature.exists()
     assert "missing managed asset" in capsys.readouterr().err
+
+
+def test_generate_command_refuses_an_expired_release_definition(tmp_path: Path, capsys) -> None:
+    staging = tmp_path / "staging"
+    write_asset(staging, "Data/Veloria/sample-core.txt")
+    release = definition_for()
+    release["generated_at"] = "2000-01-01T00:00:00Z"
+    release["expires_at"] = "2000-01-02T00:00:00Z"
+    definition = tmp_path / "definition.json"
+    definition.write_text(json.dumps(release), encoding="utf-8")
+    key = tmp_path / "private.pem"
+    write_key(key)
+    manifest = tmp_path / "manifest.json"
+    signature = tmp_path / "manifest.json.sig"
+
+    result = main([
+        "generate", "--definition", str(definition), "--staging-root", str(staging),
+        "--private-key", str(key), "--output", str(manifest),
+        "--signature-output", str(signature),
+    ])
+
+    assert result == 2
+    assert not manifest.exists()
+    assert not signature.exists()
+    assert "expired" in capsys.readouterr().err
+
+
+def test_generate_command_refuses_a_release_window_that_has_not_started(tmp_path: Path, capsys) -> None:
+    staging = tmp_path / "staging"
+    write_asset(staging, "Data/Veloria/sample-core.txt")
+    release = definition_for()
+    release["generated_at"] = "2099-01-01T00:00:00Z"
+    release["expires_at"] = "2099-01-02T00:00:00Z"
+    definition = tmp_path / "definition.json"
+    definition.write_text(json.dumps(release), encoding="utf-8")
+    key = tmp_path / "private.pem"
+    write_key(key)
+    manifest = tmp_path / "manifest.json"
+    signature = tmp_path / "manifest.json.sig"
+
+    result = main([
+        "generate", "--definition", str(definition), "--staging-root", str(staging),
+        "--private-key", str(key), "--output", str(manifest),
+        "--signature-output", str(signature),
+    ])
+
+    assert result == 2
+    assert not manifest.exists()
+    assert not signature.exists()
+    assert "not active yet" in capsys.readouterr().err

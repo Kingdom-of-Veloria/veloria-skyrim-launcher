@@ -13,8 +13,8 @@ def valid_definition() -> dict:
     return {
         "schema_version": "2.0.0",
         "release_id": "veloria-staging-2026.08.03.1",
-        "generated_at": "2026-08-03T12:00:00Z",
-        "expires_at": "2026-08-10T12:00:00Z",
+        "generated_at": "2099-08-03T12:00:00Z",
+        "expires_at": "2099-08-10T12:00:00Z",
         "minimum_launcher_version": "0.1.2",
         "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
         "game_server": {"host": "74.208.126.158", "port": 7777},
@@ -116,7 +116,7 @@ def test_validate_definition_rejects_invalid_or_reversed_timestamps() -> None:
     with pytest.raises(ValidationError, match="UTC timestamp"):
         validate_definition(invalid)
     reversed_dates = valid_definition()
-    reversed_dates["expires_at"] = "2026-08-02T12:00:00Z"
+    reversed_dates["expires_at"] = "2099-08-02T12:00:00Z"
     with pytest.raises(ValidationError, match="later than generated_at"):
         validate_definition(reversed_dates)
 

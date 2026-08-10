@@ -206,3 +206,16 @@ def validate_definition(data: object) -> dict[str, object]:
                 raise ValidationError(f"ignored pattern shadows managed path: {pattern}")
     definition["ignored_patterns"] = normalized_ignored
     return definition
+
+
+def validate_release_window(definition: dict[str, object], now: datetime) -> None:
+    """Reject a reviewed definition that is already expired at signing time."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValidationError("signing time must be timezone-aware")
+    generated_at = _utc_timestamp(str(definition["generated_at"]), "generated_at")
+    expires_at = _utc_timestamp(str(definition["expires_at"]), "expires_at")
+    signing_time = now.astimezone(timezone.utc)
+    if generated_at > signing_time:
+        raise ValidationError("release definition is not active yet")
+    if expires_at <= signing_time:
+        raise ValidationError("release definition is expired")

@@ -1,20 +1,32 @@
 [CmdletBinding()]
-param()
+param(
+    [switch]$ContractOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $origin = 'https://api.kingdomsofveloria.com'
+$launcherRoot = Split-Path -Parent $PSScriptRoot
+$contractPath = Join-Path $launcherRoot 'tests\fixtures\launcher-auth-contract.json'
+$contract = Get-Content -Raw -LiteralPath $contractPath | ConvertFrom-Json
 $checks = @(
-    @{ Name = 'login'; Path = '/auth/launcher/login'; Body = '{"identity":"","password":""}' },
-    @{ Name = 'refresh'; Path = '/auth/launcher/refresh'; Body = '{"refreshToken":""}' },
-    @{ Name = 'ticket'; Path = '/auth/game-ticket'; Body = '{}' }
+    @{ Name = 'login'; Method = [string]$contract.login.method; Path = [string]$contract.login.path; Body = '{"identity":"","password":""}' },
+    @{ Name = 'refresh'; Method = [string]$contract.refresh.method; Path = [string]$contract.refresh.path; Body = '{"refreshToken":""}' },
+    @{ Name = 'admissionApproval'; Method = [string]$contract.admissionApproval.method; Path = [string]$contract.admissionApproval.path; Body = '{"userCode":""}' }
 )
+
+if ($ContractOnly) {
+    @($checks | ForEach-Object {
+        [ordered]@{ endpoint = $_.Name; method = $_.Method; path = $_.Path }
+    }) | ConvertTo-Json -Depth 3 -Compress
+    exit 0
+}
 $failures = [System.Collections.Generic.List[string]]::new()
 $report = [System.Collections.Generic.List[object]]::new()
 
 foreach ($check in $checks) {
     $uri = $origin + $check.Path
     try {
-        $response = Invoke-WebRequest -Uri $uri -Method Post -ContentType 'application/json' -Body $check.Body -MaximumRedirection 0 -TimeoutSec 10
+        $response = Invoke-WebRequest -Uri $uri -Method $check.Method -ContentType 'application/json' -Body $check.Body -MaximumRedirection 0 -TimeoutSec 10
     } catch [System.Net.WebException] {
         if ($null -eq $_.Exception.Response) {
             $failures.Add("$($check.Name) could not be reached over trusted HTTPS.")

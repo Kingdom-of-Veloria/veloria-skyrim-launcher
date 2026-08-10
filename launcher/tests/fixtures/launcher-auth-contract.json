@@ -22,10 +22,11 @@
     "path": "/auth/launcher/refresh",
     "request": { "refreshToken": "fixture-refresh-token" }
   },
-  "ticket": {
+  "admissionApproval": {
     "method": "POST",
-    "path": "/auth/game-ticket",
+    "path": "/auth/launcher/skymp-admission/approve",
     "authorization": "Bearer fixture-access-token",
-    "response": { "ticket": "fixture-one-time-ticket", "expiresIn": 60 }
+    "request": { "userCode": "KOV7-M2PX" },
+    "response": { "schemaVersion": 1, "status": "approved" }
   }
 }
