@@ -1,5 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
+use url::Url;
 use zeroize::Zeroize;
 
 use crate::auth::{AccessToken, AuthPolicy};
@@ -85,26 +86,37 @@ pub fn parse_ticket_response(
 #[derive(Clone)]
 pub struct TicketClient {
     client: reqwest::Client,
+    policy: AuthPolicy,
 }
 
 impl TicketClient {
     pub fn production() -> Result<Self, TicketError> {
+        Self::with_policy(AuthPolicy::production())
+    }
+
+    pub fn for_validated_origin(origin: Url) -> Result<Self, TicketError> {
+        let policy = AuthPolicy::for_validated_origin(origin)
+            .map_err(|_| TicketError::new(TicketErrorCode::InvalidEndpoint))?;
+        Self::with_policy(policy)
+    }
+
+    fn with_policy(policy: AuthPolicy) -> Result<Self, TicketError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|_| TicketError::new(TicketErrorCode::RequestFailed))?;
-        Ok(Self { client })
+        Ok(Self { client, policy })
     }
 
     pub async fn issue(
         &self,
-        endpoint: &str,
         access_token: &AccessToken,
         now: DateTime<Utc>,
     ) -> Result<TicketReceipt, TicketError> {
-        let url = AuthPolicy::production()
-            .validate_url(endpoint)
+        let url = self
+            .policy
+            .endpoint("/auth/game-ticket")
             .map_err(|_| TicketError::new(TicketErrorCode::InvalidEndpoint))?;
         let response = self
             .client

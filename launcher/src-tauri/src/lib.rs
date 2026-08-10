@@ -4,6 +4,7 @@ pub mod commands;
 pub mod credentials;
 pub mod launch;
 pub mod local_profile;
+pub mod local_stack;
 pub mod manifest;
 pub mod paths;
 pub mod prerequisites;

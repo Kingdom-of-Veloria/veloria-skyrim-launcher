@@ -201,6 +201,17 @@ fn is_loopback_url_host(host: Host<&str>) -> bool {
     }
 }
 
+pub(crate) fn is_loopback_http_origin(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port_or_known_default().is_some()
+        && url.host().is_some_and(is_loopback_url_host)
+}
+
 fn parse_skymp_host(raw: &str) -> Result<String, LocalProfileError> {
     if raw.trim() != raw || !is_loopback_host(raw.trim_matches(['[', ']'])) {
         return Err(LocalProfileError::new(

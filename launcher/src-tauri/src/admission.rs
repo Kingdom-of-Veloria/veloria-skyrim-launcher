@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroize;
 
+use crate::auth::AuthPolicy;
+
 const ACCOUNT_ORIGIN: &str = "https://api.kingdomsofveloria.com";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -31,9 +33,9 @@ impl AdmissionClient {
         Self::new(ACCOUNT_ORIGIN)
     }
 
-    #[cfg(test)]
-    fn new_for_test(origin: String) -> Result<Self, AdmissionError> {
-        Self::new(&origin)
+    pub fn for_validated_origin(origin: Url) -> Result<Self, AdmissionError> {
+        AuthPolicy::for_validated_origin(origin.clone()).map_err(|_| AdmissionError)?;
+        Self::with_origin(origin)
     }
 
     fn new(origin: &str) -> Result<Self, AdmissionError> {
@@ -41,6 +43,10 @@ impl AdmissionClient {
         if origin.username() != "" || origin.password().is_some() {
             return Err(AdmissionError);
         }
+        Self::with_origin(origin)
+    }
+
+    fn with_origin(origin: Url) -> Result<Self, AdmissionError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
@@ -122,7 +128,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    use super::AdmissionClient;
+    use super::{AdmissionClient, Url};
 
     #[tokio::test]
     async fn posts_the_code_with_bearer_authority_and_returns_only_public_status() {
@@ -145,7 +151,10 @@ mod tests {
             )
             .unwrap();
         });
-        let client = AdmissionClient::new_for_test(format!("http://{address}")).unwrap();
+        let client = AdmissionClient::for_validated_origin(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+        )
+        .unwrap();
         let result = client.approve("access-secret", "KOV7-M2PX").await.unwrap();
         assert!(result.accepted);
         assert!(!format!("{client:?}").contains("access-secret"));

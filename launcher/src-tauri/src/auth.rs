@@ -107,6 +107,21 @@ impl AuthPolicy {
         }
     }
 
+    pub fn for_validated_origin(origin: Url) -> Result<Self, AuthError> {
+        if !crate::local_profile::is_loopback_http_origin(&origin) {
+            return Err(AuthError::new(AuthErrorCode::InvalidOrigin));
+        }
+        Ok(Self { origin })
+    }
+
+    pub(crate) fn endpoint(&self, path: &str) -> Result<Url, AuthError> {
+        let parsed = self
+            .origin
+            .join(path)
+            .map_err(|_| AuthError::new(AuthErrorCode::InvalidOrigin))?;
+        self.validate_url(parsed.as_str())
+    }
+
     pub fn validate_url(&self, value: &str) -> Result<Url, AuthError> {
         let parsed = Url::parse(value).map_err(|_| AuthError::new(AuthErrorCode::InvalidOrigin))?;
         let same_origin = parsed.scheme() == self.origin.scheme()
@@ -121,15 +136,20 @@ impl AuthPolicy {
 
 impl AuthClient {
     pub fn production() -> Result<Self, AuthError> {
+        Self::with_policy(AuthPolicy::production())
+    }
+
+    pub fn for_validated_origin(origin: Url) -> Result<Self, AuthError> {
+        Self::with_policy(AuthPolicy::for_validated_origin(origin)?)
+    }
+
+    fn with_policy(policy: AuthPolicy) -> Result<Self, AuthError> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|_| AuthError::new(AuthErrorCode::RequestFailed))?;
-        Ok(Self {
-            client,
-            policy: AuthPolicy::production(),
-        })
+        Ok(Self { client, policy })
     }
 
     pub async fn login(
@@ -165,9 +185,7 @@ impl AuthClient {
         body: &serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<ParsedLogin, AuthError> {
-        let url = self
-            .policy
-            .validate_url(&format!("{ACCOUNT_ORIGIN}{path}"))?;
+        let url = self.policy.endpoint(path)?;
         let response = self
             .client
             .post(url)
