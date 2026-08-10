@@ -15,6 +15,10 @@ pub mod verifier;
 
 pub const APP_IDENTIFIER: &str = "com.kingdomsofveloria.launcher";
 
+pub const fn self_updater_enabled() -> bool {
+    !cfg!(feature = "local-staff-test")
+}
+
 pub fn run() {
     #[cfg(feature = "local-staff-test")]
     let launcher_state = commands::LauncherState::local(
@@ -25,10 +29,16 @@ pub fn run() {
     #[cfg(not(feature = "local-staff-test"))]
     let launcher_state = commands::LauncherState::new(commands::development_trust_policy());
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(launcher_state)
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    let builder = if self_updater_enabled() {
+        builder.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
+    };
+
+    builder
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             commands::login,
