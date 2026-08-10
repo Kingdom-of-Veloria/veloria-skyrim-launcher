@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import re
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -76,9 +77,20 @@ def _require_string(mapping: dict[str, Any], key: str, label: str) -> str:
     return value
 
 
-def _require_https(value: str, label: str) -> None:
+def _require_https(value: str, label: str, *, allow_loopback_http: bool = False) -> None:
     parsed = urlparse(value)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+    local_http = False
+    if allow_loopback_http and parsed.scheme == "http" and parsed.hostname is not None:
+        try:
+            local_http = ipaddress.ip_address(parsed.hostname).is_loopback
+        except ValueError:
+            local_http = parsed.hostname.lower() == "localhost"
+    if (
+        (parsed.scheme != "https" and not local_http)
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+    ):
         raise ValidationError(f"{label} must be an HTTPS URL without embedded credentials")
 
 
@@ -105,7 +117,7 @@ def _utc_timestamp(value: str, label: str) -> datetime:
     return parsed
 
 
-def validate_definition(data: object) -> dict[str, object]:
+def validate_definition(data: object, *, allow_loopback_http: bool = False) -> dict[str, object]:
     definition = copy.deepcopy(_require_mapping(data, "definition"))
     _scan_forbidden(definition)
 
@@ -138,7 +150,11 @@ def validate_definition(data: object) -> dict[str, object]:
 
     authentication = _require_mapping(definition["authentication"], "authentication")
     endpoint = _require_string(authentication, "ticket_endpoint", "authentication")
-    _require_https(endpoint, "authentication.ticket_endpoint")
+    _require_https(
+        endpoint,
+        "authentication.ticket_endpoint",
+        allow_loopback_http=allow_loopback_http,
+    )
 
     assets = definition["managed_assets"]
     if not isinstance(assets, list):
@@ -166,7 +182,11 @@ def validate_definition(data: object) -> dict[str, object]:
         managed_paths.append(path)
         asset["path"] = path
         download_url = _require_string(asset, "download_url", f"managed_assets[{index}]")
-        _require_https(download_url, f"managed_assets[{index}].download_url")
+        _require_https(
+            download_url,
+            f"managed_assets[{index}].download_url",
+            allow_loopback_http=allow_loopback_http,
+        )
         if "sha256" in asset and (not isinstance(asset["sha256"], str) or not _SHA256.fullmatch(asset["sha256"])):
             raise ValidationError(f"managed_assets[{index}].sha256 must be 64 lowercase hex characters")
         if "size" in asset and (not isinstance(asset["size"], int) or asset["size"] < 1):

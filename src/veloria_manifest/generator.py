@@ -45,8 +45,13 @@ def _safe_asset_path(staging_root: Path, relative_path: str) -> Path:
     return resolved
 
 
-def build_manifest(definition: dict[str, object], staging_root: Path) -> dict[str, Any]:
-    normalized = validate_definition(definition)
+def build_manifest(
+    definition: dict[str, object],
+    staging_root: Path,
+    *,
+    allow_loopback_http: bool = False,
+) -> dict[str, Any]:
+    normalized = validate_definition(definition, allow_loopback_http=allow_loopback_http)
     assets: list[dict[str, Any]] = []
     for source_asset in normalized["managed_assets"]:
         asset = dict(source_asset)

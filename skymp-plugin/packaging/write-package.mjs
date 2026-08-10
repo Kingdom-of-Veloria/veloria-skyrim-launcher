@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,18 +14,29 @@ async function pathExists(path) {
   }
 }
 
-export async function writePackage({ outputDirectory, sourceDateEpoch }) {
+function digestFiles(files) {
+  return createHash("sha256").update(Buffer.from(JSON.stringify(files))).digest("hex");
+}
+
+async function writeSelectedPackage({ outputDirectory, sourceDateEpoch, clientOnly }) {
   if (typeof outputDirectory !== "string" || !isAbsolute(outputDirectory)) {
     throw new Error("package_output_invalid");
   }
   if (await pathExists(outputDirectory)) throw new Error("package_output_exists");
   const result = await buildPackageInMemory({ sourceDateEpoch });
+  const artifacts = clientOnly
+    ? result.artifacts.filter((artifact) => artifact.path.startsWith("Data/"))
+    : result.artifacts;
+  const files = clientOnly
+    ? result.files.filter((entry) => entry.path.startsWith("Data/"))
+    : result.files;
+  const packageSha256 = clientOnly ? digestFiles(files) : result.sha256;
   const temporary = `${outputDirectory}.tmp-${randomBytes(8).toString("hex")}`;
   const timestamp = new Date(sourceDateEpoch * 1_000);
   try {
     await mkdir(dirname(outputDirectory), { recursive: true });
     await mkdir(temporary, { recursive: false });
-    for (const artifact of result.artifacts) {
+    for (const artifact of artifacts) {
       const destination = join(temporary, ...artifact.path.split("/"));
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, artifact.contents, { flag: "wx" });
@@ -35,17 +46,25 @@ export async function writePackage({ outputDirectory, sourceDateEpoch }) {
       schemaVersion: 1,
       profileId: "veloria-staff-alpha-base-v1",
       sourceDateEpoch,
-      packageSha256: result.sha256,
-      files: result.files,
+      packageSha256,
+      files,
     })}\n`;
     await writeFile(join(temporary, "package-inventory.json"), inventory, { encoding: "utf8", flag: "wx" });
     await utimes(join(temporary, "package-inventory.json"), timestamp, timestamp);
     await rename(temporary, outputDirectory);
-    return Object.freeze({ outputDirectory, packageSha256: result.sha256, files: result.files });
+    return Object.freeze({ outputDirectory, packageSha256, files: Object.freeze([...files]) });
   } catch (error) {
     await rm(temporary, { recursive: true, force: true });
     throw error;
   }
+}
+
+export function writePackage(options) {
+  return writeSelectedPackage({ ...options, clientOnly: false });
+}
+
+export function writeClientPackage(options) {
+  return writeSelectedPackage({ ...options, clientOnly: true });
 }
 
 function parseArguments(argv) {

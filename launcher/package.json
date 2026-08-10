@@ -7,6 +7,7 @@
     "dev": "vite --port 1420",
     "build": "tsc && vite build",
     "test": "vitest run",
+    "local-test:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/New-LocalTestRelease.ps1",
     "tauri": "tauri"
   },
   "dependencies": {

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPackageInMemory } from "../packaging/build-package.mjs";
-import { writePackage } from "../packaging/write-package.mjs";
+import { writeClientPackage, writePackage } from "../packaging/write-package.mjs";
 
 describe("deterministic staff-alpha package", () => {
   it("contains only public files in the client package", async () => {
@@ -37,5 +37,26 @@ describe("deterministic staff-alpha package", () => {
     await expect(readFile(join(first, "Data/Platform/Plugins/VeloriaBridgeServer.js")))
       .rejects.toMatchObject({ code: "ENOENT" });
     expect((await readFile(join(first, "server/VeloriaBridgeServer.js"))).byteLength).toBeGreaterThan(0);
+  });
+
+  it("writes a deterministic client-only package with no server artifact", async () => {
+    const root = await mkdtemp(join(tmpdir(), "veloria-client-package-"));
+    const first = join(root, "first");
+    const second = join(root, "second");
+    const result = await writeClientPackage({
+      outputDirectory: first,
+      sourceDateEpoch: 1_723_168_800,
+    });
+    await writeClientPackage({ outputDirectory: second, sourceDateEpoch: 1_723_168_800 });
+
+    expect(result.files.map((entry) => entry.path)).toEqual([
+      "Data/Platform/Plugins/VeloriaBridge-settings.txt",
+      "Data/Platform/Plugins/VeloriaBridge.js",
+    ]);
+    expect(await readdir(first)).toEqual(["Data", "package-inventory.json"]);
+    await expect(readFile(join(first, "server/VeloriaBridgeServer.js")))
+      .rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(join(first, "package-inventory.json"), "utf8"))
+      .toBe(await readFile(join(second, "package-inventory.json"), "utf8"));
   });
 });

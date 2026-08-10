@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from launcher.scripts.local_test_capsule import build_local_test_capsule
+from veloria_manifest.signing import verify_detached
+
+
+def _client_package(root: Path) -> Path:
+    files = root / "files"
+    assets = {
+        "Data/Platform/Plugins/VeloriaBridge-settings.txt": b"backendOrigin=http://127.0.0.1:33080\n",
+        "Data/Platform/Plugins/VeloriaBridge.js": b"export const localTest = true;\n",
+    }
+    inventory = []
+    for relative, payload in assets.items():
+        target = files.joinpath(*relative.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        inventory.append({
+            "path": relative,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size": len(payload),
+            "sourceDateEpoch": 1_723_168_800,
+        })
+    (files / "package-inventory.json").write_text(json.dumps({
+        "schemaVersion": 1,
+        "profileId": "veloria-staff-alpha-base-v1",
+        "sourceDateEpoch": 1_723_168_800,
+        "packageSha256": hashlib.sha256(json.dumps(inventory).encode()).hexdigest(),
+        "files": inventory,
+    }), encoding="utf-8")
+    return files
+
+
+def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_path: Path) -> None:
+    files = _client_package(tmp_path)
+    release = tmp_path / "release"
+
+    result = build_local_test_capsule(
+        files_root=files,
+        output_directory=release,
+        source_date_epoch=1_723_168_800,
+    )
+
+    manifest_bytes = (release / "manifest-v2.json").read_bytes()
+    signature = (release / "manifest-v2.sig").read_bytes()
+    profile = json.loads((release / "local-test-profile.json").read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_bytes)
+    public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(profile["verifyingKey"]))
+    assert verify_detached(manifest_bytes, signature, public_key)
+    assert result["assetCount"] == 2
+    assert profile["label"] == "LOCAL STAFF TEST"
+    assert profile["apiOrigin"] == "http://127.0.0.1:33080/"
+    assert profile["websocketOrigin"] == "ws://127.0.0.1:33080/"
+    assert profile["manifestUrl"] == "http://127.0.0.1:33081/manifest-v2.json"
+    generated = datetime.fromisoformat(manifest["generated_at"].replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(manifest["expires_at"].replace("Z", "+00:00"))
+    assert generated.tzinfo == timezone.utc
+    assert expires > generated
+    assert (expires - generated).total_seconds() <= 24 * 60 * 60
+    assert all(asset["redistribution"] == "veloria-owned" for asset in manifest["assets"])
+    assert all(asset["download_url"].startswith("http://127.0.0.1:33081/files/") for asset in manifest["assets"])
+    for asset in manifest["assets"]:
+        payload = files.joinpath(*asset["path"].split("/")).read_bytes()
+        assert asset["size"] == len(payload)
+        assert asset["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert not any("private" in path.name.lower() or path.suffix == ".pem" for path in release.rglob("*"))
+
+
+def test_private_material_is_removed_after_injected_failure(tmp_path: Path) -> None:
+    files = _client_package(tmp_path)
+    release = tmp_path / "failed-release"
+
+    with pytest.raises(RuntimeError, match="injected_capsule_failure"):
+        build_local_test_capsule(
+            files_root=files,
+            output_directory=release,
+            source_date_epoch=1_723_168_800,
+            failure_hook=lambda: (_ for _ in ()).throw(RuntimeError("injected_capsule_failure")),
+        )
+
+    assert not release.exists()
+    assert not any(path.suffix == ".pem" for path in tmp_path.rglob("*"))
+
+
+def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_installer() -> None:
+    root = Path(__file__).resolve().parents[2]
+    wrapper = (root / "launcher" / "scripts" / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")
+    assert "v22.23.2" in wrapper
+    assert "11.9.0" in wrapper
+    assert "VELORIA_LOCAL_TEST_PROFILE_PATH" in wrapper
+    assert "--features local-staff-test" in wrapper
+    assert "audit-installer.ps1" in wrapper
+    assert "manifest-v2.json" in wrapper
+    assert "manifest-v2.sig" in wrapper
+    assert "Get-FileHash" in wrapper
+    assert "build-evidence.json" in wrapper
+    assert "*.pem" in wrapper
