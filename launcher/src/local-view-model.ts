@@ -89,14 +89,15 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
     };
   }
 
-  const percent = input.progress && input.progress.total > 0
-    ? Math.min(100, Math.round((input.progress.completed / input.progress.total) * 100))
+  const activeProgress = input.progress?.stage === "complete" ? null : input.progress;
+  const percent = activeProgress && activeProgress.total > 0
+    ? Math.min(100, Math.round((activeProgress.completed / activeProgress.total) * 100))
     : undefined;
-  const veloria: ReadinessGateView = input.progress
+  const veloria: ReadinessGateView = activeProgress
     ? {
         id: "veloria-bridge",
         label: "Veloria bridge files",
-        summary: `${stageLabel(input.progress.stage)} ${percent ?? 0}%`,
+        summary: `${stageLabel(activeProgress.stage)} ${percent ?? 0}%`,
         remediation: "Keep the launcher open until verification finishes.",
         tone: "checking",
         statusText: "CHECKING",
@@ -128,7 +129,7 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
       && input.launchGate.veloriaFilesReady
       && input.launchGate.verificationFresh
       && input.launchGate.blockingCodes.length === 0
-      && !input.progress,
+      && !activeProgress,
   );
 
   return {

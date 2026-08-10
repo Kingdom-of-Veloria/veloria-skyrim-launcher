@@ -18,7 +18,9 @@ use zeroize::Zeroize;
 use crate::admission::{validate_user_code, AdmissionClient, GameLinkApproval};
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
-use crate::launch::{launch_verified_skse, remove_legacy_handoff, DirectGameProcessLauncher};
+use crate::launch::{
+    launch_after_gate, launch_verified_skse, remove_legacy_handoff, DirectGameProcessLauncher,
+};
 use crate::local_profile::LocalTestProfile;
 use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
@@ -999,6 +1001,7 @@ pub async fn launch_game(
         return Err(launch_not_allowed());
     }
 
+    let mut local_gate = None;
     if state.local_runtime.is_some() {
         inspect_and_store_prerequisites(&state, installation_id)?;
         let (manifest_bytes, signature_bytes) = load_manifest_payload(&state).await?;
@@ -1011,13 +1014,12 @@ pub async fn launch_game(
             .map_err(|_| state_unavailable())?
             .as_deref()
             == Some(current_manifest.release_id.as_str());
-        if !release_matches
-            || !state
-                .launch_gate_snapshot(session_id, installation_id, verification_id, now)?
-                .all_ready()
-        {
+        let snapshot =
+            state.launch_gate_snapshot(session_id, installation_id, verification_id, now)?;
+        if !release_matches || !snapshot.all_ready() {
             return Err(launch_not_allowed());
         }
+        local_gate = Some(snapshot);
     }
 
     let installation = state.installation_path(installation_id)?;
@@ -1038,7 +1040,13 @@ pub async fn launch_game(
     }
 
     remove_legacy_handoff(&installation).map_err(|_| launch_failed())?;
-    launch_verified_skse(&installation, &DirectGameProcessLauncher).map_err(|_| launch_failed())?;
+    if let Some(gate) = local_gate.as_ref() {
+        launch_after_gate(gate, &installation, &DirectGameProcessLauncher)
+            .map_err(|_| launch_failed())?;
+    } else {
+        launch_verified_skse(&installation, &DirectGameProcessLauncher)
+            .map_err(|_| launch_failed())?;
+    }
     state.awaiting_game_link.store(true, Ordering::SeqCst);
     Ok(LaunchReceipt {
         launched: true,

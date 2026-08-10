@@ -149,6 +149,8 @@ def test_automated_playtest_requires_every_authoritative_acceptance_signal() -> 
         "event-recovery.test.ts",
         "no-speculative-state.test.ts",
         "event-tamper.test.ts",
+        "local_test_vertical_slice",
+        "local-launcher-vertical-slice.test.ts",
     ):
         assert test_file in script
     for signal in (
@@ -160,9 +162,15 @@ def test_automated_playtest_requires_every_authoritative_acceptance_signal() -> 
         "worldCellFencing",
         "orderedEventRecovery",
         "noSpeculativeMutation",
+        "localLauncherSelectToPair",
+        "thirdPartyFilesUnchanged",
+        "veloriaRepairAtomic",
+        "gameLinkSingleUse",
     ):
         assert signal in script
     assert "humanPlaytestComplete = $false" in script
+    assert "Get-Command -Name 'cargo'" in script
+    assert "$launcherRoot" in script
 
 
 def test_operator_handoff_separates_automated_and_human_release_gates() -> None:

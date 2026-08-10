@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $pluginRoot = Join-Path $repositoryRoot 'skymp-plugin'
+$launcherRoot = Join-Path $repositoryRoot 'launcher'
 $stateRoot = Join-Path $repositoryRoot '.staff-alpha'
 $evidenceRoot = Join-Path $stateRoot 'evidence'
 $timestamp = [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
@@ -20,6 +21,8 @@ $relativeTests = @(
     'tests/no-speculative-state.test.ts'
     'tests/event-tamper.test.ts'
 )
+$launcherFrontendTest = 'tests/local-launcher-vertical-slice.test.ts'
+$launcherRustTest = 'local_test_vertical_slice'
 
 if (-not (Test-Path -LiteralPath $NodePath -PathType Leaf)) { throw 'staff_alpha_node_missing' }
 foreach ($relativeTest in $relativeTests) {
@@ -27,6 +30,10 @@ foreach ($relativeTest in $relativeTests) {
         throw 'staff_alpha_playtest_contract_missing'
     }
 }
+if (-not (Test-Path -LiteralPath (Join-Path $launcherRoot $launcherFrontendTest) -PathType Leaf)) {
+    throw 'staff_alpha_local_launcher_contract_missing'
+}
+$cargo = Get-Command -Name 'cargo' -ErrorAction Stop
 New-Item -ItemType Directory -Force -Path $evidenceRoot | Out-Null
 
 Push-Location $pluginRoot
@@ -36,8 +43,32 @@ try {
 } finally {
     Pop-Location
 }
+$allOutput = @($output)
+if ($exitCode -eq 0) {
+    Push-Location $launcherRoot
+    try {
+        $launcherOutput = & $NodePath 'node_modules/vitest/vitest.mjs' run $launcherFrontendTest 2>&1
+        $launcherExitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+    $allOutput += $launcherOutput
+    if ($launcherExitCode -ne 0) { $exitCode = $launcherExitCode }
+}
+if ($exitCode -eq 0) {
+    $previousErrorAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $rustOutput = & $cargo.Source test '--manifest-path' (Join-Path $launcherRoot 'src-tauri/Cargo.toml') '--test' $launcherRustTest '--locked' 2>&1
+        $rustExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    $allOutput += $rustOutput
+    if ($rustExitCode -ne 0) { $exitCode = $rustExitCode }
+}
 $encoding = [System.Text.UTF8Encoding]::new($false)
-[System.IO.File]::WriteAllText($logPath, (($output -join [Environment]::NewLine) + [Environment]::NewLine), $encoding)
+[System.IO.File]::WriteAllText($logPath, (($allOutput -join [Environment]::NewLine) + [Environment]::NewLine), $encoding)
 if ($exitCode -ne 0) { throw 'staff_alpha_automated_playtest_failed' }
 
 $testEvidence = @($relativeTests | ForEach-Object {
@@ -46,6 +77,14 @@ $testEvidence = @($relativeTests | ForEach-Object {
         sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $pluginRoot $_)).Hash.ToLowerInvariant()
     }
 })
+$testEvidence += [ordered]@{
+    name = $launcherFrontendTest
+    sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $launcherRoot $launcherFrontendTest)).Hash.ToLowerInvariant()
+}
+$testEvidence += [ordered]@{
+    name = "src-tauri/tests/$launcherRustTest.rs"
+    sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $launcherRoot "src-tauri/tests/$launcherRustTest.rs")).Hash.ToLowerInvariant()
+}
 $report = [ordered]@{
     schemaVersion = 1
     status = 'passed'
@@ -60,6 +99,10 @@ $report = [ordered]@{
         worldCellFencing = $true
         orderedEventRecovery = $true
         noSpeculativeMutation = $true
+        localLauncherSelectToPair = $true
+        thirdPartyFilesUnchanged = $true
+        veloriaRepairAtomic = $true
+        gameLinkSingleUse = $true
     }
     tests = $testEvidence
     completedAtUtc = [DateTime]::UtcNow.ToString('O')

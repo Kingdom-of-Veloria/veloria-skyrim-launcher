@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::paths::resolve_managed_path;
+use crate::readiness::LaunchGateSnapshot;
 
 const LEGACY_HANDOFF_PATH: &str = "Data/Platform/PluginsNoLoad/auth-data-no-load.js";
 
@@ -55,4 +56,15 @@ pub fn launch_verified_skse(
     let root = std::fs::canonicalize(game_root).map_err(|_| LaunchTargetError)?;
     let executable = resolve_skse_launch_target(&root)?;
     launcher.spawn(&executable, &root)
+}
+
+pub fn launch_after_gate(
+    gate: &LaunchGateSnapshot,
+    game_root: &Path,
+    launcher: &dyn GameProcessLauncher,
+) -> Result<(), LaunchTargetError> {
+    if !gate.all_ready() {
+        return Err(LaunchTargetError);
+    }
+    launch_verified_skse(game_root, launcher)
 }
