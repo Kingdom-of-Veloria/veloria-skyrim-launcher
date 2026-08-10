@@ -14,6 +14,11 @@ def test_ci_verifies_the_skymp_plugin_with_the_pinned_toolchain() -> None:
     assert "working-directory: skymp-plugin" in workflow
     assert "version: 11.9.0" in workflow
     assert "node-version: 22" in workflow
+    assert "cache-dependency-path: |" in workflow
+    assert "backend/pnpm-lock.yaml" in workflow
+    assert "name: Install backend dependencies" in workflow
+    assert "working-directory: backend" in workflow
+    assert "name: Build backend adapter dependency" in workflow
     assert "pnpm install --frozen-lockfile" in workflow
     assert "repository: skyrim-multiplayer/skymp" in workflow
     assert "ref: d85f18d808f877401c4e20484d2c2f6f73cf9caa" in workflow

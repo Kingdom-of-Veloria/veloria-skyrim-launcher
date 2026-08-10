@@ -91,7 +91,15 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: skymp-plugin/pnpm-lock.yaml
+          cache-dependency-path: |
+            backend/pnpm-lock.yaml
+            skymp-plugin/pnpm-lock.yaml
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pnpm install --frozen-lockfile
+      - name: Build backend adapter dependency
+        working-directory: backend
+        run: pnpm build
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Check out pinned SkyMP source
