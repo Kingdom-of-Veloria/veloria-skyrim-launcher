@@ -1,0 +1,151 @@
+import type {
+  AccountSession,
+  LaunchGateSnapshot,
+  LocalStackReadiness,
+  PrerequisiteSummary,
+  ProgressEvent,
+} from "./types";
+
+export type ReadinessTone = "ready" | "attention" | "blocked" | "checking";
+
+export interface ReadinessGateView {
+  readonly id: "skyrim-runtime" | "skse-skymp" | "open-cities" | "veloria-bridge";
+  readonly label: string;
+  readonly summary: string;
+  readonly remediation: string;
+  readonly tone: ReadinessTone;
+  readonly statusText: string;
+  readonly progressPercent?: number;
+}
+
+export interface LocalLauncherView {
+  readonly playEnabled: boolean;
+  readonly playLabel: "PLAY LOCKED" | "PLAY LOCAL TEST";
+  readonly gates: readonly ReadinessGateView[];
+  readonly serverLabel:
+    | "LOCAL SERVER ONLINE"
+    | "LOCAL SERVER NOT READY"
+    | "LOCAL SERVER OFFLINE";
+  readonly showGameLink: boolean;
+}
+
+export interface LocalLauncherState {
+  readonly launchGate: LaunchGateSnapshot | null;
+  readonly prerequisites: PrerequisiteSummary | null;
+  readonly localStack: Pick<LocalStackReadiness, "backend" | "skymp"> | null;
+  readonly account: Pick<AccountSession, "username" | "role"> | null;
+  readonly progress: ProgressEvent | null;
+  readonly gameLaunched: boolean;
+}
+
+const missingGate = (id: ReadinessGateView["id"], label: string): ReadinessGateView => ({
+  id,
+  label,
+  summary: "Waiting for verification.",
+  remediation: "Complete the required launcher checks.",
+  tone: "blocked",
+  statusText: "LOCKED",
+});
+
+export function deriveLocalLauncherView(input: LocalLauncherState): LocalLauncherView {
+  const native = new Map(input.prerequisites?.gates.map((gate) => [gate.componentId, gate]));
+  const gateView = (
+    id: ReadinessGateView["id"],
+    label: string,
+    nativeId: string,
+  ): ReadinessGateView => {
+    const gate = native.get(nativeId);
+    if (!gate) return missingGate(id, label);
+    const tone: ReadinessTone = gate.state === "ready"
+      ? "ready"
+      : gate.state === "order-invalid" || gate.state === "unsupported-manager"
+        ? "attention"
+        : "blocked";
+    return {
+      id,
+      label,
+      summary: gate.summary,
+      remediation: gate.remediation,
+      tone,
+      statusText: tone === "ready" ? "VERIFIED" : tone === "attention" ? "REVIEW" : "BLOCKED",
+    };
+  };
+
+  const skyrim = gateView("skyrim-runtime", "Skyrim 1.6.1170", "skyrim-runtime");
+  const skse = gateView("skse-skymp", "SKSE + SkyMP", "skse-skymp");
+  let openCities = gateView("open-cities", "Open Cities plugin order", "open-cities-order");
+  const unsupported = input.prerequisites?.gates.find(
+    (gate) => gate.state === "unsupported-manager",
+  );
+  if (unsupported) {
+    openCities = {
+      ...openCities,
+      summary: unsupported.summary,
+      remediation: unsupported.remediation.includes("Not supported in Target 1")
+        ? unsupported.remediation
+        : "Not supported in Target 1 — Please use direct or Vortex deployment.",
+      tone: "attention",
+      statusText: "REVIEW",
+    };
+  }
+
+  const percent = input.progress && input.progress.total > 0
+    ? Math.min(100, Math.round((input.progress.completed / input.progress.total) * 100))
+    : undefined;
+  const veloria: ReadinessGateView = input.progress
+    ? {
+        id: "veloria-bridge",
+        label: "Veloria bridge files",
+        summary: `${stageLabel(input.progress.stage)} ${percent ?? 0}%`,
+        remediation: "Keep the launcher open until verification finishes.",
+        tone: "checking",
+        statusText: "CHECKING",
+        progressPercent: percent,
+      }
+    : {
+        id: "veloria-bridge",
+        label: "Veloria bridge files",
+        summary: input.launchGate?.veloriaFilesReady
+          ? "Signed Veloria files verified."
+          : "Veloria files require verification.",
+        remediation: "Verify or repair Veloria-owned files.",
+        tone: input.launchGate?.veloriaFilesReady ? "ready" : "blocked",
+        statusText: input.launchGate?.veloriaFilesReady ? "VERIFIED" : "LOCKED",
+      };
+
+  const stack = input.localStack;
+  const serverLabel = stack?.backend === "online" && stack.skymp === "online"
+    ? "LOCAL SERVER ONLINE"
+    : stack?.backend === "not_ready" || stack?.skymp === "not_ready"
+      ? "LOCAL SERVER NOT READY"
+      : "LOCAL SERVER OFFLINE";
+  const playEnabled = Boolean(
+    input.launchGate
+      && input.launchGate.profileReady
+      && input.launchGate.localStackReady
+      && input.launchGate.accountReady
+      && input.launchGate.prerequisitesReady
+      && input.launchGate.veloriaFilesReady
+      && input.launchGate.verificationFresh
+      && input.launchGate.blockingCodes.length === 0
+      && !input.progress,
+  );
+
+  return {
+    playEnabled,
+    playLabel: playEnabled ? "PLAY LOCAL TEST" : "PLAY LOCKED",
+    gates: [skyrim, skse, openCities, veloria],
+    serverLabel,
+    showGameLink: input.gameLaunched,
+  };
+}
+
+function stageLabel(stage: ProgressEvent["stage"]): string {
+  return {
+    scanning: "Scanning",
+    hashing: "Hashing",
+    downloading: "Downloading",
+    promoting: "Installing",
+    complete: "Complete",
+  }[stage];
+}

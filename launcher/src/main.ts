@@ -1,10 +1,14 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 import "./styles.css";
+import { deriveLocalLauncherView } from "./local-view-model";
 import type {
   AccountSession,
   GameLinkApproval,
   LaunchReceipt,
+  LaunchGateSnapshot,
+  LocalStackReadiness,
+  PrerequisiteSummary,
   ProgressEvent,
   SelectedInstallation,
   VerificationSummary,
@@ -30,6 +34,13 @@ export interface LauncherBridge {
     verificationId: string,
   ): Promise<LaunchReceipt>;
   approveGameLink(sessionId: string, userCode: string): Promise<GameLinkApproval>;
+  inspectPrerequisites(installationId: string): Promise<PrerequisiteSummary>;
+  checkLocalStack(): Promise<LocalStackReadiness>;
+  getLaunchGate(
+    sessionId: string,
+    installationId: string,
+    verificationId: string,
+  ): Promise<LaunchGateSnapshot>;
 }
 
 interface LauncherView {
@@ -44,6 +55,10 @@ interface ViewState {
   lastProgressSequence: number;
   busy: "auth" | "select" | "verify" | "repair" | "launch" | "approve" | null;
   gameLaunched: boolean;
+  prerequisites: PrerequisiteSummary | null;
+  localStack: LocalStackReadiness | null;
+  launchGate: LaunchGateSnapshot | null;
+  selectedGateId: string | null;
   message: string;
   error: string;
 }
@@ -77,6 +92,13 @@ export function createTauriBridge(): LauncherBridge {
       verificationId,
     }),
     approveGameLink: (sessionId, userCode) => invoke("approve_game_link", { sessionId, userCode }),
+    inspectPrerequisites: (installationId) => invoke("inspect_prerequisites", { installationId }),
+    checkLocalStack: () => invoke("check_local_stack"),
+    getLaunchGate: (sessionId, installationId, verificationId) => invoke("get_launch_gate", {
+      sessionId,
+      installationId,
+      verificationId,
+    }),
   };
 }
 
@@ -90,6 +112,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     lastProgressSequence: 0,
     busy: null,
     gameLaunched: false,
+    prerequisites: null,
+    localStack: null,
+    launchGate: null,
+    selectedGateId: null,
     message: "Select your Skyrim installation to begin.",
     error: "",
   };
@@ -99,6 +125,18 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     state.lastProgressSequence = event.sequence;
     state.progress = event;
     paint();
+  };
+
+  const refreshLaunchGate = async (): Promise<void> => {
+    if (!state.session || !state.installation || !state.verification) {
+      state.launchGate = null;
+      return;
+    }
+    state.launchGate = await bridge.getLaunchGate(
+      state.session.sessionId,
+      state.installation.installationId,
+      state.verification.verificationId,
+    );
   };
 
   const integrityValid = (): boolean =>
@@ -146,121 +184,87 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     const totalCount = state.verification?.report.components.length ?? 0;
     const warnings = state.verification?.warnings ?? [];
     const ready = clientReady();
-    const launchReady = ready && accountReady();
-    const progressPercent = state.progress && state.progress.total > 0
-      ? Math.min(100, Math.round((state.progress.completed / state.progress.total) * 100))
-      : 0;
+    const launchGate = state.launchGate ? {
+      ...state.launchGate,
+      accountReady: state.launchGate.accountReady && accountReady(),
+      prerequisitesReady: state.launchGate.prerequisitesReady
+        && Boolean(state.prerequisites?.gates.every((gate) => gate.state === "ready")),
+      veloriaFilesReady: state.launchGate.veloriaFilesReady && ready,
+    } : null;
+    const localView = deriveLocalLauncherView({
+      launchGate,
+      prerequisites: state.prerequisites,
+      localStack: state.localStack,
+      account: state.session,
+      progress: state.progress,
+      gameLaunched: state.gameLaunched,
+    });
+    const integrityTitle = ready ? "Ready" : hasRepairable()
+      ? "Required Repair"
+      : integrityValid() ? "Client Not Ready" : "Awaiting Verification";
+    const selectedGate = localView.gates.find((gate) => gate.id === state.selectedGateId);
 
     root.innerHTML = `
-      <div class="launcher-shell">
-        <header class="brand-bar">
-          <div class="brand-mark" aria-hidden="true">V</div>
-          <div>
-            <p class="brand-name">Kingdoms of Veloria</p>
-            <p class="brand-subtitle">Secure launcher foundation</p>
+      <div class="launcher-shell local-command-center" data-testid="local-command-center">
+        <div class="wallpaper" aria-hidden="true"></div>
+        <div class="atmosphere" aria-hidden="true"></div>
+        <header class="brand-status" data-testid="brand-status">
+          <h1>KINGDOMS OF<br>VELORIA</h1>
+          <p>LOCAL STAFF TEST</p>
+          <div class="server-status" data-testid="server-live-status" aria-live="polite">
+            <span class="status-dot ${localView.serverLabel === "LOCAL SERVER ONLINE" ? "online" : "offline"}" aria-hidden="true"></span>
+            ${localView.serverLabel}
           </div>
-          <span class="build-label">Development build</span>
         </header>
 
-        <main class="workspace">
-          <section class="intro" aria-labelledby="launcher-title">
-            <p class="section-label">Installation integrity</p>
-            <h1 id="launcher-title">Prepare your path into Veloria.</h1>
-            <p class="intro-copy">Select Skyrim, authenticate the signed asset manifest, and repair only approved Veloria files.</p>
-          </section>
-
-          <section class="integrity-panel" aria-label="Integrity controls">
-            <div class="selection-row account-row">
-              ${state.session ? `
-                <div>
-                  <span class="field-label">Account</span>
-                  <strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong>
-                  <small>${state.session.whitelisted ? state.session.approvedCharacter ? "Account and character approved" : "Approved character required" : "Whitelist required"}</small>
-                </div>
-                <button class="button secondary" data-action="logout" type="button" ${state.busy ? "disabled" : ""}>Sign out</button>
-              ` : `
-                <form class="login-form" data-action="login">
-                  <div>
-                    <span class="field-label">Account sign in</span>
-                    <div class="login-fields">
-                      <input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" required>
-                      <input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" required>
-                    </div>
-                    <label class="remember"><input data-field="remember" type="checkbox" checked> Remember me securely for up to 30 days</label>
-                  </div>
-                  <button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button>
-                </form>
-              `}
+        <main class="command-layout">
+          <section class="realm-readiness glass-panel" data-testid="realm-readiness" aria-labelledby="readiness-title">
+            <p class="panel-kicker">REALM READINESS</p>
+            <h2 id="readiness-title">${localView.playEnabled ? "Your path is ready." : "Your path is nearly ready."}</h2>
+            <div class="gate-stack">
+              ${localView.gates.map((gate) => `
+                <button class="readiness-gate tone-${gate.tone}" data-testid="readiness-gate" data-gate-id="${gate.id}" type="button" aria-expanded="${state.selectedGateId === gate.id}">
+                  <span class="gate-icon" aria-hidden="true">${gate.tone === "ready" ? "✓" : gate.tone === "checking" ? "…" : "!"}</span>
+                  <span class="gate-copy"><strong>${escapeHtml(gate.label)}</strong><small>${escapeHtml(gate.summary)}</small>${gate.progressPercent === undefined ? "" : `<span class="inline-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${gate.progressPercent}"><i style="width:${gate.progressPercent}%"></i></span><span data-testid="progress-stage" class="sr-only">${stageLabel(state.progress!.stage)}</span>`}</span>
+                  <span class="gate-status" data-status-text>${gate.statusText}</span>
+                </button>
+              `).join("")}
             </div>
-            <div class="selection-row">
-              <div>
-                <span class="field-label">Skyrim installation</span>
-                <strong>${state.installation ? "Installation selected" : "No installation selected"}</strong>
-                <small>Private directory paths never appear in the launcher interface.</small>
-              </div>
-              <button class="button secondary" data-action="select" type="button" aria-busy="${state.busy === "select"}">
-                Select Skyrim
-              </button>
+            ${selectedGate ? `<div class="remediation-card" role="region" aria-live="polite"><strong>${escapeHtml(selectedGate.label)}</strong><p>${escapeHtml(selectedGate.remediation)}</p></div>` : ""}
+            <div class="integrity-compat">
+              <div data-testid="integrity-summary"><strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">${integrityTitle}</strong><small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small></div>
+              <div data-testid="compatibility-warnings"><strong>${warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "No warnings"}</strong><small>${state.verification?.readiness.blockingReasons.length ? escapeHtml(state.verification.readiness.blockingReasons.join(" · ")) : warnings.length ? escapeHtml(warnings.join(" · ")) : "Direct / Vortex Target 1"}</small></div>
             </div>
-
-            <div class="status-grid">
-              <div class="status-block" data-testid="integrity-summary">
-                <span class="field-label">Integrity state</span>
-                <strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">
-                  ${ready ? "Ready" : hasRepairable() ? "Required Repair" : integrityValid() ? "Client Not Ready" : "Awaiting Verification"}
-                </strong>
-                <small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small>
-              </div>
-              <div class="status-block" data-testid="compatibility-warnings">
-                <span class="field-label">Compatibility</span>
-                <strong class="status-title">${warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "No warnings"}</strong>
-                <small>${state.verification?.readiness.blockingReasons.length
-                  ? escapeHtml(state.verification.readiness.blockingReasons.join(" · "))
-                  : warnings.length
-                    ? escapeHtml(warnings.join(" · "))
-                    : "Detect-only findings will appear here."}</small>
-              </div>
-            </div>
-
-            ${state.progress ? `
-              <div class="progress-block" aria-live="polite">
-                <div class="progress-copy">
-                  <span data-testid="progress-stage">${stageLabel(state.progress.stage)}</span>
-                  <span>${progressPercent}%</span>
-                </div>
-                <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progressPercent}">
-                  <span style="width: ${progressPercent}%"></span>
-                </div>
-              </div>
-            ` : ""}
-
-            <div class="actions">
+            <div class="verification-actions">
+              <button class="button secondary" data-action="select" type="button" aria-busy="${state.busy === "select"}">Select Skyrim</button>
               <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Verify</button>
               <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair eligible files</button>
-              <button class="button play" data-action="play" type="button" ${!launchReady || state.busy ? "disabled" : ""}>Play</button>
             </div>
-
-            ${state.gameLaunched && state.session ? `
-              <form class="game-link-panel" data-action="approve-game-link">
-                <div>
-                  <span class="field-label">Approve Game Link</span>
-                  <strong>Enter the code shown inside Skyrim</strong>
-                  <small>The code is used once and is never saved by the launcher.</small>
-                </div>
-                <div class="game-link-controls">
-                  <input data-field="game-link-code" maxlength="9" pattern="[A-Z0-9]{4}-[A-Z0-9]{4}" autocomplete="off" placeholder="XXXX-XXXX" required>
-                  <button class="button primary" type="submit" aria-busy="${state.busy === "approve"}" ${state.busy ? "disabled" : ""}>Approve</button>
-                </div>
-              </form>
-            ` : ""}
-
-            <p class="message" role="status" aria-live="polite">${escapeHtml(state.error || state.message)}</p>
           </section>
-        </main>
 
-        <footer>Only signed, redistributable Veloria assets can be repaired.</footer>
+          <aside class="side-rail">
+            <section class="side-card glass-panel" data-testid="account-card">
+              <p class="panel-kicker">ACCOUNT</p>
+              ${state.session ? `<strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong><small>${accountReady() ? "Paired security" : state.session.whitelisted ? "Approved character required" : "Whitelist required"}</small><button class="text-button" data-action="logout" type="button" aria-busy="${state.busy === "auth"}">Sign out</button>` : `<form class="compact-login" data-action="login"><input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" aria-label="Username or email" required><input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" aria-label="Password" required><label class="remember"><input data-field="remember" type="checkbox" checked> Remember securely</label><button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button></form>`}
+            </section>
+            <section class="side-card glass-panel" data-testid="local-world-card"><p class="panel-kicker">LOCAL WORLD</p><strong>${state.localStack?.backend === "online" ? "Backend ready" : "Backend offline"}</strong><small>MariaDB · Redis · SkyMP</small></section>
+          </aside>
+
+          <section class="play-zone"><button class="play-control" data-action="play" type="button" aria-busy="${state.busy === "launch"}" ${!localView.playEnabled || state.busy ? "disabled" : ""}>${localView.playLabel}</button></section>
+          ${localView.showGameLink && state.session ? `<form class="game-link-panel glass-panel" data-action="approve-game-link"><div><p class="panel-kicker">APPROVE GAME LINK</p><strong>Enter the one-time code shown inside Skyrim</strong><small>The code is cleared before network approval and is never saved.</small></div><div class="game-link-controls"><input data-field="game-link-code" maxlength="9" pattern="[A-Z0-9]{4}-[A-Z0-9]{4}" autocomplete="off" placeholder="XXXX-XXXX" aria-label="One-time game link code" required><button class="button primary" type="submit" aria-busy="${state.busy === "approve"}" ${state.busy ? "disabled" : ""}>Approve</button></div></form>` : ""}
+          <p class="message" role="status" aria-live="polite">${escapeHtml(state.error || state.message)}</p>
+        </main>
+        <footer>Only signed Veloria-owned files can be repaired. Third-party prerequisites remain read-only.</footer>
       </div>
     `;
+
+    root.querySelectorAll<HTMLElement>("[data-gate-id]").forEach((gate) => {
+      gate.addEventListener("click", () => {
+        state.selectedGateId = state.selectedGateId === gate.dataset.gateId ? null : gate.dataset.gateId ?? null;
+        paint();
+      });
+    });
+
 
     root.querySelector('[data-action="select"]')?.addEventListener("click", () => {
       void run("select", async () => {
@@ -268,6 +272,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         if (disposed || !selected) return;
         state.installation = selected;
         state.verification = null;
+        state.launchGate = null;
+        state.prerequisites = await bridge.inspectPrerequisites(selected.installationId);
+        state.localStack = await bridge.checkLocalStack();
         state.message = "Installation selected. Verification is ready.";
       });
     });
@@ -280,6 +287,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       passwordInput.value = "";
       void run("auth", async () => {
         state.session = await bridge.login(identity, password, remember);
+        await refreshLaunchGate();
         state.message = `Welcome, ${state.session.username}.`;
       });
     });
@@ -289,6 +297,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         await bridge.logout(state.session!.sessionId);
         state.session = null;
         state.gameLaunched = false;
+        state.launchGate = null;
         state.message = "Signed out securely.";
       });
     });
@@ -299,6 +308,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.installation!.installationId,
           acceptProgress,
         );
+        state.prerequisites = await bridge.inspectPrerequisites(state.installation!.installationId);
+        state.localStack = await bridge.checkLocalStack();
+        await refreshLaunchGate();
         state.message = integrityValid()
           ? "All required managed files passed verification."
           : "One or more required managed files need repair.";
@@ -312,6 +324,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.verification!.verificationId,
           acceptProgress,
         );
+        state.prerequisites = await bridge.inspectPrerequisites(state.installation!.installationId);
+        state.localStack = await bridge.checkLocalStack();
+        await refreshLaunchGate();
         state.message = integrityValid()
           ? "Repair completed and all managed files are valid."
           : "Repair finished, but verification still reports a blocking issue.";
@@ -320,12 +335,17 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="play"]')?.addEventListener("click", () => {
       if (!clientReady() || !state.session || !state.installation || !state.verification) return;
       void run("launch", async () => {
-        await bridge.launchGame(
+        state.localStack = await bridge.checkLocalStack();
+        await refreshLaunchGate();
+        if (!state.launchGate || state.launchGate.blockingCodes.length > 0) {
+          throw new Error("Readiness changed. Complete the highlighted checks before playing.");
+        }
+        const receipt = await bridge.launchGame(
           state.session!.sessionId,
           state.installation!.installationId,
           state.verification!.verificationId,
         );
-        state.gameLaunched = true;
+        state.gameLaunched = receipt.launched && receipt.awaitingGameLink !== false;
         state.message = "Skyrim started. Enter its link code here to approve this game session.";
       });
     });
@@ -355,6 +375,12 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       }
     })
     .catch(() => undefined);
+  void bridge.checkLocalStack().then((stack) => {
+    if (!disposed) {
+      state.localStack = stack;
+      paint();
+    }
+  }).catch(() => undefined);
   return {
     dispose: () => {
       disposed = true;

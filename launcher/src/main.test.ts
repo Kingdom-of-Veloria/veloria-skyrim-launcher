@@ -60,6 +60,28 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     repairInstallation: vi.fn(async () => validSummary),
     launchGame: vi.fn(async () => ({ launched: true })),
     approveGameLink: vi.fn(async () => ({ accepted: true })),
+    inspectPrerequisites: vi.fn(async () => ({
+      gates: [
+        { componentId: "skyrim-runtime", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skse-skymp", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "open-cities-order", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+      ],
+    })),
+    checkLocalStack: vi.fn(async () => ({
+      backend: "online" as const,
+      skymp: "online" as const,
+      observedAt: "2026-08-10T12:00:00Z",
+      validUntil: "2026-08-10T12:00:15Z",
+    })),
+    getLaunchGate: vi.fn(async () => ({
+      profileReady: true,
+      localStackReady: true,
+      accountReady: true,
+      prerequisitesReady: true,
+      veloriaFilesReady: true,
+      verificationFresh: true,
+      blockingCodes: [],
+    })),
     ...overrides,
   };
 }
@@ -379,6 +401,66 @@ describe("launcher interface", () => {
     await vi.waitFor(() => {
       expect(document.querySelector('[role="status"]')?.textContent).toContain("Skyrim started");
     });
+  });
+
+  it("renders the approved wallpaper-first Command Center hierarchy without raw paths", () => {
+    renderLauncher(fakeBridge(), root());
+
+    expect(document.querySelector('[data-testid="local-command-center"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="brand-status"]')?.textContent).toContain(
+      "LOCAL STAFF TEST",
+    );
+    expect(document.querySelector('[data-testid="realm-readiness"]')).toBeTruthy();
+    expect(document.querySelectorAll('[data-testid="readiness-gate"]')).toHaveLength(4);
+    expect(document.querySelector('[data-testid="account-card"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="local-world-card"]')).toBeTruthy();
+    expect(document.querySelector('[data-action="play"]')?.textContent).toContain("PLAY LOCKED");
+    expect(document.querySelector('[data-testid="raw-path"]')).toBeNull();
+    expect(document.querySelector('.secondary-dashboard')).toBeNull();
+  });
+
+  it("uses accessible live status, text statuses, and ordered controls", () => {
+    renderLauncher(fakeBridge(), root());
+    expect(document.querySelector('[data-testid="server-live-status"]')?.getAttribute("aria-live"))
+      .toBe("polite");
+    expect(document.querySelectorAll('[data-testid="readiness-gate"] [data-status-text]'))
+      .toHaveLength(4);
+    const focusable = [...document.querySelectorAll("button, input")]
+      .map((element) => element.getAttribute("data-action") ?? element.getAttribute("data-field"));
+    expect(focusable).toContain("identity");
+    expect(focusable.indexOf("identity")).toBeLessThan(focusable.indexOf("play"));
+    expect(document.querySelector("[tabindex]:not([tabindex='0']):not([tabindex='-1'])")).toBeNull();
+  });
+
+  it("expands a failed gate into actionable remediation without exposing a path", () => {
+    renderLauncher(fakeBridge(), root());
+    const openCities = document.querySelector('[data-gate-id="open-cities"]') as HTMLButtonElement;
+    openCities.click();
+    expect(document.querySelector(".remediation-card")?.textContent).toContain(
+      "Complete the required launcher checks",
+    );
+    expect(document.querySelector('[data-testid="raw-path"]')).toBeNull();
+  });
+
+  it("clears the one-time game-link code before awaiting network approval", async () => {
+    let finish!: (value: { accepted: boolean }) => void;
+    const approveGameLink = vi.fn(() => new Promise<{ accepted: boolean }>((resolve) => {
+      finish = resolve;
+    }));
+    const bridge = fakeBridge({ approveGameLink });
+    renderLauncher(bridge, root());
+    await click("Select Skyrim");
+    await click("Verify");
+    (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(document.querySelector('[data-field="game-link-code"]')).toBeTruthy());
+    const code = document.querySelector('[data-field="game-link-code"]') as HTMLInputElement;
+    code.value = "KOV7-M2PX";
+    (document.querySelector('[data-action="approve-game-link"]') as HTMLFormElement)
+      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect((document.querySelector('[data-field="game-link-code"]') as HTMLInputElement).value).toBe("");
+    expect(document.body.textContent).not.toContain("KOV7-M2PX");
+    finish({ accepted: true });
+    await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent).toContain("Game linked"));
   });
 
   it("keeps the launcher open and approves the code shown inside Skyrim", async () => {

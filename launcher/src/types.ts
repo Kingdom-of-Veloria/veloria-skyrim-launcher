@@ -64,10 +64,48 @@ export interface AccountSession {
 
 export interface LaunchReceipt {
   launched: boolean;
+  awaitingGameLink?: boolean;
 }
 
 export interface GameLinkApproval {
   accepted: boolean;
+}
+
+export type PrerequisiteGateState =
+  | "ready"
+  | "missing"
+  | "incompatible"
+  | "order-invalid"
+  | "unsupported-manager";
+
+export interface PrerequisiteGate {
+  componentId: string;
+  state: PrerequisiteGateState;
+  summary: string;
+  remediation: string;
+}
+
+export interface PrerequisiteSummary {
+  gates: PrerequisiteGate[];
+}
+
+export type LocalServiceState = "online" | "not_ready" | "unavailable" | "profile_expired";
+
+export interface LocalStackReadiness {
+  backend: LocalServiceState;
+  skymp: LocalServiceState;
+  observedAt: string;
+  validUntil: string;
+}
+
+export interface LaunchGateSnapshot {
+  profileReady: boolean;
+  localStackReady: boolean;
+  accountReady: boolean;
+  prerequisitesReady: boolean;
+  veloriaFilesReady: boolean;
+  verificationFresh: boolean;
+  blockingCodes: string[];
 }
 
 export type UpdateGateState =

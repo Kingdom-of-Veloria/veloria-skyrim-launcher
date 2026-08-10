@@ -12,7 +12,7 @@
 
 - Implement only Target 1: Windows direct/Vortex installations and separately started loopback services.
 - The Local Staff Test profile accepts only `127.0.0.1`, `[::1]`, or `localhost`; redirects to another origin fail closed.
-- Preserve the approved wallpaper bytes exactly: SHA-256 `3e7a63036dbc1ded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288`, length `2728524`.
+- Preserve the approved wallpaper bytes exactly: SHA-256 `3e7a63036dbc1eded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288`, length `2728524`.
 - Install or repair only allow-listed Veloria-owned files. SKSE, SkyMP core, Open Cities, and Nexus content remain read-only prerequisites.
 - Target 1 does not support MO2, shells, process injection, arbitrary executables, embedded Docker/backend orchestration, production endpoints, or production credentials.
 - Passwords, refresh credentials, admission tickets, pairing codes, HMAC values, private keys, connection strings, raw account/server identifiers, and raw filesystem paths never enter logs or UI.
@@ -547,7 +547,7 @@ git commit -m "feat: enforce local launcher play gate"
 Copy the approved source only after adding tests that require:
 
 ```ts
-expect(await sha256(assetBytes)).toBe("3e7a63036dbc1ded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288");
+expect(await sha256(assetBytes)).toBe("3e7a63036dbc1eded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288");
 expect(assetBytes.byteLength).toBe(2728524);
 ```
 

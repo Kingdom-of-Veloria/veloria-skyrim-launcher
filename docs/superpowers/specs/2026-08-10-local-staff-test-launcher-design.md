@@ -18,7 +18,7 @@ This target proves the local client launch and pairing pipeline. It does not pro
 
 The recovered wallpaper and layout screenshot supplied by the project owner are the visual source of truth.
 
-- Wallpaper source SHA-256: `3e7a63036dbc1ded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288`
+- Wallpaper source SHA-256: `3e7a63036dbc1eded5dd6def95f0dc41ee134e2e8b95405b8abe6dc3d939f288`
 - Wallpaper source byte length: `2728524`
 - Implementation target: `launcher/src/assets/veloria-local-test-wallpaper.png`
 - Asset handling: preserve the original PNG bytes without recompression.
