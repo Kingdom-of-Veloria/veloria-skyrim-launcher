@@ -18,7 +18,12 @@ const readyState: LocalLauncherState = {
   prerequisites: {
     gates: [
       { componentId: "skyrim-runtime", state: "ready", summary: "Skyrim 1.6.1170", remediation: "" },
-      { componentId: "skse-skymp", state: "ready", summary: "SKSE and SkyMP detected", remediation: "" },
+      { componentId: "skse", state: "ready", summary: "SKSE 2.2.6", remediation: "", action: "none" },
+      { componentId: "address-library", state: "ready", summary: "Address Library", remediation: "", action: "none" },
+      { componentId: "sse-engine-fixes", state: "ready", summary: "SSE Engine Fixes", remediation: "", action: "none" },
+      { componentId: "skyrim-platform", state: "ready", summary: "Skyrim Platform 2.9.0", remediation: "", action: "none" },
+      { componentId: "skymp-client", state: "ready", summary: "SkyMP client", remediation: "", action: "none" },
+      { componentId: "skymp-settings", state: "ready", summary: "SkyMP settings", remediation: "", action: "none" },
       { componentId: "open-cities-order", state: "ready", summary: "Open Cities order verified", remediation: "" },
     ],
   },
@@ -44,14 +49,19 @@ describe("local launcher view model", () => {
     expect(css).toContain("transition: none !important");
   });
 
-  it("maps authoritative readiness into the four compact gates and active Play", () => {
+  it("maps authoritative readiness into independent component gates and active Play", () => {
     const view = deriveLocalLauncherView(readyState);
     expect(view.playEnabled).toBe(true);
     expect(view.playLabel).toBe("PLAY LOCAL TEST");
     expect(view.serverLabel).toBe("LOCAL SERVER ONLINE");
     expect(view.gates.map((gate) => gate.id)).toEqual([
       "skyrim-runtime",
-      "skse-skymp",
+      "skse",
+      "address-library",
+      "sse-engine-fixes",
+      "skyrim-platform",
+      "skymp-client",
+      "skymp-settings",
       "open-cities",
       "veloria-bridge",
     ]);
@@ -74,7 +84,7 @@ describe("local launcher view model", () => {
       prerequisites: {
         gates: [{
           componentId: "deployment-manager",
-          state: "unsupported-manager",
+          state: "unsupported_manager",
           summary: "Mod Organizer 2 detected",
           remediation: "Not supported in Target 1 — Please use direct or Vortex deployment.",
         }],

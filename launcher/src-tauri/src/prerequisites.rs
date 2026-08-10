@@ -6,6 +6,9 @@ use crate::paths::resolve_managed_path;
 
 const SKYRIM_EXECUTABLE: &str = "SkyrimSE.exe";
 const SKSE_LOADER: &str = "skse64_loader.exe";
+const ADDRESS_LIBRARY: &str = "Data/SKSE/Plugins/versionlib-1-6-1170-0.bin";
+const SSE_ENGINE_FIXES: &str = "Data/SKSE/Plugins/EngineFixes.dll";
+const SKYRIM_PLATFORM: &str = "Data/SKSE/Plugins/SkyrimPlatformImpl.dll";
 const SKYMP_CLIENT: &str = "Data/Platform/Plugins/skymp5-client.js";
 const SKYMP_SETTINGS: &str = "Data/Platform/Plugins/skymp5-client-settings.txt";
 const OPEN_CITIES_PLUGIN: &str = "Open Cities Skyrim.esp";
@@ -23,6 +26,19 @@ pub enum GateState {
     Incompatible,
     OrderInvalid,
     UnsupportedManager,
+    DownloadAvailable,
+    ManualInstallRequired,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrerequisiteAction {
+    None,
+    InstallSkyrim,
+    OpenOfficialPage,
+    InstallSignedPackage,
+    ScanAgain,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,8 +46,11 @@ pub enum GateState {
 pub struct PrerequisiteGate {
     pub component_id: String,
     pub state: GateState,
+    pub observed_version: Option<String>,
+    pub expected_version: Option<&'static str>,
     pub summary: &'static str,
     pub remediation: &'static str,
+    pub action: PrerequisiteAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -79,58 +98,88 @@ pub fn inspect_prerequisites_with(
     versions: &dyn VersionMetadataReader,
 ) -> PrerequisiteSummary {
     let Ok(root) = fs::canonicalize(input.game_root) else {
-        return summary(GateState::Missing, GateState::Missing, GateState::Missing);
+        return uniform_summary(GateState::Missing);
     };
     if !root.is_dir() {
-        return summary(GateState::Missing, GateState::Missing, GateState::Missing);
+        return uniform_summary(GateState::Missing);
     }
     if has_mo2_marker(&root) {
-        return summary(
-            GateState::UnsupportedManager,
-            GateState::UnsupportedManager,
-            GateState::UnsupportedManager,
-        );
+        return uniform_summary(GateState::UnsupportedManager);
     }
 
     let skyrim = safe_file(&root, SKYRIM_EXECUTABLE);
-    let skyrim_state = match skyrim {
-        None => GateState::Missing,
-        Some(path) if version_matches(versions, &path, input.expected_skyrim) => GateState::Ready,
-        Some(_) => GateState::Incompatible,
-    };
+    let (skyrim_state, skyrim_observed) =
+        versioned_state(skyrim.as_deref(), versions, input.expected_skyrim);
 
     let skse = safe_file(&root, SKSE_LOADER);
-    let skymp_client = safe_file(&root, SKYMP_CLIENT);
-    let skymp_settings = safe_file(&root, SKYMP_SETTINGS);
-    let skse_skymp_state = match (skse, skymp_client, skymp_settings) {
-        (Some(loader), Some(_), Some(_))
-            if version_matches(versions, &loader, input.expected_skse) =>
-        {
-            GateState::Ready
-        }
-        (Some(_), Some(_), Some(_)) => GateState::Incompatible,
-        _ => GateState::Missing,
-    };
+    let (skse_state, skse_observed) =
+        versioned_state(skse.as_deref(), versions, input.expected_skse);
 
     let open_cities_state = inspect_open_cities(&root, input.plugin_list);
-    summary(skyrim_state, skse_skymp_state, open_cities_state)
-}
-
-fn summary(
-    skyrim: GateState,
-    skse_skymp: GateState,
-    open_cities: GateState,
-) -> PrerequisiteSummary {
     PrerequisiteSummary {
         gates: vec![
-            gate("skyrim-runtime", skyrim),
-            gate("skse-skymp", skse_skymp),
-            gate("open-cities-order", open_cities),
+            gate(
+                "skyrim-runtime",
+                skyrim_state,
+                skyrim_observed,
+                Some("1.6.1170"),
+            ),
+            gate("skse", skse_state, skse_observed, Some("2.2.6")),
+            presence_gate(&root, "address-library", ADDRESS_LIBRARY, "1.6.x"),
+            presence_gate(&root, "sse-engine-fixes", SSE_ENGINE_FIXES, "approved"),
+            presence_gate(&root, "skyrim-platform", SKYRIM_PLATFORM, "2.9.0 AE"),
+            presence_gate(&root, "skymp-client", SKYMP_CLIENT, "Veloria signed"),
+            presence_gate(&root, "skymp-settings", SKYMP_SETTINGS, "Veloria signed"),
+            gate(
+                "open-cities-order",
+                open_cities_state,
+                None,
+                Some("approved order"),
+            ),
         ],
     }
 }
 
-fn gate(component_id: &str, state: GateState) -> PrerequisiteGate {
+fn uniform_summary(state: GateState) -> PrerequisiteSummary {
+    PrerequisiteSummary {
+        gates: vec![
+            gate("skyrim-runtime", state, None, Some("1.6.1170")),
+            gate("skse", state, None, Some("2.2.6")),
+            gate("address-library", state, None, Some("1.6.x")),
+            gate("sse-engine-fixes", state, None, Some("approved")),
+            gate("skyrim-platform", state, None, Some("2.9.0 AE")),
+            gate("skymp-client", state, None, Some("Veloria signed")),
+            gate("skymp-settings", state, None, Some("Veloria signed")),
+            gate("open-cities-order", state, None, Some("approved order")),
+        ],
+    }
+}
+
+fn presence_gate(
+    root: &Path,
+    component_id: &str,
+    relative_path: &str,
+    expected: &'static str,
+) -> PrerequisiteGate {
+    let present = safe_file(root, relative_path).is_some();
+    gate(
+        component_id,
+        if present {
+            GateState::Ready
+        } else {
+            GateState::Missing
+        },
+        present.then(|| "installed".to_owned()),
+        Some(expected),
+    )
+}
+
+fn gate(
+    component_id: &str,
+    state: GateState,
+    observed_version: Option<String>,
+    expected_version: Option<&'static str>,
+) -> PrerequisiteGate {
     let (summary, remediation) = match state {
         GateState::Ready => ("Prerequisite verified.", "No action required."),
         GateState::Missing => (
@@ -149,24 +198,53 @@ fn gate(component_id: &str, state: GateState) -> PrerequisiteGate {
             "Mod Organizer 2 is not supported in Target 1.",
             "Use a direct or Vortex deployment.",
         ),
+        GateState::DownloadAvailable => (
+            "A signed prerequisite package is available.",
+            "Install the approved package, then scan again.",
+        ),
+        GateState::ManualInstallRequired => (
+            "An official prerequisite installation is required.",
+            "Open the official page, install it, then scan again.",
+        ),
+        GateState::Failed => (
+            "The prerequisite could not be inspected.",
+            "Retry the scan.",
+        ),
+    };
+    let action = match (component_id, state) {
+        (_, GateState::Ready) => PrerequisiteAction::None,
+        ("skyrim-runtime", _) => PrerequisiteAction::InstallSkyrim,
+        ("skymp-client" | "skymp-settings", _) => PrerequisiteAction::InstallSignedPackage,
+        ("open-cities-order", _) => PrerequisiteAction::ScanAgain,
+        (_, GateState::UnsupportedManager) => PrerequisiteAction::None,
+        _ => PrerequisiteAction::OpenOfficialPage,
     };
     PrerequisiteGate {
         component_id: component_id.to_owned(),
         state,
+        observed_version,
+        expected_version,
         summary,
         remediation,
+        action,
     }
 }
 
-fn version_matches(
+fn versioned_state(
+    executable: Option<&Path>,
     versions: &dyn VersionMetadataReader,
-    executable: &Path,
     expected: &str,
-) -> bool {
-    !expected.is_empty()
-        && versions
-            .product_version(executable)
-            .is_some_and(|observed| observed == expected)
+) -> (GateState, Option<String>) {
+    let Some(executable) = executable else {
+        return (GateState::Missing, None);
+    };
+    let observed = versions.product_version(executable);
+    let state = if observed.as_deref() == Some(expected) {
+        GateState::Ready
+    } else {
+        GateState::Incompatible
+    };
+    (state, observed)
 }
 
 fn has_mo2_marker(root: &Path) -> bool {

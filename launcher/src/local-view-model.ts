@@ -9,7 +9,16 @@ import type {
 export type ReadinessTone = "ready" | "attention" | "blocked" | "checking";
 
 export interface ReadinessGateView {
-  readonly id: "skyrim-runtime" | "skse-skymp" | "open-cities" | "veloria-bridge";
+  readonly id:
+    | "skyrim-runtime"
+    | "skse"
+    | "address-library"
+    | "sse-engine-fixes"
+    | "skyrim-platform"
+    | "skymp-client"
+    | "skymp-settings"
+    | "open-cities"
+    | "veloria-bridge";
   readonly label: string;
   readonly summary: string;
   readonly remediation: string;
@@ -58,7 +67,7 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
     if (!gate) return missingGate(id, label);
     const tone: ReadinessTone = gate.state === "ready"
       ? "ready"
-      : gate.state === "order-invalid" || gate.state === "unsupported-manager"
+      : gate.state === "order_invalid" || gate.state === "unsupported_manager"
         ? "attention"
         : "blocked";
     return {
@@ -72,10 +81,15 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
   };
 
   const skyrim = gateView("skyrim-runtime", "Skyrim 1.6.1170", "skyrim-runtime");
-  const skse = gateView("skse-skymp", "SKSE + SkyMP", "skse-skymp");
+  const skse = gateView("skse", "SKSE 2.2.6", "skse");
+  const addressLibrary = gateView("address-library", "Address Library 1.6.x", "address-library");
+  const engineFixes = gateView("sse-engine-fixes", "SSE Engine Fixes", "sse-engine-fixes");
+  const skyrimPlatform = gateView("skyrim-platform", "Skyrim Platform 2.9.0", "skyrim-platform");
+  const skympClient = gateView("skymp-client", "Veloria SkyMP client", "skymp-client");
+  const skympSettings = gateView("skymp-settings", "SkyMP settings", "skymp-settings");
   let openCities = gateView("open-cities", "Open Cities plugin order", "open-cities-order");
   const unsupported = input.prerequisites?.gates.find(
-    (gate) => gate.state === "unsupported-manager",
+    (gate) => gate.state === "unsupported_manager",
   );
   if (unsupported) {
     openCities = {
@@ -135,7 +149,17 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
   return {
     playEnabled,
     playLabel: playEnabled ? "PLAY LOCAL TEST" : "PLAY LOCKED",
-    gates: [skyrim, skse, openCities, veloria],
+    gates: [
+      skyrim,
+      skse,
+      addressLibrary,
+      engineFixes,
+      skyrimPlatform,
+      skympClient,
+      skympSettings,
+      openCities,
+      veloria,
+    ],
     serverLabel,
     showGameLink: input.gameLaunched,
   };

@@ -75,14 +75,27 @@ export type PrerequisiteGateState =
   | "ready"
   | "missing"
   | "incompatible"
-  | "order-invalid"
-  | "unsupported-manager";
+  | "order_invalid"
+  | "unsupported_manager"
+  | "download_available"
+  | "manual_install_required"
+  | "failed";
+
+export type PrerequisiteAction =
+  | "none"
+  | "install-skyrim"
+  | "open-official-page"
+  | "install-signed-package"
+  | "scan-again";
 
 export interface PrerequisiteGate {
   componentId: string;
   state: PrerequisiteGateState;
+  observedVersion?: string | null;
+  expectedVersion?: string | null;
   summary: string;
   remediation: string;
+  action?: PrerequisiteAction;
 }
 
 export interface PrerequisiteSummary {
