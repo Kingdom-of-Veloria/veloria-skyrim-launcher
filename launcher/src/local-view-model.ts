@@ -103,7 +103,10 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
     };
   }
 
-  const activeProgress = input.progress?.stage === "complete" ? null : input.progress;
+  const activeProgress = input.progress
+    && !["complete", "failed", "cancelled"].includes(input.progress.stage)
+    ? input.progress
+    : null;
   const percent = activeProgress && activeProgress.total > 0
     ? Math.min(100, Math.round((activeProgress.completed / activeProgress.total) * 100))
     : undefined;
@@ -167,10 +170,14 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
 
 function stageLabel(stage: ProgressEvent["stage"]): string {
   return {
+    preparing: "Preparing",
     scanning: "Scanning",
     hashing: "Hashing",
     downloading: "Downloading",
+    staging: "Staging",
     promoting: "Installing",
     complete: "Complete",
+    failed: "Failed",
+    cancelled: "Cancelled",
   }[stage];
 }

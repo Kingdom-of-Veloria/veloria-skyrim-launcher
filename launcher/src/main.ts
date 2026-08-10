@@ -1,6 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 import "./styles.css";
+import {
+  initialLauncherState,
+  reduceLauncherState,
+  type LauncherOperation,
+  type LauncherState as LauncherOperationState,
+} from "./launcher-state";
 import { deriveLocalLauncherView } from "./local-view-model";
 import type {
   AccountSession,
@@ -55,7 +61,7 @@ interface ViewState {
   installation: SelectedInstallation | null;
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
-  lastProgressSequence: number;
+  operationState: LauncherOperationState;
   busy: "auth" | "select" | "scan" | "verify" | "repair" | "launch" | "approve" | null;
   gameLaunched: boolean;
   prerequisites: PrerequisiteSummary | null;
@@ -116,7 +122,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     installation: null,
     verification: null,
     progress: null,
-    lastProgressSequence: 0,
+    operationState: initialLauncherState,
     busy: null,
     gameLaunched: false,
     prerequisites: null,
@@ -128,9 +134,16 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   };
 
   const acceptProgress = (event: ProgressEvent): void => {
-    if (disposed || event.sequence <= state.lastProgressSequence) return;
-    state.lastProgressSequence = event.sequence;
-    state.progress = event;
+    const operation = trackedOperation(state.busy);
+    if (disposed || !operation) return;
+    const next = reduceLauncherState(state.operationState, {
+      type: "progress_received",
+      operation,
+      progress: event,
+    });
+    if (next === state.operationState) return;
+    state.operationState = next;
+    state.progress = next.operation.kind === "active" ? next.operation.progress : state.progress;
     paint();
   };
 
@@ -169,14 +182,43 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     state.error = "";
     state.message = "";
     state.progress = null;
-    state.lastProgressSequence = 0;
+    const operation = trackedOperation(kind);
+    if (operation) {
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_started",
+        operation,
+      });
+    }
     paint();
     try {
       await action();
     } catch (error) {
-      if (!disposed) state.error = safeError(error);
+      if (!disposed) {
+        state.error = safeError(error);
+        if (operation) {
+          state.operationState = reduceLauncherState(state.operationState, {
+            type: "operation_failed",
+            operation,
+            code: safeErrorCode(error),
+          });
+          const currentProgress = state.progress as ProgressEvent | null;
+          if (currentProgress && !["complete", "failed", "cancelled"].includes(currentProgress.stage)) {
+            state.progress = null;
+          }
+        }
+      }
     } finally {
       if (!disposed) {
+        if (
+          operation
+          && state.operationState.operation.kind === "active"
+          && state.operationState.operation.operation === operation
+        ) {
+          state.operationState = reduceLauncherState(state.operationState, {
+            type: "operation_cancelled",
+            operation,
+          });
+        }
         state.busy = null;
         paint();
       }
@@ -281,7 +323,13 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.installation = selected;
         state.verification = null;
         state.launchGate = null;
-        state.prerequisites = await bridge.scanPrerequisites(selected.installationId, acceptProgress);
+        const prerequisites = await bridge.scanPrerequisites(selected.installationId, acceptProgress);
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_completed",
+          operation: "scan",
+          prerequisites,
+        });
+        state.prerequisites = state.operationState.lastCompletedPrerequisites;
         state.localStack = await bridge.checkLocalStack();
         state.message = "Installation selected and installed files scanned.";
       });
@@ -289,10 +337,16 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="scan-prerequisites"]')?.addEventListener("click", () => {
       if (!state.installation) return;
       void run("scan", async () => {
-        state.prerequisites = await bridge.scanPrerequisites(
+        const prerequisites = await bridge.scanPrerequisites(
           state.installation!.installationId,
           acceptProgress,
         );
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_completed",
+          operation: "scan",
+          prerequisites,
+        });
+        state.prerequisites = state.operationState.lastCompletedPrerequisites;
         state.message = "Installed prerequisite files scanned.";
       });
     });
@@ -322,14 +376,16 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="verify"]')?.addEventListener("click", () => {
       if (!state.installation) return;
       void run("verify", async () => {
-        state.verification = await bridge.verifyInstallation(
+        const verification = await bridge.verifyInstallation(
           state.installation!.installationId,
           acceptProgress,
         );
-        state.prerequisites = await bridge.scanPrerequisites(
-          state.installation!.installationId,
-          acceptProgress,
-        );
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_completed",
+          operation: "verify",
+          verification,
+        });
+        state.verification = state.operationState.lastCompletedVerification;
         state.localStack = await bridge.checkLocalStack();
         await refreshLaunchGate();
         state.message = integrityValid()
@@ -340,15 +396,17 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="repair"]')?.addEventListener("click", () => {
       if (!state.installation || !state.verification) return;
       void run("repair", async () => {
-        state.verification = await bridge.repairInstallation(
+        const verification = await bridge.repairInstallation(
           state.installation!.installationId,
           state.verification!.verificationId,
           acceptProgress,
         );
-        state.prerequisites = await bridge.scanPrerequisites(
-          state.installation!.installationId,
-          acceptProgress,
-        );
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_completed",
+          operation: "repair",
+          verification,
+        });
+        state.verification = state.operationState.lastCompletedVerification;
         state.localStack = await bridge.checkLocalStack();
         await refreshLaunchGate();
         state.message = integrityValid()
@@ -419,12 +477,32 @@ function titleCase(value: string): string {
 
 function stageLabel(stage: ProgressEvent["stage"]): string {
   return {
+    preparing: "Preparing",
     scanning: "Scanning",
     hashing: "Hashing",
     downloading: "Downloading",
+    staging: "Staging",
     promoting: "Installing safely",
     complete: "Complete",
+    failed: "Failed",
+    cancelled: "Cancelled",
   }[stage];
+}
+
+function trackedOperation(
+  busy: ViewState["busy"],
+): LauncherOperation | null {
+  if (busy === "select" || busy === "scan") return "scan";
+  if (busy === "verify" || busy === "repair") return busy;
+  return null;
+}
+
+function safeErrorCode(error: unknown): string {
+  if (typeof error === "object" && error && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && /^[a-z0-9_-]{1,64}$/.test(code)) return code;
+  }
+  return "operation_failed";
 }
 
 function safeError(error: unknown): string {

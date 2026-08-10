@@ -108,11 +108,15 @@ pub struct OperationStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProgressStage {
+    Preparing,
     Scanning,
     Hashing,
     Downloading,
+    Staging,
     Promoting,
     Complete,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -907,42 +911,67 @@ pub async fn verify_installation(
     state: State<'_, LauncherState>,
 ) -> Result<VerificationSummary, CommandError> {
     let installation_id = parse_id(&installation_id)?;
+    verify_installation_with_progress(&state, installation_id, |event| {
+        send_progress(&progress, event)
+    })
+    .await
+}
+
+pub async fn verify_installation_with_progress(
+    state: &LauncherState,
+    installation_id: Uuid,
+    mut emit: impl FnMut(ProgressEvent) -> Result<(), CommandError>,
+) -> Result<VerificationSummary, CommandError> {
     let lease = state.begin_operation(OperationKind::Verify)?;
     let sequencer = ProgressSequencer::new();
-    let installation = state.installation_path(installation_id)?;
-    send_progress(&progress, sequencer.next(ProgressStage::Scanning, 0, 1))?;
-    let (manifest_bytes, signature_bytes) = load_manifest_payload(&state).await?;
-    let manifest =
-        verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, Utc::now())
-            .map_err(|_| {
-                CommandError::safe(
-                    CommandErrorCode::ManifestRejected,
-                    "The signed launcher manifest was rejected.",
-                )
-            })?;
-    send_progress(&progress, sequencer.next(ProgressStage::Hashing, 0, 1))?;
-    let report = verify_managed_assets(&installation, &manifest.assets).map_err(|_| {
-        CommandError::safe(
-            CommandErrorCode::VerificationFailed,
-            "The launcher could not verify the selected installation.",
-        )
-    })?;
-    let readiness = evaluate_readiness(&state, installation_id, &installation, &manifest, &report)?;
-    let verification_id = store_verification(
-        &state,
-        installation_id,
-        Some(manifest),
-        report.clone(),
-        Utc::now(),
-        Duration::from_secs(30 * 60),
-    )?;
-    send_progress(&progress, sequencer.next(ProgressStage::Complete, 1, 1))?;
-    Ok(VerificationSummary {
-        operation_id: lease.operation_id().to_string(),
-        verification_id: verification_id.to_string(),
-        report,
-        readiness,
-    })
+    emit(sequencer.next(ProgressStage::Preparing, 0, 1))?;
+    let result = async {
+        let installation = state.installation_path(installation_id)?;
+        let (manifest_bytes, signature_bytes) = load_manifest_payload(state).await?;
+        let manifest =
+            verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, Utc::now())
+                .map_err(|_| {
+                    CommandError::safe(
+                        CommandErrorCode::ManifestRejected,
+                        "The signed launcher manifest was rejected.",
+                    )
+                })?;
+        emit(sequencer.next(ProgressStage::Hashing, 0, 1))?;
+        let report = verify_managed_assets(&installation, &manifest.assets).map_err(|_| {
+            CommandError::safe(
+                CommandErrorCode::VerificationFailed,
+                "The launcher could not verify the selected installation.",
+            )
+        })?;
+        let readiness =
+            evaluate_readiness(state, installation_id, &installation, &manifest, &report)?;
+        let verification_id = store_verification(
+            state,
+            installation_id,
+            Some(manifest),
+            report.clone(),
+            Utc::now(),
+            Duration::from_secs(30 * 60),
+        )?;
+        Ok(VerificationSummary {
+            operation_id: lease.operation_id().to_string(),
+            verification_id: verification_id.to_string(),
+            report,
+            readiness,
+        })
+    }
+    .await;
+
+    match result {
+        Ok(summary) => {
+            emit(sequencer.next(ProgressStage::Complete, 1, 1))?;
+            Ok(summary)
+        }
+        Err(error) => {
+            let _ = emit(sequencer.next(ProgressStage::Failed, 1, 1));
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]

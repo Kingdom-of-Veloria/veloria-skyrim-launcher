@@ -460,6 +460,23 @@ describe("launcher interface", () => {
     });
   });
 
+  it("keeps the last completed verification visible after a later verification fails", async () => {
+    const verifyInstallation = vi
+      .fn()
+      .mockResolvedValueOnce(validSummary)
+      .mockRejectedValueOnce({ code: "manifest_rejected", message: "The signed launcher manifest was rejected." });
+    renderLauncher(fakeBridge({ verifyInstallation }), document.querySelector("#app")!);
+    await click("Select Skyrim");
+    await click("Verify");
+    expect(integrityStatus()).toBe("Ready");
+
+    await click("Verify");
+
+    expect(integrityStatus()).toBe("Ready");
+    expect(document.body.textContent).toContain("The signed launcher manifest was rejected.");
+    expect(document.body.textContent).not.toContain("Scanning 0%");
+  });
+
   it("renders the approved wallpaper-first Command Center hierarchy without raw paths", () => {
     renderLauncher(fakeBridge(), root());
 

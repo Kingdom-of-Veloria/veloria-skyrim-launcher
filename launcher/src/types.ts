@@ -6,11 +6,15 @@ export type IntegrityStatus =
   | "unsafe-path";
 
 export type ProgressStage =
+  | "preparing"
   | "scanning"
   | "hashing"
   | "downloading"
+  | "staging"
   | "promoting"
-  | "complete";
+  | "complete"
+  | "failed"
+  | "cancelled";
 
 export interface SelectedInstallation {
   installationId: string;
