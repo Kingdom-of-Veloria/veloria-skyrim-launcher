@@ -46,6 +46,14 @@ The script writes an ignored dump, restores it into a uniquely named `veloria_re
 
 The seed is local-only and deterministic. It creates one disabled synthetic server, exactly two synthetic staff identities, eight exact capabilities, one zone/cell/test object, 1,000 combined gold, and eight combined iron ore. It issues no bridge channel credential and cannot admit a real player.
 
+Activate only those two local identities from an interactive console after the seed completes:
+
+```powershell
+.\ops\staff-alpha\Set-LocalStaffCredentials.ps1 -NodePath (Get-Command node).Source
+```
+
+The wrapper prompts twice without echo, sends the two records only through anonymous child stdin, and stores only Argon2id hashes in `veloria_staff_alpha`. It accepts no password argument and writes no password or hash to evidence.
+
 ## 5. Build the deterministic SkyMP bridge package
 
 ```powershell

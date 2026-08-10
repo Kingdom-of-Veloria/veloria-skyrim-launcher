@@ -184,3 +184,32 @@ def test_operator_handoff_separates_automated_and_human_release_gates() -> None:
     assert "two physical windows pcs" in operations.lower()
     assert "does not replace" in playtest.lower()
     assert "automated rehearsal" in playtest.lower()
+
+
+def test_local_staff_credentials_are_prompted_without_echo_and_never_persisted() -> None:
+    wrapper = (ROOT / "ops" / "staff-alpha" / "Set-LocalStaffCredentials.ps1").read_text(
+        encoding="utf-8"
+    )
+    cli = (ROOT / "backend" / "scripts" / "provision-local-staff.mjs").read_text(
+        encoding="utf-8"
+    )
+
+    assert "Read-Host -AsSecureString" in wrapper
+    assert wrapper.count("Read-Host -AsSecureString") == 2
+    assert "SecureStringToBSTR" in wrapper
+    assert "ZeroFreeBSTR" in wrapper
+    assert "finally" in wrapper
+    assert "RedirectStandardInput" in wrapper
+    assert "UseShellExecute = $false" in wrapper
+    assert "Staff Alice" in wrapper
+    assert "Staff Bob" in wrapper
+    assert "Password" not in wrapper.split("param(", 1)[1].split(")", 1)[0]
+    assert "UserInteractive" in wrapper
+    assert "veloria_staff_alpha" in wrapper
+    assert "127.0.0.1" in wrapper
+    assert "33306" in wrapper
+    assert "password_hash" not in wrapper.lower()
+    assert "Set-Content" not in wrapper
+    assert "process.stdin" in cli
+    assert "createDatabasePool" in cli
+    assert "provisionLocalStaff" in cli
