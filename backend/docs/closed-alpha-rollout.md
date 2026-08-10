@@ -1,6 +1,6 @@
 # Closed-Alpha Rollout and Rollback Runbook
 
-This runbook is human-operated, deploy-disabled guidance for a staff-only closed alpha. Passing preflight is not deployment approval. The reference adapter is not a complete SkyMP plugin. No automatic rollout, repair, provisioning, cohort activation, or rollback is permitted.
+This runbook is human-operated, deploy-disabled guidance for a staff-only closed alpha. Passing preflight is not deployment approval. The packaged reference adapter still requires the supervised two-player staging gate below before use. No automatic rollout, repair, provisioning, cohort activation, or rollback is permitted.
 
 All timestamps and evidence filenames use UTC. Replace every `<PLACEHOLDER>` from an approved operator channel before running a command. Never place a password, token, credential, private key, nonce, HMAC value, raw account identifier, or connection string in evidence, chat, tickets, or command history. Supply sensitive process environment values through the approved secret manager and never echo them.
 
@@ -22,7 +22,7 @@ Exit gate: restore checks reconcile and the database owner signs the restore evi
 
 ## Stage 2 — Migration evidence and preflight evidence
 
-Approval gate: a database reviewer confirms that the immutable migration ledger is contiguous from `001` through `024`; migration `025` must not exist.
+Approval gate: a database reviewer confirms that the immutable migration ledger is contiguous from `001` through `025`, including `025_skymp_admission_challenges.sql`; migration `026` must not exist.
 
 Set only bounded placeholders for the already externally provisioned canary. The preflight performs reads only and cannot seed, repair, enable, or deploy anything.
 

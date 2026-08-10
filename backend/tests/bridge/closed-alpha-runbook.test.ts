@@ -43,7 +43,10 @@ describe("closed-alpha rollout and rollback runbook contract", () => {
   it("states the non-approval and adapter limits and forbids secrets or automation", async () => {
     const runbook = await readFile(runbookUrl, "utf8");
     expect(runbook).toMatch(/passing preflight is not deployment approval/iu);
-    expect(runbook).toMatch(/reference adapter is not a complete SkyMP plugin/iu);
+    expect(runbook).toMatch(/packaged reference adapter.*supervised two-player staging gate/iu);
+    expect(runbook).toMatch(/contiguous from `001` through `025`/iu);
+    expect(runbook).toMatch(/025_skymp_admission_challenges\.sql/iu);
+    expect(runbook).toMatch(/migration `026` must not exist/iu);
     expect(runbook).toMatch(/never.*(?:password|token|credential|connection string).*evidence/isu);
     expect(runbook).toMatch(/no automatic.*(?:rollout|repair|provision|rollback)/isu);
     expect(runbook).not.toMatch(/BEGIN (?:RSA |OPENSSH )?PRIVATE KEY/u);
