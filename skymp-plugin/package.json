@@ -11,6 +11,7 @@
     "build": "pnpm run build:server && pnpm run build:client",
     "build:server": "tsc -p tsconfig.server.json",
     "build:client": "tsc -p tsconfig.client.json",
+    "package:staff-alpha": "node packaging/write-package.mjs",
     "probe:sdk": "node scripts/probe-pinned-skymp.mjs",
     "test": "vitest run"
   },

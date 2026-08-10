@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildPackageInMemory } from "../packaging/build-package.mjs";
+import { writePackage } from "../packaging/write-package.mjs";
 
 describe("deterministic staff-alpha package", () => {
   it("contains only public files in the client package", async () => {
@@ -17,5 +21,21 @@ describe("deterministic staff-alpha package", () => {
     const second = await buildPackageInMemory({ sourceDateEpoch: 1_723_168_800 });
     expect(second.files).toEqual(first.files);
     expect(second.sha256).toEqual(first.sha256);
+  });
+
+  it("writes deterministic separated client and server artifacts atomically", async () => {
+    const root = await mkdtemp(join(tmpdir(), "veloria-package-"));
+    const first = join(root, "nested", "first");
+    const second = join(root, "second");
+    await writePackage({ outputDirectory: first, sourceDateEpoch: 1_723_168_800 });
+    await writePackage({ outputDirectory: second, sourceDateEpoch: 1_723_168_800 });
+
+    expect(await readFile(join(first, "package-inventory.json"), "utf8"))
+      .toBe(await readFile(join(second, "package-inventory.json"), "utf8"));
+    expect(await readFile(join(first, "Data/Platform/Plugins/VeloriaBridge.js"), "utf8"))
+      .not.toMatch(/SKYMP_(?:SERVER|CHANNEL)_KEYS_FILE|privateKey/u);
+    await expect(readFile(join(first, "Data/Platform/Plugins/VeloriaBridgeServer.js")))
+      .rejects.toMatchObject({ code: "ENOENT" });
+    expect((await readFile(join(first, "server/VeloriaBridgeServer.js"))).byteLength).toBeGreaterThan(0);
   });
 });

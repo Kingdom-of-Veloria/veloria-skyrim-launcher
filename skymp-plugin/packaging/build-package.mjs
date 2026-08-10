@@ -59,6 +59,7 @@ export async function buildPackageInMemory({ sourceDateEpoch } = {}) {
     clientFiles: Object.freeze(files.filter((entry) => entry.path.startsWith("Data/")).map((entry) => entry.path)),
     serverFiles: Object.freeze(files.filter((entry) => entry.path.startsWith("server/")).map((entry) => entry.path)),
     clientText: new TextDecoder().decode(clientJavaScript),
+    artifacts: Object.freeze(entries.map(([path, contents]) => Object.freeze({ path, contents }))),
     files: Object.freeze(files),
     sha256: digest(Buffer.from(JSON.stringify(files))),
   });

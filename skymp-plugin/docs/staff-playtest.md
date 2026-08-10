@@ -2,6 +2,8 @@
 
 This is a supervised, isolated staging rehearsal. It is not production approval. Stop immediately on any failed integrity check, unknown mod, credential exposure, duplicated gold/item, unsigned event, quarantine entry, non-monotonic cursor, or unreconciled state.
 
+The automated rehearsal in `ops/staff-alpha/Invoke-AutomatedPlaytest.ps1` must pass first. It checks the transport and authority contracts with synthetic players, but it does not replace this human test: only two physical clients can reveal Creation Engine rendering, animation, cell-loading, UI, and real network behavior.
+
 ## Prerequisites
 
 - Two Windows PCs with the approved Skyrim SE/AE runtime `1.6.1170`, the signed launcher test release, and two distinct staff accounts.

@@ -4,6 +4,8 @@ This runbook is human-operated, deploy-disabled guidance for a staff-only closed
 
 All timestamps and evidence filenames use UTC. Replace every `<PLACEHOLDER>` from an approved operator channel before running a command. Never place a password, token, credential, private key, nonce, HMAC value, raw account identifier, or connection string in evidence, chat, tickets, or command history. Supply sensitive process environment values through the approved secret manager and never echo them.
 
+Before requesting external staging approval, complete the disposable local sequence in `ops/staff-alpha/README.md`. Its passing evidence proves tooling and recovery mechanics only; it cannot provision or authorize the externally managed canary described below.
+
 ## Stage 1 — Isolated restore rehearsal
 
 Approval gate: the database owner and incident commander record approval for an isolated restore rehearsal. Do not use a live database or production network route.

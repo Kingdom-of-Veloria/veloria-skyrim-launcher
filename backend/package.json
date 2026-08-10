@@ -11,6 +11,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "db:migrate": "pnpm run build && node scripts/run-migrations.mjs",
     "dev": "tsx watch src/server.ts",
     "lint": "eslint .",
     "preflight:closed-alpha": "pnpm run build && node scripts/run-closed-alpha-preflight.mjs",
