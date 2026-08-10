@@ -116,3 +116,7 @@ Confirm the canary is disabled, no live credential remains, the staff cohort is 
 The incident evidence package contains only redacted reports, SHA256 hashes, commit and migration identifiers, UTC timestamps, approval records, affected-row counts, monitoring graphs without identities, and the written stop condition. A security reviewer verifies that it contains no password, token, credential, connection string, nonce, signing material, raw account identifier, or raw server identifier.
 
 The release owner records one of two outcomes: remain rolled back, or schedule a new separately approved rehearsal. This runbook never authorizes automatic retry or reactivation.
+
+## Staff two-player gameplay gate
+
+Before any closed-alpha observation window, complete the supervised procedure in `skymp-plugin/docs/staff-playtest.md` against the isolated canary. Its base-profile, two-account, response-loss, transfer, drop/claim, cell-fencing, event-interruption, restart, conservation, evidence, and stop-condition requirements are mandatory. The immersion-lab profile remains prohibited. Passing this gate records evidence only; it does not authorize production deployment or cohort expansion.

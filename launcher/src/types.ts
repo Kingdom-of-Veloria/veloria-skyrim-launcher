@@ -66,6 +66,10 @@ export interface LaunchReceipt {
   launched: boolean;
 }
 
+export interface GameLinkApproval {
+  accepted: boolean;
+}
+
 export type UpdateGateState =
   | { kind: "checking" }
   | { kind: "current" }

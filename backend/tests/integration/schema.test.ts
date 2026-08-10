@@ -89,6 +89,7 @@ describe("unified account migrations", () => {
       { version: 22, name: "022_authoritative_inventory.sql" },
       { version: 23, name: "023_connection_world_delivery.sql" },
       { version: 24, name: "024_authoritative_world_cells.sql" },
+      { version: 25, name: "025_skymp_admission_challenges.sql" },
     ]);
 
     const [authVersionColumns] = await database.pool.query<RowDataPacket[]>(`
@@ -381,6 +382,8 @@ describe("unified account migrations", () => {
       "game_tickets.id", "game_tickets.account_id", "game_tickets.consumed_by_server_id",
       "auth_audit.id", "auth_audit.account_id", "auth_audit.correlation_id",
       "skymp_servers.id",
+      "skymp_admission_challenges.challenge_id", "skymp_admission_challenges.server_id",
+      "skymp_admission_challenges.account_id", "skymp_admission_challenges.game_ticket_id",
       "game_connections.id", "game_connections.server_id", "game_connections.account_id", "game_connections.character_id", "game_connections.game_ticket_id",
       "action_requests.id", "action_requests.server_id", "action_requests.character_id", "action_requests.idempotency_key", "action_requests.correlation_id",
       "character_event_streams.id", "character_event_streams.character_id",
@@ -506,6 +509,7 @@ describe("unified account migrations", () => {
         { version: 22, name: "022_authoritative_inventory.sql", checksum_length: 32 },
         { version: 23, name: "023_connection_world_delivery.sql", checksum_length: 32 },
         { version: 24, name: "024_authoritative_world_cells.sql", checksum_length: 32 },
+        { version: 25, name: "025_skymp_admission_challenges.sql", checksum_length: 32 },
       ]);
     } finally {
       await concurrentDatabase.stop();

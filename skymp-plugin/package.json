@@ -1,0 +1,30 @@
+{
+  "name": "@kingdoms-of-veloria/skymp-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "build": "pnpm run build:server && pnpm run build:client",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:client": "tsc -p tsconfig.client.json",
+    "probe:sdk": "node scripts/probe-pinned-skymp.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kingdoms-of-veloria/account-api": "link:../backend",
+    "@sinclair/typebox": "0.34.52",
+    "@skyrim-platform/skyrim-platform": "2.9.0",
+    "ws": "8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.1",
+    "@types/ws": "8.18.1",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10"
+  }
+}

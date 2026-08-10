@@ -41,9 +41,9 @@ export class MySqlClosedAlphaPreflight {
       const [migrationRows] = await this.pool.execute(
         "/* closed-alpha:migration_ledger */ SELECT version, state FROM schema_migrations ORDER BY version",
       );
-      const migrationsPass = migrationRows.length === 24 && migrationRows.every((row, index) =>
+      const migrationsPass = migrationRows.length === 25 && migrationRows.every((row, index) =>
         readSafeInteger(row.version) === index + 1 && row.state === "applied");
-      results.push(check("migration_ledger", migrationsPass, migrationsPass ? "contiguous_through_024" : "not_contiguous"));
+      results.push(check("migration_ledger", migrationsPass, migrationsPass ? "contiguous_through_025" : "not_contiguous"));
 
       const transportPass = !options.productionLike ||
         (hasProtocol(options.apiOrigin, "https:") && (options.redisUrl === undefined || hasProtocol(options.redisUrl, "rediss:")));

@@ -53,6 +53,15 @@ import {
   type SkyMpAdmissionService,
 } from "./bridge/admission/consume-ticket.js";
 import { registerSkyMpAdmissionRoutes } from "./routes/internal/skymp-admission.js";
+import {
+  MySqlAccountLinkService,
+  MySqlLauncherAccessAuthorizer,
+  type AccountLinkService,
+  type LauncherAccessAuthorizer,
+} from "./bridge/admission/account-link-service.js";
+import { registerSkyMpAdmissionChallengeRoutes } from "./routes/internal/skymp-admission-challenges.js";
+import { registerWebSkyMpAdmissionApprovalRoute } from "./routes/auth/skymp-admission-approval.js";
+import { registerLauncherSkyMpAdmissionApprovalRoute } from "./routes/auth/launcher-skymp-admission-approval.js";
 import type { SkyMpActionService } from "./bridge/actions/execute-action.js";
 import { MySqlSkyMpActionService } from "./bridge/actions/execute-action.js";
 import { registerSkyMpActionRoutes } from "./routes/internal/skymp-actions.js";
@@ -129,6 +138,10 @@ export interface BuildAppOptions {
     redisClientFactory?: IoredisClientFactory;
   };
   skyMpAdmission?: SkyMpAdmissionService;
+  accountLinkAdmission?: {
+    service: AccountLinkService;
+    launcherAccess?: LauncherAccessAuthorizer;
+  };
   skyMpActions?: SkyMpActionService;
   skyMpWorldCells?: SkyMpWorldCellService;
   skyMpEventChannels?: Omit<BridgeEventRoutesOptions, "mode" | "clock"> & {
@@ -138,6 +151,13 @@ export interface BuildAppOptions {
     databasePool: Pool;
     ticketDigestKey: Uint8Array;
     audience: string;
+  };
+  authoritativeAccountLinkAdmission?: {
+    databasePool: Pool;
+    ticketDigestKey: Uint8Array;
+    launcherAccessDigestKey: Uint8Array;
+    audience: string;
+    lifetimeSeconds: number;
   };
   bridgeLifecycle?: {
     workers: readonly SupervisedWorker[];
@@ -383,6 +403,20 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   if (options.skyMpAdmission && options.authoritativeSkyMpAdmission) {
     throw new Error("bridge_dependencies_required");
   }
+  if (options.accountLinkAdmission && options.mode !== "test") throw new Error("bridge_dependencies_required");
+  if (options.accountLinkAdmission && options.authoritativeAccountLinkAdmission) throw new Error("bridge_dependencies_required");
+  if (
+    (options.accountLinkAdmission || options.authoritativeAccountLinkAdmission) &&
+    !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication
+  ) throw new Error("bridge_dependencies_required");
+  if (
+    options.mode === "production" && options.authoritativeAccountLinkAdmission &&
+    options.authoritativeAccountLinkAdmission.databasePool !== options.authoritativeSkyMpAuthentication?.databasePool
+  ) throw new Error("bridge_dependencies_required");
+  if (
+    options.mode === "production" && options.authoritativeAccountLinkAdmission &&
+    (!options.webAuth || !options.launcherAuth)
+  ) throw new Error("bridge_dependencies_required");
   if (
     (options.skyMpAdmission || options.authoritativeSkyMpAdmission) &&
     !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication
@@ -425,6 +459,8 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   const activeSockets = new ActiveSocketRegistry();
   const passwordService = options.passwordService ?? createPasswordService();
   let skyMpAdmission = options.skyMpAdmission;
+  let accountLinkService = options.accountLinkAdmission?.service;
+  let launcherAccessAuthorizer = options.accountLinkAdmission?.launcherAccess;
   let skyMpActions = options.skyMpActions;
   let skyMpWorldCells = options.skyMpWorldCells;
   let skyMpEventChannels = options.skyMpEventChannels;
@@ -440,6 +476,27 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         ticketDigestKey: options.authoritativeSkyMpAdmission.ticketDigestKey,
         audience: options.authoritativeSkyMpAdmission.audience,
         environment: options.mode,
+      });
+    } catch {
+      await productionRedis?.close().catch(() => {});
+      throw new Error("bridge_dependencies_required");
+    }
+  }
+  if (options.authoritativeAccountLinkAdmission) {
+    try {
+      accountLinkService = new MySqlAccountLinkService({
+        pool: options.authoritativeAccountLinkAdmission.databasePool,
+        clock: dependencies.clock,
+        random: dependencies.random,
+        ticketDigestKey: options.authoritativeAccountLinkAdmission.ticketDigestKey,
+        audience: options.authoritativeAccountLinkAdmission.audience,
+        environment: options.mode,
+        lifetimeSeconds: options.authoritativeAccountLinkAdmission.lifetimeSeconds,
+      });
+      launcherAccessAuthorizer = new MySqlLauncherAccessAuthorizer({
+        pool: options.authoritativeAccountLinkAdmission.databasePool,
+        clock: dependencies.clock,
+        accessDigestKey: options.authoritativeAccountLinkAdmission.launcherAccessDigestKey,
       });
     } catch {
       await productionRedis?.close().catch(() => {});
@@ -765,6 +822,22 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     }
     if (gameTicketService) {
       await registerGameTicketRoute(app, gameTicketService);
+    }
+    if (accountLinkService) {
+      await registerSkyMpAdmissionChallengeRoutes(app, accountLinkService);
+      if (webSessionService && allowedOrigins) {
+        await registerWebSkyMpAdmissionApprovalRoute(app, {
+          service: accountLinkService,
+          sessions: webSessionService,
+          allowedOrigins,
+        });
+      }
+      if (launcherAccessAuthorizer) {
+        await registerLauncherSkyMpAdmissionApprovalRoute(app, {
+          service: accountLinkService,
+          access: launcherAccessAuthorizer,
+        });
+      }
     }
     if (skyMpAdmission) {
       await registerSkyMpAdmissionRoutes(app, skyMpAdmission, { telemetry: bridgeMetrics, environment: options.mode });

@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import "./styles.css";
 import type {
   AccountSession,
+  GameLinkApproval,
   LaunchReceipt,
   ProgressEvent,
   SelectedInstallation,
@@ -28,6 +29,7 @@ export interface LauncherBridge {
     installationId: string,
     verificationId: string,
   ): Promise<LaunchReceipt>;
+  approveGameLink(sessionId: string, userCode: string): Promise<GameLinkApproval>;
 }
 
 interface LauncherView {
@@ -40,7 +42,8 @@ interface ViewState {
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   lastProgressSequence: number;
-  busy: "auth" | "select" | "verify" | "repair" | "launch" | null;
+  busy: "auth" | "select" | "verify" | "repair" | "launch" | "approve" | null;
+  gameLaunched: boolean;
   message: string;
   error: string;
 }
@@ -73,6 +76,7 @@ export function createTauriBridge(): LauncherBridge {
       installationId,
       verificationId,
     }),
+    approveGameLink: (sessionId, userCode) => invoke("approve_game_link", { sessionId, userCode }),
   };
 }
 
@@ -85,6 +89,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     progress: null,
     lastProgressSequence: 0,
     busy: null,
+    gameLaunched: false,
     message: "Select your Skyrim installation to begin.",
     error: "",
   };
@@ -235,6 +240,20 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <button class="button play" data-action="play" type="button" ${!launchReady || state.busy ? "disabled" : ""}>Play</button>
             </div>
 
+            ${state.gameLaunched && state.session ? `
+              <form class="game-link-panel" data-action="approve-game-link">
+                <div>
+                  <span class="field-label">Approve Game Link</span>
+                  <strong>Enter the code shown inside Skyrim</strong>
+                  <small>The code is used once and is never saved by the launcher.</small>
+                </div>
+                <div class="game-link-controls">
+                  <input data-field="game-link-code" maxlength="9" pattern="[A-Z0-9]{4}-[A-Z0-9]{4}" autocomplete="off" placeholder="XXXX-XXXX" required>
+                  <button class="button primary" type="submit" aria-busy="${state.busy === "approve"}" ${state.busy ? "disabled" : ""}>Approve</button>
+                </div>
+              </form>
+            ` : ""}
+
             <p class="message" role="status" aria-live="polite">${escapeHtml(state.error || state.message)}</p>
           </section>
         </main>
@@ -269,6 +288,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       void run("auth", async () => {
         await bridge.logout(state.session!.sessionId);
         state.session = null;
+        state.gameLaunched = false;
         state.message = "Signed out securely.";
       });
     });
@@ -305,7 +325,21 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.installation!.installationId,
           state.verification!.verificationId,
         );
-        state.message = "Skyrim started. Your one-time Veloria ticket will be removed automatically.";
+        state.gameLaunched = true;
+        state.message = "Skyrim started. Enter its link code here to approve this game session.";
+      });
+    });
+    root.querySelector('[data-action="approve-game-link"]')?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (!state.session) return;
+      const input = root.querySelector('[data-field="game-link-code"]') as HTMLInputElement;
+      const userCode = input.value;
+      input.value = "";
+      void run("approve", async () => {
+        const approval = await bridge.approveGameLink(state.session!.sessionId, userCode);
+        state.message = approval.accepted
+          ? "Game linked. Return to Skyrim to enter the realm."
+          : "That code was not accepted. Check the code shown in Skyrim and try again.";
       });
     });
   };

@@ -19,6 +19,7 @@ pub enum ErrorCode {
     ManifestExpired,
     LauncherVersionUnsupported,
     RuntimeUnsupported,
+    ModProfileUnapproved,
     ManifestDownloadUrlUnapproved,
     ManifestPathUnsafe,
     ManifestPathCollision,
@@ -62,12 +63,18 @@ pub struct VerifiedManifest {
     pub minimum_launcher_version: String,
     pub runtime: RuntimeContract,
     pub game_server: GameServer,
+    #[serde(default = "base_mod_profile_id")]
+    pub mod_profile_id: String,
     pub authentication: Authentication,
     pub signing_key_id: String,
     pub policy_defaults: BTreeMap<String, PolicyDefaults>,
     pub assets: Vec<ManagedAsset>,
     pub compatibility_rules: Vec<CompatibilityRule>,
     pub ignored_patterns: Vec<String>,
+}
+
+fn base_mod_profile_id() -> String {
+    "veloria-staff-alpha-base-v1".to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -201,6 +208,13 @@ pub fn verify_and_parse_manifest(
         return Err(LauncherError::safe(
             ErrorCode::RuntimeUnsupported,
             "The manifest targets an unsupported Skyrim or SKSE runtime.",
+        ));
+    }
+
+    if manifest.mod_profile_id != "veloria-staff-alpha-base-v1" {
+        return Err(LauncherError::safe(
+            ErrorCode::ModProfileUnapproved,
+            "The signed manifest selects an unapproved mod profile.",
         ));
     }
 

@@ -108,6 +108,10 @@ small { color: #82979b; line-height: 1.45; }
 .progress-track span { display: block; height: 100%; background: linear-gradient(90deg, #c9a063, #42cad1); transition: width 180ms ease; }
 
 .actions { display: grid; grid-template-columns: 0.75fr 1.4fr 0.75fr; gap: 10px; padding: 20px 24px; border-top: 1px solid #24383e; }
+.game-link-panel { display: grid; gap: 14px; margin: 0 24px 22px; padding: 18px; border: 1px solid rgba(76, 201, 208, 0.42); background: rgba(6, 28, 34, 0.82); }
+.game-link-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
+.game-link-controls input { min-width: 0; padding: 0 14px; color: #eef4f3; border: 1px solid #34515b; background: #071219; font: 700 0.92rem ui-monospace, monospace; letter-spacing: 0.16em; text-transform: uppercase; }
+.game-link-controls input:focus-visible { border-color: #4cc9d0; outline: 1px solid #4cc9d0; }
 .button { min-height: 46px; padding: 0 16px; border: 1px solid #385058; color: #dce6e6; background: #0d2027; cursor: pointer; font-size: 0.76rem; font-weight: 800; letter-spacing: 0.09em; text-transform: uppercase; transition: border-color 150ms ease, background 150ms ease, color 150ms ease; }
 .button:hover:not(:disabled), .button:focus-visible { border-color: #d2ae66; outline: none; }
 .button.primary { color: #07151a; border-color: #d6b369; background: #d6b369; }
@@ -130,6 +134,7 @@ footer { padding: 18px 24px; border-top: 1px solid rgba(201, 160, 99, 0.2); colo
   h1 { font-size: clamp(2.45rem, 13vw, 4rem); }
   .selection-row { align-items: stretch; flex-direction: column; }
   .status-grid, .actions { grid-template-columns: 1fr; }
+  .game-link-controls { grid-template-columns: 1fr; }
   .status-block + .status-block { border-left: 0; border-top: 1px solid #24383e; }
 }
 

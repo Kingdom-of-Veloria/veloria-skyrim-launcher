@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "dist/client",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/VeloriaBridge.ts",
+    "src/config/client-config.ts",
+    "src/runtime/client-port.ts",
+    "src/runtime/pinned-sdk.ts",
+    "src/runtime/skyrim-platform-client.ts",
+    "src/client/**/*.ts"
+  ]
+}

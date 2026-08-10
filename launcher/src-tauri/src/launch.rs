@@ -1,8 +1,24 @@
 use std::path::{Path, PathBuf};
 
+use crate::paths::resolve_managed_path;
+
+const LEGACY_HANDOFF_PATH: &str = "Data/Platform/PluginsNoLoad/auth-data-no-load.js";
+
 #[derive(Debug, thiserror::Error)]
 #[error("the approved SKSE launch target is unavailable")]
 pub struct LaunchTargetError;
+
+pub fn remove_legacy_handoff(game_root: &Path) -> Result<(), LaunchTargetError> {
+    let target = resolve_managed_path(game_root, LEGACY_HANDOFF_PATH).map_err(|_| LaunchTargetError)?;
+    if !target.exists() {
+        return Ok(());
+    }
+    let metadata = std::fs::symlink_metadata(&target).map_err(|_| LaunchTargetError)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(LaunchTargetError);
+    }
+    std::fs::remove_file(target).map_err(|_| LaunchTargetError)
+}
 
 pub fn resolve_skse_launch_target(game_root: &Path) -> Result<PathBuf, LaunchTargetError> {
     let root = std::fs::canonicalize(game_root).map_err(|_| LaunchTargetError)?;

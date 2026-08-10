@@ -1,7 +1,7 @@
+pub mod admission;
 pub mod auth;
 pub mod commands;
 pub mod credentials;
-pub mod handoff;
 pub mod launch;
 pub mod manifest;
 pub mod paths;
@@ -25,6 +25,7 @@ pub fn run() {
             commands::restore_session,
             commands::logout,
             commands::get_account_readiness,
+            commands::approve_game_link,
             commands::select_game_directory,
             commands::verify_installation,
             commands::repair_installation,

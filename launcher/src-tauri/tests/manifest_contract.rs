@@ -13,6 +13,7 @@ const VALID_MANIFEST: &str = r#"{
   "minimum_launcher_version": "0.1.0",
   "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
   "game_server": {"host": "play.kingdomsofveloria.com", "port": 7777},
+  "mod_profile_id": "veloria-staff-alpha-base-v1",
   "authentication": {"ticket_endpoint": "https://api.kingdomsofveloria.com/auth/game-ticket"},
   "signing_key_id": "veloria-launcher-test-2026-01",
   "policy_defaults": {
@@ -74,8 +75,26 @@ fn accepts_a_valid_signed_manifest_v2_payload() {
     .unwrap();
 
     assert_eq!(manifest.schema_version, "2.0.0");
+    assert_eq!(manifest.mod_profile_id, "veloria-staff-alpha-base-v1");
     assert_eq!(manifest.assets.len(), 1);
     assert_eq!(manifest.assets[0].id, "veloria.sample-core");
+}
+
+#[test]
+fn rejects_signed_but_unapproved_mod_profiles() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    for profile in ["veloria-immersion-lab-v1", "unknown-profile"] {
+        let payload = VALID_MANIFEST.replace("veloria-staff-alpha-base-v1", profile);
+        let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+        let error = verify_and_parse_manifest(
+            payload.as_bytes(),
+            &signature,
+            &trust_for(&signing_key),
+            fixed_now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ModProfileUnapproved);
+    }
 }
 
 #[test]

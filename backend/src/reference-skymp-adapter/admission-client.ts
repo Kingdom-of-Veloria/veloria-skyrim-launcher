@@ -59,11 +59,26 @@ export class AdmissionClient {
     if (response.statusCode !== 200) throw responseError(response);
     const parsed = decodeJsonResponse(response);
     if (!validBinding(parsed)) throw new Error("admission_response_invalid");
+    return this.adopt(parsed, actorReference);
+  }
+
+  adopt(value: unknown, actorReference: string): AdmissionBinding {
+    if (!validBinding(value) || !actorReferencePattern.test(actorReference)) {
+      throw new Error("admission_invalid");
+    }
+    const existing = this.options.bindings.get(value.bindingId);
+    if (existing) {
+      if (existing.actorReference !== actorReference
+        || JSON.stringify(existing.binding) !== JSON.stringify(value)) {
+        throw new Error("binding_already_retained");
+      }
+      return existing.binding;
+    }
     const binding: AdmissionBinding = Object.freeze({
-      bindingId: parsed.bindingId,
-      character: Object.freeze({ ...parsed.character }),
-      expiresAt: parsed.expiresAt,
-      eventStreamId: parsed.eventStreamId,
+      bindingId: value.bindingId,
+      character: Object.freeze({ ...value.character }),
+      expiresAt: value.expiresAt,
+      eventStreamId: value.eventStreamId,
     });
     this.options.bindings.set(binding.bindingId, { binding, actorReference });
     return binding;

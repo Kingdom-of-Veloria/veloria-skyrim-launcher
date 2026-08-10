@@ -15,14 +15,13 @@ use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use crate::admission::{validate_user_code, AdmissionClient, GameLinkApproval};
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
-use crate::handoff::create_ticket_handoff;
-use crate::launch::resolve_skse_launch_target;
+use crate::launch::{remove_legacy_handoff, resolve_skse_launch_target};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::readiness::{evaluate_client_readiness, ClientReadiness};
 use crate::repair::{build_download_client, repair_asset, DownloadPolicy, RepairRequest};
-use crate::ticket::TicketClient;
 use crate::verifier::{verify_managed_assets, IntegrityStatus, VerificationReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,7 +161,7 @@ pub struct LauncherState {
     operations: Mutex<HashMap<Uuid, OperationStatus>>,
     operation_active: AtomicBool,
     auth: AuthClient,
-    tickets: TicketClient,
+    admission: AdmissionClient,
     credentials: Arc<dyn CredentialVault>,
     sessions: Mutex<HashMap<Uuid, SessionRecord>>,
 }
@@ -194,7 +193,8 @@ impl LauncherState {
             operations: Mutex::new(HashMap::new()),
             operation_active: AtomicBool::new(false),
             auth,
-            tickets: TicketClient::production().expect("fixed production ticket client must build"),
+            admission: AdmissionClient::production()
+                .expect("fixed production admission client must build"),
             credentials,
             sessions: Mutex::new(HashMap::new()),
         }
@@ -477,6 +477,40 @@ pub fn get_account_readiness(
     })
 }
 
+#[tauri::command]
+pub async fn approve_game_link(
+    session_id: String,
+    mut user_code: String,
+    state: State<'_, LauncherState>,
+) -> Result<GameLinkApproval, CommandError> {
+    if validate_user_code(&user_code).is_err() {
+        user_code.zeroize();
+        return Err(CommandError::safe(
+            CommandErrorCode::InputInvalid,
+            "Enter the game-link code exactly as shown in Skyrim.",
+        ));
+    }
+    let session_id = parse_id(&session_id)?;
+    let session = state
+        .sessions
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(session_unknown)?;
+    if session.access_expires_at <= Utc::now() || session.refresh_expires_at <= Utc::now() {
+        user_code.zeroize();
+        return Err(session_expired());
+    }
+    let result = state
+        .admission
+        .approve(session.access_token.expose(), &user_code)
+        .await
+        .unwrap_or(GameLinkApproval { accepted: false });
+    user_code.zeroize();
+    Ok(result)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationSummary {
@@ -731,29 +765,12 @@ pub async fn launch_game(
         return Err(launch_not_allowed());
     }
 
-    let receipt = state
-        .tickets
-        .issue(
-            &manifest.authentication.ticket_endpoint,
-            &session.access_token,
-            now,
-        )
-        .await
-        .map_err(|_| launch_not_allowed())?;
-    if receipt.expires_at <= Utc::now() {
-        return Err(launch_not_allowed());
-    }
-    let handoff = create_ticket_handoff(&installation, receipt.ticket.expose())
-        .map_err(|_| launch_failed())?;
+    remove_legacy_handoff(&installation).map_err(|_| launch_failed())?;
     let executable = resolve_skse_launch_target(&installation).map_err(|_| launch_failed())?;
     Command::new(executable)
         .current_dir(&installation)
         .spawn()
         .map_err(|_| launch_failed())?;
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(120));
-        drop(handoff);
-    });
     Ok(LaunchReceipt { launched: true })
 }
 

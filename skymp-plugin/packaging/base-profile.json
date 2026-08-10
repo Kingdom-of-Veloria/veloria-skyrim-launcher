@@ -1,0 +1,27 @@
+{
+  "profileId": "veloria-staff-alpha-base-v1",
+  "enabledByDefault": true,
+  "runtime": {
+    "game": "Steam Skyrim SE/AE",
+    "gameVersion": "1.6.1170",
+    "skyMpRevision": "d85f18d808f877401c4e20484d2c2f6f73cf9caa"
+  },
+  "foundations": [
+    { "name": "SkyMP", "version": "d85f18d808f877401c4e20484d2c2f6f73cf9caa" },
+    { "name": "SkyrimPlatform", "version": "2.9.0" },
+    { "name": "SKSE64", "version": "2.2.6" },
+    { "name": "Address Library", "version": "All in One for 1.6.1170" },
+    { "name": "SSE Engine Fixes", "version": "7.0.10 AIO" },
+    { "name": "Crash Logger SSE AE VR", "version": "reviewed-staff-alpha" },
+    { "name": "SSE Display Tweaks", "version": "reviewed-stability-config" },
+    { "name": "Animation Queue Fix", "version": "reviewed-staff-alpha" },
+    { "name": "More Informative Console", "version": "1.2.2", "staffDiagnosticOnly": true },
+    { "name": "SkyUI", "version": "6.9" }
+  ],
+  "ownedFiles": [
+    "KingdomsOfVeloria.esm",
+    "KingdomsOfVeloria.bsa",
+    "VeloriaBridge.js",
+    "VeloriaBridge-settings.txt"
+  ]
+}

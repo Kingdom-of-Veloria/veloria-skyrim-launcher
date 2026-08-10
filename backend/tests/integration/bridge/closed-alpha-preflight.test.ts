@@ -144,7 +144,7 @@ async function insertAction(fixture: Fixture, state: "received" | "failed" | "co
 }
 
 describe("read-only closed-alpha MariaDB preflight", () => {
-  it("runs the real migration 001-024 schema and passes a seeded disabled canary without changing it", async () => {
+  it("runs the real migration 001-025 schema and passes a seeded disabled canary without changing it", async () => {
     const fixture = await seedFixture();
     const sql: string[] = [];
     const report = await evaluateReadOnly(fixture, new MySqlClosedAlphaPreflight(executor(database.pool, sql)));

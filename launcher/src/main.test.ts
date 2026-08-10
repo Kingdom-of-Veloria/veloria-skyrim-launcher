@@ -59,6 +59,7 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     verifyInstallation: vi.fn(async () => validSummary),
     repairInstallation: vi.fn(async () => validSummary),
     launchGame: vi.fn(async () => ({ launched: true })),
+    approveGameLink: vi.fn(async () => ({ accepted: true })),
     ...overrides,
   };
 }
@@ -346,7 +347,7 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="progress-stage"]')).toBeNull();
   });
 
-  it("repairs eligible files and launches through the native ticket handoff", async () => {
+  it("repairs eligible files and launches without a plaintext ticket handoff", async () => {
     const broken: VerificationSummary = {
       ...validSummary,
       report: {
@@ -377,6 +378,28 @@ describe("launcher interface", () => {
     });
     await vi.waitFor(() => {
       expect(document.querySelector('[role="status"]')?.textContent).toContain("Skyrim started");
+    });
+  });
+
+  it("keeps the launcher open and approves the code shown inside Skyrim", async () => {
+    const approveGameLink = vi.fn(async () => ({ accepted: true }));
+    const bridge = fakeBridge({ approveGameLink });
+    renderLauncher(bridge, root());
+    await click("Select Skyrim");
+    await click("Verify");
+    (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(bridge.launchGame).toHaveBeenCalled());
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-field="game-link-code"]')).toBeTruthy();
+    });
+    const code = document.querySelector('[data-field="game-link-code"]') as HTMLInputElement;
+    code.value = "KOV7-M2PX";
+    (document.querySelector('[data-action="approve-game-link"]') as HTMLFormElement)
+      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(approveGameLink).toHaveBeenCalledWith("session-1", "KOV7-M2PX");
+      expect(document.querySelector('[role="status"]')?.textContent).toContain("Game linked");
     });
   });
 });

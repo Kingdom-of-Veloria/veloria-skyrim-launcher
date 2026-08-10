@@ -1,35 +1,18 @@
 use std::fs;
 
-use chrono::{TimeZone, Utc};
 use tempfile::tempdir;
-use veloria_launcher_lib::handoff::create_ticket_handoff;
-use veloria_launcher_lib::launch::resolve_skse_launch_target;
-use veloria_launcher_lib::ticket::{parse_ticket_response, TicketErrorCode};
+use veloria_launcher_lib::launch::{remove_legacy_handoff, resolve_skse_launch_target};
 
 #[test]
-fn ticket_response_is_redacted_and_limited_to_sixty_seconds() {
-    let now = Utc.with_ymd_and_hms(2026, 8, 3, 12, 0, 0).unwrap();
-    let receipt =
-        parse_ticket_response(br#"{"ticket":"one-time-secret","expiresIn":60}"#, now).unwrap();
-
-    assert!(!format!("{receipt:?}").contains("one-time-secret"));
-    assert_eq!(receipt.expires_at, now + chrono::Duration::seconds(60));
-
-    let error = parse_ticket_response(br#"{"ticket":"too-long","expiresIn":61}"#, now).unwrap_err();
-    assert_eq!(error.code(), TicketErrorCode::InvalidResponse);
-}
-
-#[test]
-fn handoff_is_confined_beneath_the_game_root_and_deleted_on_drop() {
+fn legacy_plaintext_handoff_is_removed_without_creating_a_replacement() {
     let game = tempdir().unwrap();
-    let handoff = create_ticket_handoff(game.path(), "one-time-secret").unwrap();
-    let path = handoff.path().to_owned();
+    let path = game.path().join("Data/Platform/PluginsNoLoad/auth-data-no-load.js");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"//legacy secret").unwrap();
 
-    assert!(path.starts_with(game.path().canonicalize().unwrap()));
-    assert!(fs::read_to_string(&path)
-        .unwrap()
-        .contains("one-time-secret"));
-    drop(handoff);
+    remove_legacy_handoff(game.path()).unwrap();
+    assert!(!path.exists());
+    remove_legacy_handoff(game.path()).unwrap();
     assert!(!path.exists());
 }
 

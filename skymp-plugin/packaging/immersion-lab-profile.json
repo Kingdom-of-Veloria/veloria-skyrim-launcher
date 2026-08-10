@@ -1,0 +1,38 @@
+{
+  "profileId": "veloria-immersion-lab-v1",
+  "enabledByDefault": false,
+  "signedManifest": false,
+  "mods": [
+    {
+      "id": 173,
+      "name": "Immersive Citizens - AI Overhaul",
+      "version": "0.4.0.2",
+      "sha256": "E9AD95EC93111DA7EDE575DC44908EA07B3C80AFC9D5FB15068461273337818A",
+      "classification": "npc-ai-compatibility",
+      "enabled": false
+    },
+    {
+      "id": 87707,
+      "name": "Open Cities Skyrim",
+      "version": "3.2.3",
+      "sha256": "D758368BDE36E2D1FB0E8B95DE41F05D0D5CEFF312DA8B26A62C8DCAF624E5DA",
+      "classification": "worldspace-navmesh",
+      "enabled": false
+    },
+    {
+      "id": 11309,
+      "name": "Populated Cities Towns Villages Open Cities",
+      "version": "4.01",
+      "sha256": "70B90EAF1155B7D58ABC686EB00AC992EE69F8C00B3AE217F8ABEED80C6C59E4",
+      "classification": "actor-density",
+      "enabled": false
+    },
+    {
+      "id": 62861,
+      "name": "Seasons of Skyrim SKSE",
+      "version": "1.8.6",
+      "classification": "runtime-form-swap",
+      "enabled": false
+    }
+  ]
+}

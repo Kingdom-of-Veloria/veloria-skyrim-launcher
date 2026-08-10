@@ -34,6 +34,7 @@ import {
 
 export interface SkyMpBridgeClient<TTransaction = unknown> {
   admit(ticket: string, actorRef: string): Promise<AdmissionBinding>;
+  adoptAdmission(binding: AdmissionBinding, actorRef: string): AdmissionBinding;
   prepare<TIntent>(bindingId: string, action: ActionIntent<TIntent>): Promise<PreparedActionIntent<TIntent>>;
   submit<TIntent, TResult>(
     bindingId: string,
@@ -112,6 +113,14 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
   };
 
   return Object.freeze({
+    adoptAdmission: (binding: AdmissionBinding, actorRef: string) => {
+      const adopted = admission.adopt(binding, actorRef);
+      if (!wallets.has(adopted.bindingId)) {
+        wallets.set(adopted.bindingId, new RetainedAuthoritativeWallet(adopted.character.id));
+        inventories.set(adopted.bindingId, new RetainedAuthoritativeInventory(adopted.character.id));
+      }
+      return adopted;
+    },
     admit: async (ticket: string, actorRef: string) => {
       const binding = await admission.admit(ticket, actorRef);
       wallets.set(binding.bindingId, new RetainedAuthoritativeWallet(binding.character.id));
@@ -187,6 +196,7 @@ export function createReferenceSkyMpAdapter<TTransaction = unknown>(options: {
 
 export { ReferenceHttpSigner } from "./http-signer.js";
 export { WorldCellClient } from "./world-cell-client.js";
+export type { ChannelKeyProvider } from "../bridge/events/event-mac.js";
 export type { WorldCellSnapshotV1 } from "./world-cell-client.js";
 export type {
   ReferenceAdapterRandom,

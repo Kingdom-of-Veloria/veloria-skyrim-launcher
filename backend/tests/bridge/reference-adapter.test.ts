@@ -380,6 +380,19 @@ describe("reference SkyMP HTTP signing", () => {
 });
 
 describe("reference SkyMP admission and actions", () => {
+  it("adopts a binding already verified by the signed device-code redemption flow", () => {
+    const { client, http } = harness();
+    const verified = admission();
+
+    const adopted = client.adoptAdmission(verified, "actor:river-01");
+    expect(adopted).toEqual(verified);
+    expect(client.adoptAdmission(verified, "actor:river-01")).toBe(adopted);
+    expect(() => client.adoptAdmission(verified, "actor:forged")).toThrow("binding_already_retained");
+    expect(client.economy(adopted)).toBeDefined();
+    expect(client.inventory(adopted)).toBeDefined();
+    expect(http.requests).toEqual([]);
+  });
+
   it("consumes an opaque ticket once and trusts only server-issued binding identities", async () => {
     const { client, http } = harness();
     admitStep(http);
