@@ -86,6 +86,34 @@ def _route_map(release_root: Path) -> dict[str, Path]:
         ):
             raise ValueError("artifact_server_asset_invalid")
         routes[download.path] = source
+    bundles = manifest.get("prerequisite_bundles", [])
+    if not isinstance(bundles, list):
+        raise ValueError("artifact_server_manifest_invalid")
+    for bundle in bundles:
+        if not isinstance(bundle, dict) or bundle.get("component_id") != "skymp-client":
+            raise ValueError("artifact_server_manifest_invalid")
+        download = urlsplit(str(bundle.get("download_url", "")))
+        if (
+            download.scheme != "http"
+            or download.hostname != "127.0.0.1"
+            or download.username is not None
+            or download.password is not None
+            or download.query
+            or download.fragment
+            or download.path != "/packages/skymp-client.zip"
+            or download.path in routes
+        ):
+            raise ValueError("artifact_server_manifest_invalid")
+        source = _safe_file(root, "packages/skymp-client.zip")
+        payload = source.read_bytes()
+        if (
+            not isinstance(bundle.get("archive_size"), int)
+            or bundle["archive_size"] != len(payload)
+            or not isinstance(bundle.get("archive_sha256"), str)
+            or hashlib.sha256(payload).hexdigest() != bundle["archive_sha256"]
+        ):
+            raise ValueError("artifact_server_asset_invalid")
+        routes[download.path] = source
     return routes
 
 

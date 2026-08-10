@@ -45,6 +45,21 @@ if ([DateTimeOffset]::Parse([string]$profile.expiresAt) -le [DateTimeOffset]::Ut
 }
 if ((Get-Item -LiteralPath $signaturePath).Length -ne 64) { throw 'local_signature_invalid' }
 if ($capsuleEvidence.privateKeyRetained -ne $false) { throw 'local_private_key_retained' }
+if ($capsuleEvidence.prerequisiteBundleCount -ne 1) { throw 'local_prerequisite_bundle_missing' }
+$manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+$bundle = @($manifest.prerequisite_bundles)
+if ($bundle.Count -ne 1 -or
+    $bundle[0].component_id -ne 'skymp-client' -or
+    $bundle[0].redistribution -ne 'gpl-3.0' -or
+    $bundle[0].source_revision -ne 'd85f18d808f877401c4e20484d2c2f6f73cf9caa') {
+    throw 'local_prerequisite_bundle_invalid'
+}
+$packagePath = Join-Path $release 'packages\skymp-client.zip'
+if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf) -or
+    (Get-Item -LiteralPath $packagePath).Length -ne [long]$bundle[0].archive_size -or
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $packagePath).Hash.ToLowerInvariant() -ne [string]$bundle[0].archive_sha256) {
+    throw 'local_prerequisite_package_invalid'
+}
 
 $privateFiles = @(Get-ChildItem -LiteralPath $release -Recurse -File | Where-Object {
     @('.pem', '.key') -contains $_.Extension.ToLowerInvariant() -or

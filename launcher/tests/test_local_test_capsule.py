@@ -40,6 +40,30 @@ def _client_package(root: Path) -> Path:
     return files
 
 
+def _prerequisite_package(root: Path) -> Path:
+    package = root / "prerequisite"
+    archive = package / "skymp-client.zip"
+    package.mkdir(parents=True)
+    archive.write_bytes(b"signed-skymp-archive")
+    files = [
+        {"path": "Data/Platform/Plugins/skymp5-client.js", "size": 3, "sha256": "a" * 64},
+        {"path": "Data/Platform/Plugins/skymp5-client-settings.txt", "size": 4, "sha256": "b" * 64},
+        {"path": "Data/Veloria/Licenses/SkyMP.txt", "size": 5, "sha256": "c" * 64},
+    ]
+    (package / "prerequisite-inventory.json").write_text(json.dumps({
+        "schemaVersion": 1,
+        "componentId": "skymp-client",
+        "version": "d85f18d8",
+        "redistribution": "gpl-3.0",
+        "sourceRevision": "d85f18d808f877401c4e20484d2c2f6f73cf9caa",
+        "sourceUrl": "https://github.com/skyrim-multiplayer/skymp",
+        "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "archiveSize": archive.stat().st_size,
+        "files": files,
+    }, sort_keys=True), encoding="utf-8")
+    return package
+
+
 def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_path: Path) -> None:
     files = _client_package(tmp_path)
     release = tmp_path / "release"
@@ -91,6 +115,41 @@ def test_private_material_is_removed_after_injected_failure(tmp_path: Path) -> N
     assert not any(path.suffix == ".pem" for path in tmp_path.rglob("*"))
 
 
+def test_capsule_signs_the_gpl_prerequisite_bundle_without_reclassifying_veloria_assets(
+    tmp_path: Path,
+) -> None:
+    files = _client_package(tmp_path)
+    prerequisite = _prerequisite_package(tmp_path)
+    release = tmp_path / "release-with-prerequisite"
+    build_local_test_capsule(
+        files_root=files,
+        prerequisite_package_root=prerequisite,
+        output_directory=release,
+        source_date_epoch=1_723_168_800,
+    )
+    manifest = json.loads((release / "manifest-v2.json").read_text(encoding="utf-8"))
+    assert all(asset["redistribution"] == "veloria-owned" for asset in manifest["assets"])
+    assert manifest["prerequisite_bundles"][0]["redistribution"] == "gpl-3.0"
+    assert manifest["prerequisite_bundles"][0]["download_url"] == (
+        "http://127.0.0.1:33081/packages/skymp-client.zip"
+    )
+    assert (release / "packages" / "skymp-client.zip").read_bytes() == b"signed-skymp-archive"
+
+
+def test_capsule_rejects_tampered_or_extra_prerequisite_package_files(tmp_path: Path) -> None:
+    files = _client_package(tmp_path)
+    prerequisite = _prerequisite_package(tmp_path)
+    (prerequisite / "extra.dll").write_bytes(b"unexpected")
+    with pytest.raises(ValueError, match="prerequisite_package_invalid"):
+        build_local_test_capsule(
+            files_root=files,
+            prerequisite_package_root=prerequisite,
+            output_directory=tmp_path / "release",
+            source_date_epoch=1_723_168_800,
+        )
+    assert not (tmp_path / "release").exists()
+
+
 def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_installer() -> None:
     root = Path(__file__).resolve().parents[2]
     wrapper = (root / "launcher" / "scripts" / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")
@@ -104,3 +163,10 @@ def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_install
     assert "Get-FileHash" in wrapper
     assert "build-evidence.json" in wrapper
     assert "*.pem" in wrapper
+    assert "build_skymp_client.py" in wrapper
+    assert "--prerequisite-package" in wrapper
+    audit = (root / "launcher" / "scripts" / "Test-LocalLauncherRelease.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "prerequisiteBundleCount" in audit
+    assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in audit

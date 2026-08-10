@@ -25,6 +25,13 @@ EXPECTED_PATHS = (
     "Data/Platform/Plugins/VeloriaBridge-settings.txt",
     "Data/Platform/Plugins/VeloriaBridge.js",
 )
+PREREQUISITE_FILES = (
+    "Data/Platform/Plugins/skymp5-client.js",
+    "Data/Platform/Plugins/skymp5-client-settings.txt",
+    "Data/Veloria/Licenses/SkyMP.txt",
+)
+PINNED_SKYMP_REVISION = "d85f18d808f877401c4e20484d2c2f6f73cf9caa"
+PINNED_SKYMP_SOURCE = "https://github.com/skyrim-multiplayer/skymp"
 
 
 def _utc(epoch: int) -> datetime:
@@ -71,11 +78,50 @@ def _read_inventory(files_root: Path) -> list[dict[str, object]]:
     return verified
 
 
+def _read_prerequisite_package(package_root: Path) -> tuple[dict[str, object], Path]:
+    root = package_root.resolve(strict=True)
+    expected_names = {"prerequisite-inventory.json", "skymp-client.zip"}
+    if any(path.is_symlink() for path in root.iterdir()) or {path.name for path in root.iterdir()} != expected_names:
+        raise ValueError("prerequisite_package_invalid")
+    try:
+        inventory = json.loads((root / "prerequisite-inventory.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("prerequisite_package_invalid") from exc
+    records = inventory.get("files") if isinstance(inventory, dict) else None
+    if (
+        inventory.get("schemaVersion") != 1
+        or inventory.get("componentId") != "skymp-client"
+        or inventory.get("redistribution") != "gpl-3.0"
+        or inventory.get("sourceRevision") != PINNED_SKYMP_REVISION
+        or inventory.get("sourceUrl") != PINNED_SKYMP_SOURCE
+        or not isinstance(inventory.get("version"), str)
+        or not isinstance(records, list)
+        or tuple(record.get("path") for record in records if isinstance(record, dict)) != PREREQUISITE_FILES
+    ):
+        raise ValueError("prerequisite_package_invalid")
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("size"), int)
+            or record["size"] <= 0
+            or not isinstance(record.get("sha256"), str)
+            or len(record["sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in record["sha256"])
+        ):
+            raise ValueError("prerequisite_package_invalid")
+    archive = root / "skymp-client.zip"
+    digest, size = sha256_file(archive)
+    if digest != inventory.get("archiveSha256") or size != inventory.get("archiveSize"):
+        raise ValueError("prerequisite_package_invalid")
+    return inventory, archive
+
+
 def build_local_test_capsule(
     *,
     files_root: Path,
     output_directory: Path,
     source_date_epoch: int,
+    prerequisite_package_root: Path | None = None,
     failure_hook: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     generated = _utc(source_date_epoch)
@@ -85,6 +131,9 @@ def build_local_test_capsule(
     if output.exists():
         raise ValueError("local_release_output_exists")
     records = _read_inventory(files_root)
+    prerequisite = None
+    if prerequisite_package_root is not None:
+        prerequisite = _read_prerequisite_package(Path(prerequisite_package_root))
     output.parent.mkdir(parents=True, exist_ok=True)
     working = Path(tempfile.mkdtemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent))
     promoted = False
@@ -97,6 +146,12 @@ def build_local_test_capsule(
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
             os.utime(destination, (source_date_epoch, source_date_epoch))
+        if prerequisite is not None:
+            _inventory, archive = prerequisite
+            package_destination = working / "packages" / "skymp-client.zip"
+            package_destination.parent.mkdir(parents=True)
+            shutil.copyfile(archive, package_destination)
+            os.utime(package_destination, (source_date_epoch, source_date_epoch))
 
         with tempfile.TemporaryDirectory(prefix="veloria-local-capsule-") as private_directory:
             private_path = Path(private_directory) / "ephemeral-private-key.pem"
@@ -147,6 +202,19 @@ def build_local_test_capsule(
                 "ignored_patterns": ["Data/Visuals/**"],
             }
             manifest = build_manifest(definition, staged_files, allow_loopback_http=True)
+            if prerequisite is not None:
+                inventory, _archive = prerequisite
+                manifest["prerequisite_bundles"] = [{
+                    "component_id": inventory["componentId"],
+                    "version": inventory["version"],
+                    "download_url": "http://127.0.0.1:33081/packages/skymp-client.zip",
+                    "redistribution": inventory["redistribution"],
+                    "source_revision": inventory["sourceRevision"],
+                    "source_url": inventory["sourceUrl"],
+                    "archive_sha256": inventory["archiveSha256"],
+                    "archive_size": inventory["archiveSize"],
+                    "files": inventory["files"],
+                }]
             manifest_bytes = canonical_json_bytes(manifest)
             signature = sign_detached(manifest_bytes, load_private_key(private_path))
             if not verify_detached(manifest_bytes, signature, private_key.public_key()):
@@ -177,6 +245,7 @@ def build_local_test_capsule(
                 "manifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
                 "signatureSha256": hashlib.sha256(signature).hexdigest(),
                 "privateKeyRetained": False,
+                "prerequisiteBundleCount": 1 if prerequisite is not None else 0,
             }
             (working / "capsule-evidence.json").write_text(
                 json.dumps(evidence, sort_keys=True, separators=(",", ":")),
@@ -196,11 +265,13 @@ def main() -> int:
     parser.add_argument("--files-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-date-epoch", type=int, required=True)
+    parser.add_argument("--prerequisite-package", type=Path)
     arguments = parser.parse_args()
     result = build_local_test_capsule(
         files_root=arguments.files_root,
         output_directory=arguments.output,
         source_date_epoch=arguments.source_date_epoch,
+        prerequisite_package_root=arguments.prerequisite_package,
     )
     print(json.dumps({"schemaVersion": 1, "status": "built", "assetCount": result["assetCount"]}))
     return 0

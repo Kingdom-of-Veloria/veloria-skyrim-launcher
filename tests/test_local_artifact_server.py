@@ -30,12 +30,21 @@ def _release(root: Path) -> Path:
     asset = release / "files" / "Data" / "Platform" / "Plugins" / "VeloriaBridge.js"
     asset.parent.mkdir(parents=True)
     asset.write_bytes(payload)
+    package = release / "packages" / "skymp-client.zip"
+    package.parent.mkdir(parents=True)
+    package.write_bytes(b"signed-skymp-package")
     manifest = {
         "assets": [{
             "path": "Data/Platform/Plugins/VeloriaBridge.js",
             "download_url": "http://127.0.0.1:33081/files/Data/Platform/Plugins/VeloriaBridge.js",
             "size": len(payload),
             "sha256": hashlib.sha256(payload).hexdigest(),
+        }],
+        "prerequisite_bundles": [{
+            "component_id": "skymp-client",
+            "download_url": "http://127.0.0.1:33081/packages/skymp-client.zip",
+            "archive_size": package.stat().st_size,
+            "archive_sha256": hashlib.sha256(package.read_bytes()).hexdigest(),
         }],
     }
     manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -75,6 +84,7 @@ def test_artifact_server_exposes_only_exact_signed_routes(tmp_path: Path) -> Non
             "/manifest-v2.sig",
             "/local-test-profile.json",
             "/files/Data/Platform/Plugins/VeloriaBridge.js",
+            "/packages/skymp-client.zip",
         ):
             status, headers, body = _request(port, "GET", route)
             assert status == 200
