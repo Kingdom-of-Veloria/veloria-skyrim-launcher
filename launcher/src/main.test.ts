@@ -60,10 +60,15 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     repairInstallation: vi.fn(async () => validSummary),
     launchGame: vi.fn(async () => ({ launched: true })),
     approveGameLink: vi.fn(async () => ({ accepted: true })),
-    inspectPrerequisites: vi.fn(async () => ({
+    scanPrerequisites: vi.fn(async () => ({
       gates: [
         { componentId: "skyrim-runtime", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
-        { componentId: "skse-skymp", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skse", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "address-library", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "sse-engine-fixes", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skyrim-platform", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skymp-client", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
+        { componentId: "skymp-settings", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
         { componentId: "open-cities-order", state: "ready" as const, summary: "Prerequisite verified.", remediation: "No action required." },
       ],
     })),
@@ -403,6 +408,58 @@ describe("launcher interface", () => {
     });
   });
 
+  it("runs prerequisite scanning through its offline native command and forwards progress", async () => {
+    const progress: ProgressEvent[] = [];
+    invokeMock.mockImplementationOnce(async (command, args: { progress: { onmessage?: (event: ProgressEvent) => void } }) => {
+      expect(command).toBe("scan_prerequisites");
+      args.progress.onmessage?.({ sequence: 1, stage: "scanning", completed: 0, total: 8 });
+      args.progress.onmessage?.({ sequence: 10, stage: "complete", completed: 8, total: 8 });
+      return { gates: [] };
+    });
+
+    await createTauriBridge().scanPrerequisites("installation-1", (event) => progress.push(event));
+
+    expect(progress.map((event) => [event.stage, event.completed, event.total])).toEqual([
+      ["scanning", 0, 8],
+      ["complete", 8, 8],
+    ]);
+  });
+
+  it("scans once after selection and permits repeated manual scans without verification", async () => {
+    const scanPrerequisites = vi.fn(async () => fakeBridge().scanPrerequisites("installation-1", () => undefined));
+    const verifyInstallation = vi.fn(async () => validSummary);
+    renderLauncher(
+      fakeBridge({ scanPrerequisites, verifyInstallation }),
+      document.querySelector("#app")!,
+    );
+
+    await click("Select Skyrim");
+    await click("Scan Installed Files");
+
+    expect(scanPrerequisites).toHaveBeenCalledTimes(2);
+    expect(verifyInstallation).not.toHaveBeenCalled();
+  });
+
+  it("keeps the completed prerequisite result visible while a replacement scan runs", async () => {
+    let finishRescan!: (value: Awaited<ReturnType<LauncherBridge["scanPrerequisites"]>>) => void;
+    const completed = await fakeBridge().scanPrerequisites("installation-1", () => undefined);
+    const scanPrerequisites = vi
+      .fn()
+      .mockResolvedValueOnce(completed)
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRescan = resolve; }));
+    renderLauncher(fakeBridge({ scanPrerequisites }), document.querySelector("#app")!);
+    await click("Select Skyrim");
+
+    (document.querySelector('[data-action="scan-prerequisites"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(scanPrerequisites).toHaveBeenCalledTimes(2));
+
+    expect(document.body.textContent).toContain("Prerequisite verified.");
+    finishRescan(completed);
+    await vi.waitFor(() => {
+      expect((document.querySelector('[data-action="scan-prerequisites"]') as HTMLButtonElement).getAttribute("aria-busy")).not.toBe("true");
+    });
+  });
+
   it("renders the approved wallpaper-first Command Center hierarchy without raw paths", () => {
     renderLauncher(fakeBridge(), root());
 
@@ -411,7 +468,7 @@ describe("launcher interface", () => {
       "LOCAL STAFF TEST",
     );
     expect(document.querySelector('[data-testid="realm-readiness"]')).toBeTruthy();
-    expect(document.querySelectorAll('[data-testid="readiness-gate"]')).toHaveLength(4);
+    expect(document.querySelectorAll('[data-testid="readiness-gate"]')).toHaveLength(9);
     expect(document.querySelector('[data-testid="account-card"]')).toBeTruthy();
     expect(document.querySelector('[data-testid="local-world-card"]')).toBeTruthy();
     expect(document.querySelector('[data-action="play"]')?.textContent).toContain("PLAY LOCKED");
@@ -424,7 +481,7 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="server-live-status"]')?.getAttribute("aria-live"))
       .toBe("polite");
     expect(document.querySelectorAll('[data-testid="readiness-gate"] [data-status-text]'))
-      .toHaveLength(4);
+      .toHaveLength(9);
     const focusable = [...document.querySelectorAll("button, input")]
       .map((element) => element.getAttribute("data-action") ?? element.getAttribute("data-field"));
     expect(focusable).toContain("identity");

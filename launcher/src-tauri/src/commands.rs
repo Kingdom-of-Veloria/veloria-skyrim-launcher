@@ -25,7 +25,8 @@ use crate::local_profile::LocalTestProfile;
 use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::prerequisites::{
-    inspect_prerequisites as inspect_direct_prerequisites, PrerequisiteInput, PrerequisiteSummary,
+    inspect_prerequisites as inspect_direct_prerequisites, inspect_prerequisites_incremental,
+    PrerequisiteInput, PrerequisiteSummary, VersionMetadataReader, WindowsVersionMetadataReader,
 };
 use crate::readiness::{
     evaluate_client_readiness, evaluate_launch_gate, evaluate_production_client_readiness,
@@ -283,6 +284,14 @@ impl LauncherState {
             skyrim_runtime: None,
             skse_runtime: None,
         })
+    }
+
+    pub fn prerequisites_for_test(&self, installation_id: Uuid) -> Option<PrerequisiteSummary> {
+        self.prerequisites
+            .lock()
+            .expect("test prerequisite state lock")
+            .get(&installation_id)
+            .cloned()
     }
 
     pub fn installation_path(&self, installation_id: Uuid) -> Result<PathBuf, CommandError> {
@@ -776,20 +785,63 @@ pub fn inspect_prerequisites(
     inspect_and_store_prerequisites(&state, installation_id)
 }
 
+#[tauri::command]
+pub fn scan_prerequisites(
+    installation_id: String,
+    progress: Channel<ProgressEvent>,
+    state: State<'_, LauncherState>,
+) -> Result<PrerequisiteSummary, CommandError> {
+    let installation_id = parse_id(&installation_id)?;
+    let plugin_list = vortex_plugin_list()?;
+    scan_prerequisites_with(
+        &state,
+        installation_id,
+        &plugin_list,
+        &WindowsVersionMetadataReader,
+        |event| send_progress(&progress, event),
+    )
+}
+
+pub fn scan_prerequisites_with(
+    state: &LauncherState,
+    installation_id: Uuid,
+    plugin_list: &std::path::Path,
+    versions: &dyn VersionMetadataReader,
+    mut emit: impl FnMut(ProgressEvent) -> Result<(), CommandError>,
+) -> Result<PrerequisiteSummary, CommandError> {
+    const GATE_COUNT: u64 = 8;
+    let installation = state.installation_path(installation_id)?;
+    let sequencer = ProgressSequencer::new();
+    emit(sequencer.next(ProgressStage::Scanning, 0, GATE_COUNT))?;
+    let mut completed = 0;
+    let summary = inspect_prerequisites_incremental(
+        &PrerequisiteInput {
+            game_root: &installation,
+            plugin_list,
+            expected_skyrim: "1.6.1170",
+            expected_skse: "2.2.6",
+        },
+        versions,
+        |_| {
+            completed += 1;
+            emit(sequencer.next(ProgressStage::Scanning, completed, GATE_COUNT))
+        },
+    )?;
+    emit(sequencer.next(ProgressStage::Complete, GATE_COUNT, GATE_COUNT))?;
+    state
+        .prerequisites
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .insert(installation_id, summary.clone());
+    Ok(summary)
+}
+
 fn inspect_and_store_prerequisites(
     state: &LauncherState,
     installation_id: Uuid,
 ) -> Result<PrerequisiteSummary, CommandError> {
     let installation = state.installation_path(installation_id)?;
-    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
-        CommandError::safe(
-            CommandErrorCode::InstallationInvalid,
-            "The Vortex plugin list could not be located.",
-        )
-    })?;
-    let plugin_list = PathBuf::from(local_app_data)
-        .join("Skyrim Special Edition")
-        .join("plugins.txt");
+    let plugin_list = vortex_plugin_list()?;
     let summary = inspect_direct_prerequisites(&PrerequisiteInput {
         game_root: &installation,
         plugin_list: &plugin_list,
@@ -802,6 +854,18 @@ fn inspect_and_store_prerequisites(
         .map_err(|_| state_unavailable())?
         .insert(installation_id, summary.clone());
     Ok(summary)
+}
+
+fn vortex_plugin_list() -> Result<PathBuf, CommandError> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        CommandError::safe(
+            CommandErrorCode::InstallationInvalid,
+            "The Vortex plugin list could not be located.",
+        )
+    })?;
+    Ok(PathBuf::from(local_app_data)
+        .join("Skyrim Special Edition")
+        .join("plugins.txt"))
 }
 
 #[tauri::command]

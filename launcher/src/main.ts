@@ -34,7 +34,10 @@ export interface LauncherBridge {
     verificationId: string,
   ): Promise<LaunchReceipt>;
   approveGameLink(sessionId: string, userCode: string): Promise<GameLinkApproval>;
-  inspectPrerequisites(installationId: string): Promise<PrerequisiteSummary>;
+  scanPrerequisites(
+    installationId: string,
+    onProgress: (event: ProgressEvent) => void,
+  ): Promise<PrerequisiteSummary>;
   checkLocalStack(): Promise<LocalStackReadiness>;
   getLaunchGate(
     sessionId: string,
@@ -53,7 +56,7 @@ interface ViewState {
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   lastProgressSequence: number;
-  busy: "auth" | "select" | "verify" | "repair" | "launch" | "approve" | null;
+  busy: "auth" | "select" | "scan" | "verify" | "repair" | "launch" | "approve" | null;
   gameLaunched: boolean;
   prerequisites: PrerequisiteSummary | null;
   localStack: LocalStackReadiness | null;
@@ -92,7 +95,11 @@ export function createTauriBridge(): LauncherBridge {
       verificationId,
     }),
     approveGameLink: (sessionId, userCode) => invoke("approve_game_link", { sessionId, userCode }),
-    inspectPrerequisites: (installationId) => invoke("inspect_prerequisites", { installationId }),
+    scanPrerequisites: async (installationId, onProgress) => {
+      const progress = new Channel<ProgressEvent>();
+      progress.onmessage = onProgress;
+      return invoke("scan_prerequisites", { installationId, progress });
+    },
     checkLocalStack: () => invoke("check_local_stack"),
     getLaunchGate: (sessionId, installationId, verificationId) => invoke("get_launch_gate", {
       sessionId,
@@ -237,6 +244,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
             </div>
             <div class="verification-actions">
               <button class="button secondary" data-action="select" type="button" aria-busy="${state.busy === "select"}">Select Skyrim</button>
+              <button class="button secondary" data-action="scan-prerequisites" type="button" aria-busy="${state.busy === "scan"}" ${!state.installation || state.busy ? "disabled" : ""}>Scan Installed Files</button>
               <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Verify</button>
               <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair eligible files</button>
             </div>
@@ -273,9 +281,19 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.installation = selected;
         state.verification = null;
         state.launchGate = null;
-        state.prerequisites = await bridge.inspectPrerequisites(selected.installationId);
+        state.prerequisites = await bridge.scanPrerequisites(selected.installationId, acceptProgress);
         state.localStack = await bridge.checkLocalStack();
-        state.message = "Installation selected. Verification is ready.";
+        state.message = "Installation selected and installed files scanned.";
+      });
+    });
+    root.querySelector('[data-action="scan-prerequisites"]')?.addEventListener("click", () => {
+      if (!state.installation) return;
+      void run("scan", async () => {
+        state.prerequisites = await bridge.scanPrerequisites(
+          state.installation!.installationId,
+          acceptProgress,
+        );
+        state.message = "Installed prerequisite files scanned.";
       });
     });
     root.querySelector('[data-action="login"]')?.addEventListener("submit", (event) => {
@@ -308,7 +326,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.installation!.installationId,
           acceptProgress,
         );
-        state.prerequisites = await bridge.inspectPrerequisites(state.installation!.installationId);
+        state.prerequisites = await bridge.scanPrerequisites(
+          state.installation!.installationId,
+          acceptProgress,
+        );
         state.localStack = await bridge.checkLocalStack();
         await refreshLaunchGate();
         state.message = integrityValid()
@@ -324,7 +345,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           state.verification!.verificationId,
           acceptProgress,
         );
-        state.prerequisites = await bridge.inspectPrerequisites(state.installation!.installationId);
+        state.prerequisites = await bridge.scanPrerequisites(
+          state.installation!.installationId,
+          acceptProgress,
+        );
         state.localStack = await bridge.checkLocalStack();
         await refreshLaunchGate();
         state.message = integrityValid()

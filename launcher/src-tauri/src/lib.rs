@@ -48,6 +48,7 @@ pub fn run() {
             commands::approve_game_link,
             commands::select_game_directory,
             commands::inspect_prerequisites,
+            commands::scan_prerequisites,
             commands::check_local_stack,
             commands::get_launch_gate,
             commands::verify_installation,

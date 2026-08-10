@@ -18,9 +18,14 @@ it("moves from locked through verification to launch, clears pairing, and relock
   const bridge: LauncherBridge = {
     restoreSession: vi.fn(async () => session), login: vi.fn(), logout: vi.fn(),
     selectGameDirectory: vi.fn(async () => ({ installationId: "install-1", skyrimRuntime: null, skseRuntime: null })),
-    inspectPrerequisites: vi.fn(async () => ({ gates: [
+    scanPrerequisites: vi.fn(async () => ({ gates: [
       { componentId: "skyrim-runtime", state: "ready", summary: "Verified", remediation: "None" },
-      { componentId: "skse-skymp", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "skse", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "address-library", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "sse-engine-fixes", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "skyrim-platform", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "skymp-client", state: "ready", summary: "Verified", remediation: "None" },
+      { componentId: "skymp-settings", state: "ready", summary: "Verified", remediation: "None" },
       { componentId: "open-cities-order", state: "ready", summary: "Verified", remediation: "None" },
     ] })),
     checkLocalStack: vi.fn(async () => ++stackChecks < 5 ? online : { ...online, backend: "unavailable" }),

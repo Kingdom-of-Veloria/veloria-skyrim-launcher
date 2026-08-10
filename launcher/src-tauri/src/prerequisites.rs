@@ -97,47 +97,99 @@ pub fn inspect_prerequisites_with(
     input: &PrerequisiteInput<'_>,
     versions: &dyn VersionMetadataReader,
 ) -> PrerequisiteSummary {
+    match inspect_prerequisites_incremental(input, versions, |_| {
+        Ok::<(), std::convert::Infallible>(())
+    }) {
+        Ok(summary) => summary,
+        Err(error) => match error {},
+    }
+}
+
+pub fn inspect_prerequisites_incremental<E>(
+    input: &PrerequisiteInput<'_>,
+    versions: &dyn VersionMetadataReader,
+    mut on_gate: impl FnMut(&PrerequisiteGate) -> Result<(), E>,
+) -> Result<PrerequisiteSummary, E> {
     let Ok(root) = fs::canonicalize(input.game_root) else {
-        return uniform_summary(GateState::Missing);
+        return emit_summary(uniform_summary(GateState::Missing), &mut on_gate);
     };
     if !root.is_dir() {
-        return uniform_summary(GateState::Missing);
+        return emit_summary(uniform_summary(GateState::Missing), &mut on_gate);
     }
     if has_mo2_marker(&root) {
-        return uniform_summary(GateState::UnsupportedManager);
+        return emit_summary(uniform_summary(GateState::UnsupportedManager), &mut on_gate);
     }
 
+    let mut gates = Vec::with_capacity(8);
     let skyrim = safe_file(&root, SKYRIM_EXECUTABLE);
     let (skyrim_state, skyrim_observed) =
         versioned_state(skyrim.as_deref(), versions, input.expected_skyrim);
+    push_gate(
+        &mut gates,
+        gate(
+            "skyrim-runtime",
+            skyrim_state,
+            skyrim_observed,
+            Some("1.6.1170"),
+        ),
+        &mut on_gate,
+    )?;
 
     let skse = safe_file(&root, SKSE_LOADER);
     let (skse_state, skse_observed) =
         versioned_state(skse.as_deref(), versions, input.expected_skse);
+    push_gate(
+        &mut gates,
+        gate("skse", skse_state, skse_observed, Some("2.2.6")),
+        &mut on_gate,
+    )?;
+
+    for (component_id, relative_path, expected) in [
+        ("address-library", ADDRESS_LIBRARY, "1.6.x"),
+        ("sse-engine-fixes", SSE_ENGINE_FIXES, "approved"),
+        ("skyrim-platform", SKYRIM_PLATFORM, "2.9.0 AE"),
+        ("skymp-client", SKYMP_CLIENT, "Veloria signed"),
+        ("skymp-settings", SKYMP_SETTINGS, "Veloria signed"),
+    ] {
+        push_gate(
+            &mut gates,
+            presence_gate(&root, component_id, relative_path, expected),
+            &mut on_gate,
+        )?;
+    }
 
     let open_cities_state = inspect_open_cities(&root, input.plugin_list);
-    PrerequisiteSummary {
-        gates: vec![
-            gate(
-                "skyrim-runtime",
-                skyrim_state,
-                skyrim_observed,
-                Some("1.6.1170"),
-            ),
-            gate("skse", skse_state, skse_observed, Some("2.2.6")),
-            presence_gate(&root, "address-library", ADDRESS_LIBRARY, "1.6.x"),
-            presence_gate(&root, "sse-engine-fixes", SSE_ENGINE_FIXES, "approved"),
-            presence_gate(&root, "skyrim-platform", SKYRIM_PLATFORM, "2.9.0 AE"),
-            presence_gate(&root, "skymp-client", SKYMP_CLIENT, "Veloria signed"),
-            presence_gate(&root, "skymp-settings", SKYMP_SETTINGS, "Veloria signed"),
-            gate(
-                "open-cities-order",
-                open_cities_state,
-                None,
-                Some("approved order"),
-            ),
-        ],
+    push_gate(
+        &mut gates,
+        gate(
+            "open-cities-order",
+            open_cities_state,
+            None,
+            Some("approved order"),
+        ),
+        &mut on_gate,
+    )?;
+    Ok(PrerequisiteSummary { gates })
+}
+
+fn push_gate<E>(
+    gates: &mut Vec<PrerequisiteGate>,
+    gate: PrerequisiteGate,
+    on_gate: &mut impl FnMut(&PrerequisiteGate) -> Result<(), E>,
+) -> Result<(), E> {
+    on_gate(&gate)?;
+    gates.push(gate);
+    Ok(())
+}
+
+fn emit_summary<E>(
+    summary: PrerequisiteSummary,
+    on_gate: &mut impl FnMut(&PrerequisiteGate) -> Result<(), E>,
+) -> Result<PrerequisiteSummary, E> {
+    for gate in &summary.gates {
+        on_gate(gate)?;
     }
+    Ok(summary)
 }
 
 fn uniform_summary(state: GateState) -> PrerequisiteSummary {
