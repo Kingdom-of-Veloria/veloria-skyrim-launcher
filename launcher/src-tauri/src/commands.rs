@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
+use futures_util::StreamExt;
 use semver::Version;
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -18,9 +18,17 @@ use zeroize::Zeroize;
 use crate::admission::{validate_user_code, AdmissionClient, GameLinkApproval};
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
-use crate::launch::{remove_legacy_handoff, resolve_skse_launch_target};
+use crate::launch::{launch_verified_skse, remove_legacy_handoff, DirectGameProcessLauncher};
+use crate::local_profile::LocalTestProfile;
+use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
-use crate::readiness::{evaluate_production_client_readiness, ClientReadiness};
+use crate::prerequisites::{
+    inspect_prerequisites as inspect_direct_prerequisites, PrerequisiteInput, PrerequisiteSummary,
+};
+use crate::readiness::{
+    evaluate_client_readiness, evaluate_launch_gate, evaluate_production_client_readiness,
+    ClientReadiness, LaunchGateInput, LaunchGateSnapshot,
+};
 use crate::repair::{build_download_client, repair_asset, DownloadPolicy, RepairRequest};
 use crate::verifier::{verify_managed_assets, IntegrityStatus, VerificationReport};
 
@@ -154,6 +162,14 @@ struct SessionRecord {
     account: PublicAccount,
 }
 
+#[derive(Clone)]
+struct LocalRuntime {
+    profile_expires_at: DateTime<Utc>,
+    manifest_url: url::Url,
+    stack: LocalStackClient,
+    manifest_client: reqwest::Client,
+}
+
 pub struct LauncherState {
     trust: TrustPolicy,
     installations: Mutex<HashMap<Uuid, InstallationRecord>>,
@@ -164,6 +180,11 @@ pub struct LauncherState {
     admission: AdmissionClient,
     credentials: Arc<dyn CredentialVault>,
     sessions: Mutex<HashMap<Uuid, SessionRecord>>,
+    prerequisites: Mutex<HashMap<Uuid, PrerequisiteSummary>>,
+    local_runtime: Option<LocalRuntime>,
+    local_stack_readiness: Mutex<Option<LocalStackReadiness>>,
+    current_release_id: Mutex<Option<String>>,
+    awaiting_game_link: AtomicBool,
 }
 
 impl std::fmt::Debug for LauncherState {
@@ -177,14 +198,46 @@ impl LauncherState {
         Self::with_services(
             trust,
             AuthClient::production().expect("fixed production auth client must build"),
+            AdmissionClient::production().expect("fixed production admission client must build"),
             Arc::new(WindowsCredentialVault),
+            None,
         )
+    }
+
+    pub fn local(profile: LocalTestProfile) -> Result<Self, CommandError> {
+        let origin = profile.api_origin().clone();
+        let auth =
+            AuthClient::for_validated_origin(origin.clone()).map_err(|_| state_unavailable())?;
+        let admission =
+            AdmissionClient::for_validated_origin(origin).map_err(|_| state_unavailable())?;
+        let stack = LocalStackClient::from_profile(&profile).map_err(|_| state_unavailable())?;
+        let manifest_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| state_unavailable())?;
+        let trust = local_trust_policy(&profile)?;
+        Ok(Self::with_services(
+            trust,
+            auth,
+            admission,
+            Arc::new(WindowsCredentialVault),
+            Some(LocalRuntime {
+                profile_expires_at: profile.expires_at(),
+                manifest_url: profile.manifest_url().clone(),
+                stack,
+                manifest_client,
+            }),
+        ))
     }
 
     fn with_services(
         trust: TrustPolicy,
         auth: AuthClient,
+        admission: AdmissionClient,
         credentials: Arc<dyn CredentialVault>,
+        local_runtime: Option<LocalRuntime>,
     ) -> Self {
         Self {
             trust,
@@ -193,10 +246,14 @@ impl LauncherState {
             operations: Mutex::new(HashMap::new()),
             operation_active: AtomicBool::new(false),
             auth,
-            admission: AdmissionClient::production()
-                .expect("fixed production admission client must build"),
+            admission,
             credentials,
             sessions: Mutex::new(HashMap::new()),
+            prerequisites: Mutex::new(HashMap::new()),
+            local_runtime,
+            local_stack_readiness: Mutex::new(None),
+            current_release_id: Mutex::new(None),
+            awaiting_game_link: AtomicBool::new(false),
         }
     }
 
@@ -204,7 +261,9 @@ impl LauncherState {
         Self::with_services(
             development_trust_policy(),
             AuthClient::production().expect("fixed production auth client must build"),
+            AdmissionClient::production().expect("fixed production admission client must build"),
             Arc::new(MemoryCredentialVault::default()),
+            None,
         )
     }
 
@@ -331,6 +390,106 @@ impl LauncherState {
             ));
         }
         Ok(stored.report.clone())
+    }
+
+    pub fn launch_gate_snapshot(
+        &self,
+        session_id: Uuid,
+        installation_id: Uuid,
+        verification_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<LaunchGateSnapshot, CommandError> {
+        let account_ready = self
+            .sessions
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .get(&session_id)
+            .is_some_and(|session| {
+                session.access_expires_at > now
+                    && session.refresh_expires_at > now
+                    && session.account.whitelisted
+                    && session.account.approved_character
+            });
+        let prerequisite = self
+            .prerequisites
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .get(&installation_id)
+            .cloned();
+        let stack = self
+            .local_stack_readiness
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .clone();
+        let verification = self
+            .verifications
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .get(&verification_id)
+            .cloned();
+        let current_release = self
+            .current_release_id
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .clone()
+            .unwrap_or_default();
+        let (
+            verification_installation_id,
+            verification_release_id,
+            verification_valid_until,
+            veloria_files_ready,
+        ) = verification.map_or((None, None, None, false), |stored| {
+            let release = stored
+                .manifest
+                .as_ref()
+                .map(|manifest| manifest.release_id.clone());
+            let veloria = stored.manifest.as_ref().is_some_and(|manifest| {
+                let required: Vec<_> = manifest
+                    .assets
+                    .iter()
+                    .filter(|asset| asset.required && asset.redistribution == "veloria-owned")
+                    .collect();
+                !required.is_empty()
+                    && required.iter().all(|asset| {
+                        stored.report.components.iter().any(|component| {
+                            component.component_id == asset.id
+                                && component.status == IntegrityStatus::Valid
+                        })
+                    })
+            });
+            (
+                Some(stored.installation_id.to_string()),
+                release,
+                Some(stored.expires_at),
+                veloria,
+            )
+        });
+        let input = LaunchGateInput {
+            now,
+            profile_expires_at: self
+                .local_runtime
+                .as_ref()
+                .map(|runtime| runtime.profile_expires_at),
+            local_stack_ready: stack.as_ref().is_some_and(|readiness| {
+                readiness.backend == ServiceState::Online && readiness.skymp == ServiceState::Online
+            }),
+            local_stack_valid_until: stack.as_ref().map(|readiness| readiness.valid_until),
+            account_ready,
+            installation_id: installation_id.to_string(),
+            prerequisite_installation_id: prerequisite
+                .as_ref()
+                .map(|_| installation_id.to_string()),
+            prerequisites_ready: prerequisite
+                .as_ref()
+                .is_some_and(|summary| summary.all_ready()),
+            release_id: current_release,
+            verification_installation_id,
+            verification_release_id,
+            verification_valid_until,
+            veloria_files_ready,
+            operation_in_progress: self.operation_active.load(Ordering::SeqCst),
+        };
+        Ok(evaluate_launch_gate(&input))
     }
 }
 
@@ -523,6 +682,7 @@ pub struct VerificationSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LaunchReceipt {
     pub launched: bool,
+    pub awaiting_game_link: bool,
 }
 
 pub fn development_trust_policy() -> TrustPolicy {
@@ -540,7 +700,29 @@ pub fn development_trust_policy() -> TrustPolicy {
             .expect("embedded development public key must be valid"),
         allowed_download_hosts: BTreeSet::from(["cdn.kingdomsofveloria.com".to_owned()]),
         allowed_download_ports: BTreeSet::from([443]),
+        allow_loopback_http: false,
     }
+}
+
+pub fn local_trust_policy(profile: &LocalTestProfile) -> Result<TrustPolicy, CommandError> {
+    let host = profile
+        .manifest_url()
+        .host_str()
+        .ok_or_else(state_unavailable)?
+        .to_ascii_lowercase();
+    let port = profile
+        .manifest_url()
+        .port_or_known_default()
+        .ok_or_else(state_unavailable)?;
+    Ok(TrustPolicy {
+        accepted_schema_versions: BTreeSet::from(["2.0.0".to_owned()]),
+        accepted_signing_key_id: profile.signing_key_id().to_owned(),
+        launcher_version: Version::new(0, 2, 0),
+        public_key: *profile.verifying_key(),
+        allowed_download_hosts: BTreeSet::from([host]),
+        allowed_download_ports: BTreeSet::from([port]),
+        allow_loopback_http: true,
+    })
 }
 
 #[tauri::command]
@@ -584,6 +766,75 @@ pub fn select_game_directory(
 }
 
 #[tauri::command]
+pub fn inspect_prerequisites(
+    installation_id: String,
+    state: State<'_, LauncherState>,
+) -> Result<PrerequisiteSummary, CommandError> {
+    let installation_id = parse_id(&installation_id)?;
+    inspect_and_store_prerequisites(&state, installation_id)
+}
+
+fn inspect_and_store_prerequisites(
+    state: &LauncherState,
+    installation_id: Uuid,
+) -> Result<PrerequisiteSummary, CommandError> {
+    let installation = state.installation_path(installation_id)?;
+    let local_app_data = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+        CommandError::safe(
+            CommandErrorCode::InstallationInvalid,
+            "The Vortex plugin list could not be located.",
+        )
+    })?;
+    let plugin_list = PathBuf::from(local_app_data)
+        .join("Skyrim Special Edition")
+        .join("plugins.txt");
+    let summary = inspect_direct_prerequisites(&PrerequisiteInput {
+        game_root: &installation,
+        plugin_list: &plugin_list,
+        expected_skyrim: "1.6.1170",
+        expected_skse: "2.2.6",
+    });
+    state
+        .prerequisites
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .insert(installation_id, summary.clone());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn check_local_stack(
+    state: State<'_, LauncherState>,
+) -> Result<LocalStackReadiness, CommandError> {
+    let runtime = state.local_runtime.as_ref().ok_or_else(state_unavailable)?;
+    let readiness = runtime
+        .stack
+        .probe(Utc::now())
+        .await
+        .map_err(|_| state_unavailable())?;
+    *state
+        .local_stack_readiness
+        .lock()
+        .map_err(|_| state_unavailable())? = Some(readiness.clone());
+    Ok(readiness)
+}
+
+#[tauri::command]
+pub fn get_launch_gate(
+    session_id: String,
+    installation_id: String,
+    verification_id: String,
+    state: State<'_, LauncherState>,
+) -> Result<LaunchGateSnapshot, CommandError> {
+    state.launch_gate_snapshot(
+        parse_id(&session_id)?,
+        parse_id(&installation_id)?,
+        parse_id(&verification_id)?,
+        Utc::now(),
+    )
+}
+
+#[tauri::command]
 pub async fn verify_installation(
     installation_id: String,
     progress: Channel<ProgressEvent>,
@@ -594,18 +845,15 @@ pub async fn verify_installation(
     let sequencer = ProgressSequencer::new();
     let installation = state.installation_path(installation_id)?;
     send_progress(&progress, sequencer.next(ProgressStage::Scanning, 0, 1))?;
-    let manifest = verify_and_parse_manifest(
-        include_bytes!("../../public/manifest-v2.json"),
-        include_bytes!("../../public/manifest-v2.sig"),
-        &state.trust,
-        Utc::now(),
-    )
-    .map_err(|_| {
-        CommandError::safe(
-            CommandErrorCode::ManifestRejected,
-            "The signed launcher manifest was rejected.",
-        )
-    })?;
+    let (manifest_bytes, signature_bytes) = load_manifest_payload(&state).await?;
+    let manifest =
+        verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, Utc::now())
+            .map_err(|_| {
+                CommandError::safe(
+                    CommandErrorCode::ManifestRejected,
+                    "The signed launcher manifest was rejected.",
+                )
+            })?;
     send_progress(&progress, sequencer.next(ProgressStage::Hashing, 0, 1))?;
     let report = verify_managed_assets(&installation, &manifest.assets).map_err(|_| {
         CommandError::safe(
@@ -613,7 +861,7 @@ pub async fn verify_installation(
             "The launcher could not verify the selected installation.",
         )
     })?;
-    let readiness = evaluate_production_client_readiness(&installation, &manifest.assets, &report);
+    let readiness = evaluate_readiness(&state, installation_id, &installation, &manifest, &report)?;
     let verification_id = store_verification(
         &state,
         installation_id,
@@ -663,6 +911,7 @@ pub async fn repair_installation(
     let download_policy = DownloadPolicy {
         allowed_hosts: state.trust.allowed_download_hosts.clone(),
         allowed_ports: state.trust.allowed_download_ports.clone(),
+        allow_loopback_http: state.trust.allow_loopback_http,
     };
     let client = build_download_client(&download_policy).map_err(|_| repair_failed())?;
     let repairable: Vec<_> = stored
@@ -704,7 +953,7 @@ pub async fn repair_installation(
             "The launcher could not reverify the repaired installation.",
         )
     })?;
-    let readiness = evaluate_production_client_readiness(&installation, &manifest.assets, &report);
+    let readiness = evaluate_readiness(&state, installation_id, &installation, &manifest, &report)?;
     let new_verification_id = store_verification(
         &state,
         installation_id,
@@ -750,29 +999,51 @@ pub async fn launch_game(
         return Err(launch_not_allowed());
     }
 
+    if state.local_runtime.is_some() {
+        inspect_and_store_prerequisites(&state, installation_id)?;
+        let (manifest_bytes, signature_bytes) = load_manifest_payload(&state).await?;
+        let current_manifest =
+            verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, now)
+                .map_err(|_| launch_not_allowed())?;
+        let release_matches = state
+            .current_release_id
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .as_deref()
+            == Some(current_manifest.release_id.as_str());
+        if !release_matches
+            || !state
+                .launch_gate_snapshot(session_id, installation_id, verification_id, now)?
+                .all_ready()
+        {
+            return Err(launch_not_allowed());
+        }
+    }
+
     let installation = state.installation_path(installation_id)?;
     let stored = stored_verification(&state, installation_id, verification_id, now)?;
     let manifest = stored.manifest.ok_or_else(launch_not_allowed)?;
-    let readiness =
-        evaluate_production_client_readiness(&installation, &manifest.assets, &stored.report);
-    if stored
+    let invalid_component = stored
         .report
         .components
         .iter()
-        .any(|component| component.status != IntegrityStatus::Valid)
-        || !readiness.skse_ready
-        || !readiness.skymp_ready
-    {
+        .any(|component| component.status != IntegrityStatus::Valid);
+    let production_not_ready = state.local_runtime.is_none() && {
+        let readiness =
+            evaluate_production_client_readiness(&installation, &manifest.assets, &stored.report);
+        !readiness.skse_ready || !readiness.skymp_ready
+    };
+    if invalid_component || production_not_ready {
         return Err(launch_not_allowed());
     }
 
     remove_legacy_handoff(&installation).map_err(|_| launch_failed())?;
-    let executable = resolve_skse_launch_target(&installation).map_err(|_| launch_failed())?;
-    Command::new(executable)
-        .current_dir(&installation)
-        .spawn()
-        .map_err(|_| launch_failed())?;
-    Ok(LaunchReceipt { launched: true })
+    launch_verified_skse(&installation, &DirectGameProcessLauncher).map_err(|_| launch_failed())?;
+    state.awaiting_game_link.store(true, Ordering::SeqCst);
+    Ok(LaunchReceipt {
+        launched: true,
+        awaiting_game_link: true,
+    })
 }
 
 #[tauri::command]
@@ -799,6 +1070,89 @@ fn send_progress(
     channel.send(event).map_err(|_| state_unavailable())
 }
 
+async fn load_manifest_payload(state: &LauncherState) -> Result<(Vec<u8>, Vec<u8>), CommandError> {
+    let Some(runtime) = state.local_runtime.as_ref() else {
+        return Ok((
+            include_bytes!("../../public/manifest-v2.json").to_vec(),
+            include_bytes!("../../public/manifest-v2.sig").to_vec(),
+        ));
+    };
+    let signature_url = runtime
+        .manifest_url
+        .join("manifest-v2.sig")
+        .map_err(|_| manifest_rejected())?;
+    let manifest = fetch_bounded(
+        &runtime.manifest_client,
+        runtime.manifest_url.clone(),
+        512 * 1024,
+    )
+    .await?;
+    let signature = fetch_bounded(&runtime.manifest_client, signature_url, 64).await?;
+    if signature.len() != 64 {
+        return Err(manifest_rejected());
+    }
+    Ok((manifest, signature))
+}
+
+fn evaluate_readiness(
+    state: &LauncherState,
+    installation_id: Uuid,
+    installation: &std::path::Path,
+    manifest: &VerifiedManifest,
+    report: &VerificationReport,
+) -> Result<ClientReadiness, CommandError> {
+    if state.local_runtime.is_some() {
+        let prerequisite = state
+            .prerequisites
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .get(&installation_id)
+            .cloned()
+            .ok_or_else(launch_not_allowed)?;
+        Ok(evaluate_client_readiness(
+            &manifest.assets,
+            report,
+            &prerequisite,
+        ))
+    } else {
+        Ok(evaluate_production_client_readiness(
+            installation,
+            &manifest.assets,
+            report,
+        ))
+    }
+}
+
+async fn fetch_bounded(
+    client: &reqwest::Client,
+    url: url::Url,
+    maximum: usize,
+) -> Result<Vec<u8>, CommandError> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send()
+        .await
+        .map_err(|_| manifest_rejected())?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > maximum as u64)
+    {
+        return Err(manifest_rejected());
+    }
+    let mut payload = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| manifest_rejected())?;
+        if payload.len().saturating_add(chunk.len()) > maximum {
+            return Err(manifest_rejected());
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    Ok(payload)
+}
+
 fn store_verification(
     state: &LauncherState,
     installation_id: Uuid,
@@ -810,6 +1164,12 @@ fn store_verification(
     let verification_id = Uuid::new_v4();
     let expires_at =
         created_at + chrono::Duration::from_std(lifetime).map_err(|_| state_unavailable())?;
+    if let Some(release_id) = manifest.as_ref().map(|value| value.release_id.clone()) {
+        *state
+            .current_release_id
+            .lock()
+            .map_err(|_| state_unavailable())? = Some(release_id);
+    }
     state
         .verifications
         .lock()
@@ -861,6 +1221,13 @@ fn repair_failed() -> CommandError {
     CommandError::safe(
         CommandErrorCode::RepairFailed,
         "The launcher could not safely repair the managed component.",
+    )
+}
+
+fn manifest_rejected() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::ManifestRejected,
+        "The signed launcher manifest was rejected.",
     )
 }
 

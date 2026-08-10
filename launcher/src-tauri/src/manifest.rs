@@ -51,6 +51,7 @@ pub struct TrustPolicy {
     pub public_key: VerifyingKey,
     pub allowed_download_hosts: BTreeSet<String>,
     pub allowed_download_ports: BTreeSet<u16>,
+    pub allow_loopback_http: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -231,7 +232,16 @@ pub fn verify_and_parse_manifest(
                 "A managed asset download URL is not approved.",
             )
         })?;
-        let approved = parsed.scheme() == "https"
+        let approved_scheme = parsed.scheme() == "https"
+            || (trust.allow_loopback_http
+                && parsed.scheme() == "http"
+                && parsed.host_str().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                }));
+        let approved = approved_scheme
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.host_str().is_some_and(|host| {

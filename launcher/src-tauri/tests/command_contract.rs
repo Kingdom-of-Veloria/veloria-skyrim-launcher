@@ -139,3 +139,14 @@ fn repair_request_shape_contains_no_frontend_url_or_destination() {
     assert!(request.get("destination").is_none());
     assert!(request.get("relativePath").is_none());
 }
+
+#[test]
+fn local_commands_accept_only_opaque_installation_identity_and_no_endpoint_or_executable() {
+    let source = include_str!("../src/commands.rs");
+    assert!(source.contains("fn inspect_prerequisites("));
+    assert!(source.contains("fn check_local_stack("));
+    assert!(source.contains("fn get_launch_gate("));
+    assert!(!source.contains("cmd.exe"));
+    assert!(!source.contains("powershell.exe"));
+    assert!(!source.contains("auth-data-no-load.js\", b"));
+}

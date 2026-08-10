@@ -16,10 +16,17 @@ pub mod verifier;
 pub const APP_IDENTIFIER: &str = "com.kingdomsofveloria.launcher";
 
 pub fn run() {
+    #[cfg(feature = "local-staff-test")]
+    let launcher_state = commands::LauncherState::local(
+        local_profile::LocalTestProfile::embedded(chrono::Utc::now())
+            .expect("the embedded Local Staff Test profile must be valid"),
+    )
+    .expect("the Local Staff Test services must be constructible");
+    #[cfg(not(feature = "local-staff-test"))]
+    let launcher_state = commands::LauncherState::new(commands::development_trust_policy());
+
     tauri::Builder::default()
-        .manage(commands::LauncherState::new(
-            commands::development_trust_policy(),
-        ))
+        .manage(launcher_state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -30,6 +37,9 @@ pub fn run() {
             commands::get_account_readiness,
             commands::approve_game_link,
             commands::select_game_directory,
+            commands::inspect_prerequisites,
+            commands::check_local_stack,
+            commands::get_launch_gate,
             commands::verify_installation,
             commands::repair_installation,
             commands::launch_game,

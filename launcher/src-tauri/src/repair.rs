@@ -15,6 +15,7 @@ use crate::paths::resolve_managed_path;
 pub struct DownloadPolicy {
     pub allowed_hosts: BTreeSet<String>,
     pub allowed_ports: BTreeSet<u16>,
+    pub allow_loopback_http: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +80,16 @@ impl Drop for TemporaryFile {
 
 pub fn validate_download_url(url: &str, policy: &DownloadPolicy) -> Result<Url, RepairError> {
     let parsed = Url::parse(url).map_err(|_| unapproved_url())?;
-    let approved = parsed.scheme() == "https"
+    let approved_scheme = parsed.scheme() == "https"
+        || (policy.allow_loopback_http
+            && parsed.scheme() == "http"
+            && parsed.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }));
+    let approved = approved_scheme
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed

@@ -17,6 +17,7 @@ fn policy() -> DownloadPolicy {
     DownloadPolicy {
         allowed_hosts: BTreeSet::from(["cdn.kingdomsofveloria.com".to_owned()]),
         allowed_ports: BTreeSet::from([443]),
+        allow_loopback_http: false,
     }
 }
 
@@ -61,6 +62,26 @@ fn enforces_the_https_download_allow_list() {
     ] {
         assert!(validate_download_url(url, &policy()).is_err(), "{url}");
     }
+}
+
+#[test]
+fn loopback_http_repairs_require_an_explicit_local_policy() {
+    let mut local = policy();
+    local.allowed_hosts = BTreeSet::from(["127.0.0.1".to_owned()]);
+    local.allowed_ports = BTreeSet::from([33081]);
+    assert!(
+        validate_download_url("http://127.0.0.1:33081/files/Data/Veloria/core.bin", &local)
+            .is_err()
+    );
+    local.allow_loopback_http = true;
+    assert!(
+        validate_download_url("http://127.0.0.1:33081/files/Data/Veloria/core.bin", &local).is_ok()
+    );
+    assert!(validate_download_url(
+        "http://downloads.evil.example:33081/files/Data/Veloria/core.bin",
+        &local
+    )
+    .is_err());
 }
 
 #[tokio::test]

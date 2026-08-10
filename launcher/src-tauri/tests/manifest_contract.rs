@@ -59,6 +59,7 @@ fn trust_for(signing_key: &SigningKey) -> TrustPolicy {
         public_key: signing_key.verifying_key(),
         allowed_download_hosts: BTreeSet::from(["cdn.kingdomsofveloria.com".to_owned()]),
         allowed_download_ports: BTreeSet::from([443]),
+        allow_loopback_http: false,
     }
 }
 
@@ -286,6 +287,36 @@ fn rejects_an_unapproved_asset_download_hostname() {
     .unwrap_err();
 
     assert_eq!(error.code(), ErrorCode::ManifestDownloadUrlUnapproved);
+}
+
+#[test]
+fn loopback_http_assets_require_the_explicit_local_trust_capsule() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let payload = VALID_MANIFEST.replace(
+        "https://cdn.kingdomsofveloria.com/samples/sample-core.txt",
+        "http://127.0.0.1:33081/files/Data/Veloria/sample-core.txt",
+    );
+    let signature = signing_key.sign(payload.as_bytes()).to_bytes();
+    let mut trust = trust_for(&signing_key);
+    assert_eq!(
+        verify_and_parse_manifest(payload.as_bytes(), &signature, &trust, fixed_now())
+            .unwrap_err()
+            .code(),
+        ErrorCode::ManifestDownloadUrlUnapproved
+    );
+    trust.allowed_download_hosts = BTreeSet::from(["127.0.0.1".to_owned()]);
+    trust.allowed_download_ports = BTreeSet::from([33081]);
+    trust.allow_loopback_http = true;
+    verify_and_parse_manifest(payload.as_bytes(), &signature, &trust, fixed_now()).unwrap();
+
+    let remote = payload.replace("127.0.0.1", "downloads.evil.example");
+    let remote_signature = signing_key.sign(remote.as_bytes()).to_bytes();
+    assert_eq!(
+        verify_and_parse_manifest(remote.as_bytes(), &remote_signature, &trust, fixed_now())
+            .unwrap_err()
+            .code(),
+        ErrorCode::ManifestDownloadUrlUnapproved
+    );
 }
 
 #[test]
