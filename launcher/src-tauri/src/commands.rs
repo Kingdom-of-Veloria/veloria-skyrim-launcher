@@ -24,6 +24,7 @@ use crate::launch::{
 use crate::local_profile::LocalTestProfile;
 use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
+use crate::package_install::{bundle_for_component, install_package_from_stream};
 use crate::prerequisites::{
     inspect_prerequisites as inspect_direct_prerequisites, inspect_prerequisites_incremental,
     PrerequisiteInput, PrerequisiteSummary, VersionMetadataReader, WindowsVersionMetadataReader,
@@ -57,6 +58,7 @@ pub enum CommandErrorCode {
     LaunchNotAllowed,
     LaunchFailed,
     OfficialInstallUnavailable,
+    PrerequisiteInstallFailed,
 }
 
 #[derive(Debug, thiserror::Error, Serialize)]
@@ -89,6 +91,7 @@ pub struct SelectedInstallation {
 pub enum OperationKind {
     Verify,
     Repair,
+    InstallPrerequisite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1071,6 +1074,82 @@ pub async fn repair_installation(
 }
 
 #[tauri::command]
+pub async fn install_signed_prerequisite(
+    installation_id: String,
+    component_id: String,
+    progress: Channel<ProgressEvent>,
+    state: State<'_, LauncherState>,
+) -> Result<PrerequisiteSummary, CommandError> {
+    let installation_id = parse_id(&installation_id)?;
+    if component_id != "skymp-client" {
+        return Err(prerequisite_install_failed());
+    }
+    let lease = state.begin_operation(OperationKind::InstallPrerequisite)?;
+    let sequencer = ProgressSequencer::new();
+    send_progress(&progress, sequencer.next(ProgressStage::Preparing, 0, 1))?;
+
+    let result = async {
+        let installation = state.installation_path(installation_id)?;
+        let (manifest_bytes, signature_bytes) = load_manifest_payload(&state).await?;
+        let manifest =
+            verify_and_parse_manifest(&manifest_bytes, &signature_bytes, &state.trust, Utc::now())
+                .map_err(|_| manifest_rejected())?;
+        let bundle = bundle_for_component(&manifest.prerequisite_bundles, &component_id)
+            .map_err(|_| prerequisite_install_failed())?;
+        let policy = DownloadPolicy {
+            allowed_hosts: state.trust.allowed_download_hosts.clone(),
+            allowed_ports: state.trust.allowed_download_ports.clone(),
+            allow_loopback_http: state.trust.allow_loopback_http,
+        };
+        let client = build_download_client(&policy).map_err(|_| prerequisite_install_failed())?;
+        let url = crate::repair::validate_download_url(&bundle.download_url, &policy)
+            .map_err(|_| prerequisite_install_failed())?;
+        send_progress(
+            &progress,
+            sequencer.next(ProgressStage::Downloading, 0, bundle.archive_size),
+        )?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| prerequisite_install_failed())?;
+        if !response.status().is_success() {
+            return Err(prerequisite_install_failed());
+        }
+        let stream = response.bytes_stream().map(|chunk| {
+            chunk
+                .map(|bytes| bytes.to_vec())
+                .map_err(std::io::Error::other)
+        });
+        install_package_from_stream(&installation, bundle, stream)
+            .await
+            .map_err(|_| prerequisite_install_failed())?;
+        send_progress(
+            &progress,
+            sequencer.next(
+                ProgressStage::Promoting,
+                bundle.archive_size,
+                bundle.archive_size,
+            ),
+        )?;
+        inspect_and_store_prerequisites(&state, installation_id)
+    }
+    .await;
+
+    match result {
+        Ok(summary) => {
+            send_progress(&progress, sequencer.next(ProgressStage::Complete, 1, 1))?;
+            drop(lease);
+            Ok(summary)
+        }
+        Err(error) => {
+            let _ = send_progress(&progress, sequencer.next(ProgressStage::Failed, 1, 1));
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
 pub async fn launch_game(
     session_id: String,
     installation_id: String,
@@ -1323,6 +1402,13 @@ fn repair_failed() -> CommandError {
     CommandError::safe(
         CommandErrorCode::RepairFailed,
         "The launcher could not safely repair the managed component.",
+    )
+}
+
+fn prerequisite_install_failed() -> CommandError {
+    CommandError::safe(
+        CommandErrorCode::PrerequisiteInstallFailed,
+        "The signed prerequisite package could not be installed safely.",
     )
 }
 

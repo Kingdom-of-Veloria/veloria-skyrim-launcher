@@ -6,6 +6,7 @@ pub mod launch;
 pub mod local_profile;
 pub mod local_stack;
 pub mod manifest;
+pub mod package_install;
 pub mod paths;
 pub mod prerequisite_actions;
 pub mod prerequisites;
@@ -55,6 +56,7 @@ pub fn run() {
             commands::get_launch_gate,
             commands::verify_installation,
             commands::repair_installation,
+            commands::install_signed_prerequisite,
             commands::launch_game,
             commands::get_operation_status,
         ])

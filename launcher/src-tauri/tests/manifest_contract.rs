@@ -63,6 +63,38 @@ fn trust_for(signing_key: &SigningKey) -> TrustPolicy {
     }
 }
 
+fn manifest_with_prerequisite_bundle() -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(VALID_MANIFEST).unwrap();
+    value["prerequisite_bundles"] = serde_json::json!([{
+        "component_id": "skymp-client",
+        "version": "d85f18d",
+        "download_url": "https://cdn.kingdomsofveloria.com/prerequisites/skymp-client.zip",
+        "redistribution": "gpl-3.0",
+        "source_revision": "d85f18d808f877401c4e20484d2c2f6f73cf9caa",
+        "source_url": "https://github.com/skyrim-multiplayer/skymp",
+        "archive_sha256": "11".repeat(32),
+        "archive_size": 1024,
+        "files": [
+            {"path": "Data/Platform/Plugins/skymp5-client.js", "size": 10, "sha256": "22".repeat(32)},
+            {"path": "Data/Platform/Plugins/skymp5-client-settings.txt", "size": 11, "sha256": "33".repeat(32)},
+            {"path": "Data/Veloria/Licenses/SkyMP.txt", "size": 12, "sha256": "44".repeat(32)}
+        ]
+    }]);
+    value
+}
+
+fn verify_value(
+    value: &serde_json::Value,
+    signing_key: &SigningKey,
+) -> Result<
+    veloria_launcher_lib::manifest::VerifiedManifest,
+    veloria_launcher_lib::manifest::LauncherError,
+> {
+    let bytes = serde_json::to_vec(value).unwrap();
+    let signature = signing_key.sign(&bytes).to_bytes();
+    verify_and_parse_manifest(&bytes, &signature, &trust_for(signing_key), fixed_now())
+}
+
 #[test]
 fn accepts_a_valid_signed_manifest_v2_payload() {
     let signing_key = SigningKey::generate(&mut OsRng);
@@ -80,6 +112,55 @@ fn accepts_a_valid_signed_manifest_v2_payload() {
     assert_eq!(manifest.mod_profile_id, "veloria-staff-alpha-base-v1");
     assert_eq!(manifest.assets.len(), 1);
     assert_eq!(manifest.assets[0].id, "veloria.sample-core");
+}
+
+#[test]
+fn accepts_only_the_closed_signed_skymp_prerequisite_bundle_contract() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    let manifest = verify_value(&manifest_with_prerequisite_bundle(), &signing_key).unwrap();
+
+    assert_eq!(manifest.prerequisite_bundles.len(), 1);
+    assert_eq!(
+        manifest.prerequisite_bundles[0].component_id,
+        "skymp-client"
+    );
+    assert_eq!(manifest.prerequisite_bundles[0].files.len(), 3);
+}
+
+#[test]
+fn rejects_prerequisite_bundles_with_unapproved_source_license_revision_or_inventory() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    for mutation in [
+        "component",
+        "license",
+        "source",
+        "revision",
+        "inventory",
+        "digest",
+        "total_size",
+    ] {
+        let mut value = manifest_with_prerequisite_bundle();
+        let bundle = &mut value["prerequisite_bundles"][0];
+        match mutation {
+            "component" => bundle["component_id"] = serde_json::json!("foreign-client"),
+            "license" => bundle["redistribution"] = serde_json::json!("unknown"),
+            "source" => bundle["source_url"] = serde_json::json!("https://evil.example/skymp"),
+            "revision" => bundle["source_revision"] = serde_json::json!("main"),
+            "inventory" => {
+                bundle["files"].as_array_mut().unwrap().pop();
+            }
+            "digest" => bundle["archive_sha256"] = serde_json::json!("not-a-digest"),
+            "total_size" => {
+                bundle["files"][0]["size"] = serde_json::json!(64_u64 * 1024 * 1024);
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            verify_value(&value, &signing_key).unwrap_err().code(),
+            ErrorCode::ManifestPrerequisiteBundleInvalid,
+            "{mutation}"
+        );
+    }
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub enum ErrorCode {
     ManifestPathUnsafe,
     ManifestPathCollision,
     ManifestIgnoredPathOverlap,
+    ManifestPrerequisiteBundleInvalid,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +71,8 @@ pub struct VerifiedManifest {
     pub signing_key_id: String,
     pub policy_defaults: BTreeMap<String, PolicyDefaults>,
     pub assets: Vec<ManagedAsset>,
+    #[serde(default)]
+    pub prerequisite_bundles: Vec<PrerequisiteBundle>,
     pub compatibility_rules: Vec<CompatibilityRule>,
     pub ignored_patterns: Vec<String>,
 }
@@ -124,6 +127,28 @@ pub struct ManagedAsset {
     pub size: u64,
     #[serde(default)]
     pub restart_required: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrerequisiteBundle {
+    pub component_id: String,
+    pub version: String,
+    pub download_url: String,
+    pub redistribution: String,
+    pub source_revision: String,
+    pub source_url: String,
+    pub archive_sha256: String,
+    pub archive_size: u64,
+    pub files: Vec<PrerequisiteBundleFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrerequisiteBundleFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -260,6 +285,8 @@ pub fn verify_and_parse_manifest(
         }
     }
 
+    validate_prerequisite_bundles(&manifest, trust)?;
+
     validate_no_case_collisions(manifest.assets.iter().map(|asset| asset.path.as_str())).map_err(
         |_| {
             LauncherError::safe(
@@ -311,4 +338,116 @@ pub fn verify_and_parse_manifest(
     }
 
     Ok(manifest)
+}
+
+fn validate_prerequisite_bundles(
+    manifest: &VerifiedManifest,
+    trust: &TrustPolicy,
+) -> Result<(), LauncherError> {
+    const PINNED_REVISION: &str = "d85f18d808f877401c4e20484d2c2f6f73cf9caa";
+    const SOURCE_URL: &str = "https://github.com/skyrim-multiplayer/skymp";
+    const MAX_ARCHIVE_SIZE: u64 = 64 * 1024 * 1024;
+    const REQUIRED_PATHS: [&str; 3] = [
+        "Data/Platform/Plugins/skymp5-client.js",
+        "Data/Platform/Plugins/skymp5-client-settings.txt",
+        "Data/Veloria/Licenses/SkyMP.txt",
+    ];
+
+    if manifest.prerequisite_bundles.len() > 1 {
+        return Err(invalid_prerequisite_bundle());
+    }
+    for bundle in &manifest.prerequisite_bundles {
+        if bundle.component_id != "skymp-client"
+            || bundle.redistribution != "gpl-3.0"
+            || bundle.source_revision != PINNED_REVISION
+            || bundle.source_url != SOURCE_URL
+            || bundle.version.is_empty()
+            || bundle.version.len() > 64
+            || !bundle
+                .version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+            || bundle.archive_size == 0
+            || bundle.archive_size > MAX_ARCHIVE_SIZE
+            || !is_sha256(&bundle.archive_sha256)
+            || bundle.files.len() != REQUIRED_PATHS.len()
+        {
+            return Err(invalid_prerequisite_bundle());
+        }
+
+        validate_approved_url(&bundle.download_url, trust)?;
+        validate_no_case_collisions(bundle.files.iter().map(|file| file.path.as_str()))
+            .map_err(|_| invalid_prerequisite_bundle())?;
+        let actual_paths: BTreeSet<&str> =
+            bundle.files.iter().map(|file| file.path.as_str()).collect();
+        if actual_paths != BTreeSet::from(REQUIRED_PATHS) {
+            return Err(invalid_prerequisite_bundle());
+        }
+        let mut total_output_size = 0_u64;
+        for file in &bundle.files {
+            validate_manifest_path(&file.path).map_err(|_| invalid_prerequisite_bundle())?;
+            if file.size == 0 || file.size > MAX_ARCHIVE_SIZE || !is_sha256(&file.sha256) {
+                return Err(invalid_prerequisite_bundle());
+            }
+            total_output_size = total_output_size
+                .checked_add(file.size)
+                .ok_or_else(invalid_prerequisite_bundle)?;
+        }
+        if total_output_size > MAX_ARCHIVE_SIZE {
+            return Err(invalid_prerequisite_bundle());
+        }
+    }
+    Ok(())
+}
+
+fn validate_approved_url(url: &str, trust: &TrustPolicy) -> Result<(), LauncherError> {
+    let parsed = url::Url::parse(url).map_err(|_| unapproved_download_url())?;
+    let approved_scheme = parsed.scheme() == "https"
+        || (trust.allow_loopback_http
+            && parsed.scheme() == "http"
+            && parsed.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }));
+    let approved = approved_scheme
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some_and(|host| {
+            trust
+                .allowed_download_hosts
+                .contains(&host.to_ascii_lowercase())
+        })
+        && parsed
+            .port_or_known_default()
+            .is_some_and(|port| trust.allowed_download_ports.contains(&port));
+    if approved {
+        Ok(())
+    } else {
+        Err(unapproved_download_url())
+    }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn invalid_prerequisite_bundle() -> LauncherError {
+    LauncherError::safe(
+        ErrorCode::ManifestPrerequisiteBundleInvalid,
+        "The signed prerequisite package is invalid.",
+    )
+}
+
+fn unapproved_download_url() -> LauncherError {
+    LauncherError::safe(
+        ErrorCode::ManifestDownloadUrlUnapproved,
+        "A managed asset download URL is not approved.",
+    )
 }

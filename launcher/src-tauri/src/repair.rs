@@ -261,7 +261,7 @@ fn file_operation_failed() -> RepairError {
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), RepairError> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), RepairError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, FALSE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -307,6 +307,6 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), RepairError> 
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), RepairError> {
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), RepairError> {
     fs::rename(source, destination).map_err(|_| file_operation_failed())
 }
