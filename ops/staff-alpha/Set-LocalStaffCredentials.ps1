@@ -34,14 +34,14 @@ $start.RedirectStandardError = $true
 $start.CreateNoWindow = $true
 $start.EnvironmentVariables['DATABASE_URL'] = $databaseUrl
 $start.EnvironmentVariables['NODE_ENV'] = 'test'
-$aliceSecure = Read-Host -AsSecureString -Prompt 'Password for Staff Alice'
-$bobSecure = Read-Host -AsSecureString -Prompt 'Password for Staff Bob'
+$aliceSecure = Read-Host -AsSecureString -Prompt 'Password for StaffAlice'
+$bobSecure = Read-Host -AsSecureString -Prompt 'Password for StaffBob'
 $process = $null
 try {
     $process = [System.Diagnostics.Process]::Start($start)
     foreach ($credential in @(
-        @{ CharacterName = 'Staff Alice'; Secure = $aliceSecure },
-        @{ CharacterName = 'Staff Bob'; Secure = $bobSecure }
+        @{ CharacterName = 'StaffAlice'; Secure = $aliceSecure },
+        @{ CharacterName = 'StaffBob'; Secure = $bobSecure }
     )) {
         $secure = $credential.Secure
         $bstr = [IntPtr]::Zero

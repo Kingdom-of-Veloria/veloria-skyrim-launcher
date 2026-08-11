@@ -28,13 +28,16 @@ INSERT INTO accounts (
   password_hash, terms_version, terms_accepted_at, email_verified_at, state, game_ready,
   whitelist_state, version, auth_version, created_at, updated_at
 ) VALUES
-  (@alice_id, 'alice@staff.invalid', _binary'alice@staff.invalid', 'Staff Alice', _binary'staff alice',
+  (@alice_id, 'alice@staff.invalid', _binary'alice@staff.invalid', 'StaffAlice', _binary'staffalice',
    'local-rehearsal-no-login', 'staff-alpha-v1', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 'active', 1,
    'approved', 1, 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
-  (@bob_id, 'bob@staff.invalid', _binary'bob@staff.invalid', 'Staff Bob', _binary'staff bob',
+  (@bob_id, 'bob@staff.invalid', _binary'bob@staff.invalid', 'StaffBob', _binary'staffbob',
    'local-rehearsal-no-login', 'staff-alpha-v1', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), 'active', 1,
    'approved', 1, 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
-ON DUPLICATE KEY UPDATE updated_at = VALUES(updated_at);
+ON DUPLICATE KEY UPDATE
+  character_name_display = VALUES(character_name_display),
+  character_name_normalized = VALUES(character_name_normalized),
+  updated_at = VALUES(updated_at);
 
 INSERT INTO character_wallets (character_id, balance_minor, version, created_at, updated_at) VALUES
   (@alice_id, 500, 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),

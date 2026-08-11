@@ -64,7 +64,7 @@ describe("local staff credential provisioning", () => {
   async function resetSentinels() {
     await pool.execute(
       `UPDATE accounts SET password_hash = ?, auth_version = 1
-       WHERE character_name_display IN ('Staff Alice', 'Staff Bob')`,
+       WHERE character_name_display IN ('StaffAlice', 'StaffBob')`,
       [sentinel],
     );
   }
@@ -73,13 +73,13 @@ describe("local staff credential provisioning", () => {
     await resetSentinels();
 
     const result = await provisionLocalStaff(pool, [
-      { characterName: "Staff Alice", password: alicePassword },
-      { characterName: "Staff Bob", password: bobPassword },
+      { characterName: "StaffAlice", password: alicePassword },
+      { characterName: "StaffBob", password: bobPassword },
     ]);
 
     expect(result).toEqual([
-      { characterName: "Staff Alice", updated: true },
-      { characterName: "Staff Bob", updated: true },
+      { characterName: "StaffAlice", updated: true },
+      { characterName: "StaffBob", updated: true },
     ]);
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT character_name_display, password_hash, auth_version
@@ -95,25 +95,31 @@ describe("local staff credential provisioning", () => {
       passwordService: createPasswordService(),
       random: { bytes: (length) => randomBytes(length) },
     });
-    await expect(authenticate("Staff Alice", alicePassword)).resolves.toMatchObject({
-      account: { characterName: "Staff Alice" },
+    await expect(authenticate("StaffAlice", alicePassword)).resolves.toMatchObject({
+      account: { characterName: "StaffAlice" },
       authVersion: 2n,
     });
-    await expect(authenticate("Staff Bob", bobPassword)).resolves.toMatchObject({
-      account: { characterName: "Staff Bob" },
+    await expect(authenticate("StaffBob", bobPassword)).resolves.toMatchObject({
+      account: { characterName: "StaffBob" },
       authVersion: 2n,
+    });
+    await expect(authenticate("Staff Alice", alicePassword)).rejects.toMatchObject({
+      code: "authentication_failed",
+    });
+    await expect(authenticate("Staff Bob", bobPassword)).rejects.toMatchObject({
+      code: "authentication_failed",
     });
   });
 
   it("rejects a missing sentinel without changing either account", async () => {
     await resetSentinels();
     await pool.execute(
-      "UPDATE accounts SET password_hash = 'already-active' WHERE character_name_display = 'Staff Bob'",
+      "UPDATE accounts SET password_hash = 'already-active' WHERE character_name_display = 'StaffBob'",
     );
 
     await expect(provisionLocalStaff(pool, [
-      { characterName: "Staff Alice", password: alicePassword },
-      { characterName: "Staff Bob", password: bobPassword },
+      { characterName: "StaffAlice", password: alicePassword },
+      { characterName: "StaffBob", password: bobPassword },
     ])).rejects.toThrow("local_staff_sentinel_required");
 
     const [rows] = await pool.query<RowDataPacket[]>(
@@ -125,17 +131,17 @@ describe("local staff credential provisioning", () => {
   it("validates the exact bounded input before acquiring a connection", async () => {
     const noDatabase = { getConnection: () => { throw new Error("database_was_touched"); } } as unknown as Pool;
     await expect(provisionLocalStaff(noDatabase, [
-      { characterName: "Staff Alice", password: "weak" },
-      { characterName: "Staff Bob", password: bobPassword },
+      { characterName: "StaffAlice", password: "weak" },
+      { characterName: "StaffBob", password: bobPassword },
     ])).rejects.toThrow("password_invalid");
     await expect(provisionLocalStaff(noDatabase, [
-      { characterName: "Staff Alice", password: alicePassword },
-      { characterName: "Staff Bob", password: alicePassword },
+      { characterName: "StaffAlice", password: alicePassword },
+      { characterName: "StaffBob", password: alicePassword },
     ])).rejects.toThrow("local_staff_passwords_must_differ");
     await expect(provisionLocalStaff(noDatabase, [
-      { characterName: "Staff Alice", password: alicePassword },
-      { characterName: "Staff Bob", password: bobPassword },
-      { characterName: "Staff Alice", password: "Third valid synthetic password!" },
+      { characterName: "StaffAlice", password: alicePassword },
+      { characterName: "StaffBob", password: bobPassword },
+      { characterName: "StaffAlice", password: "Third valid synthetic password!" },
     ])).rejects.toThrow("local_staff_input_invalid");
   });
 
@@ -148,8 +154,8 @@ describe("local staff credential provisioning", () => {
     )).toThrow("local_staff_database_invalid");
 
     await expect(provisionLocalStaff(database.pool, [
-      { characterName: "Staff Alice", password: alicePassword },
-      { characterName: "Staff Bob", password: bobPassword },
+      { characterName: "StaffAlice", password: alicePassword },
+      { characterName: "StaffBob", password: bobPassword },
     ])).rejects.toThrow("local_staff_database_invalid");
   });
 
@@ -160,15 +166,15 @@ describe("local staff credential provisioning", () => {
       CREATE TRIGGER fail_staff_bob_update BEFORE UPDATE ON accounts
       FOR EACH ROW
       BEGIN
-        IF OLD.character_name_display = 'Staff Bob' THEN
+        IF OLD.character_name_display = 'StaffBob' THEN
           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected_staff_bob_failure';
         END IF;
       END
     `);
     try {
       await expect(provisionLocalStaff(pool, [
-        { characterName: "Staff Alice", password: alicePassword },
-        { characterName: "Staff Bob", password: bobPassword },
+        { characterName: "StaffAlice", password: alicePassword },
+        { characterName: "StaffBob", password: bobPassword },
       ])).rejects.toThrow();
       const [rows] = await pool.query<RowDataPacket[]>(
         "SELECT password_hash, auth_version FROM accounts ORDER BY character_name_display",

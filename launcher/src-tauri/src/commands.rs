@@ -51,6 +51,7 @@ pub enum CommandErrorCode {
     VerificationFailed,
     RepairFailed,
     AuthenticationFailed,
+    AuthenticationUnavailable,
     SessionUnknown,
     SessionExpired,
     SecureStorageUnavailable,
@@ -1462,18 +1463,43 @@ fn secure_storage_unavailable() -> CommandError {
 }
 
 fn map_auth_error(error: crate::auth::AuthError) -> CommandError {
-    match error.code() {
+    map_auth_error_code(error.code())
+}
+
+fn map_auth_error_code(code: AuthErrorCode) -> CommandError {
+    match code {
         AuthErrorCode::Forbidden => CommandError::safe(
             CommandErrorCode::AuthenticationFailed,
             "This account cannot enter the realm yet.",
         ),
         AuthErrorCode::Unauthorized => authentication_failed(),
+        AuthErrorCode::ServiceUnavailable => CommandError::safe(
+            CommandErrorCode::AuthenticationUnavailable,
+            "Local account database is offline. Start the local server stack and try again.",
+        ),
         AuthErrorCode::InvalidOrigin
         | AuthErrorCode::InvalidResponse
         | AuthErrorCode::RequestFailed => CommandError::safe(
             CommandErrorCode::AuthenticationFailed,
             "The account service could not complete sign-in.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod authentication_error_tests {
+    use super::{map_auth_error_code, CommandErrorCode};
+    use crate::auth::AuthErrorCode;
+
+    #[test]
+    fn local_database_unavailability_has_a_distinct_safe_message() {
+        let error = map_auth_error_code(AuthErrorCode::ServiceUnavailable);
+
+        assert_eq!(error.code, CommandErrorCode::AuthenticationUnavailable);
+        assert_eq!(
+            error.message,
+            "Local account database is offline. Start the local server stack and try again."
+        );
     }
 }
 

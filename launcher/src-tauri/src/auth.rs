@@ -63,6 +63,7 @@ pub enum AuthErrorCode {
     InvalidOrigin,
     InvalidResponse,
     RequestFailed,
+    ServiceUnavailable,
     Unauthorized,
     Forbidden,
 }
@@ -202,6 +203,9 @@ impl AuthClient {
         }
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(AuthError::new(AuthErrorCode::Forbidden));
+        }
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(AuthError::new(AuthErrorCode::ServiceUnavailable));
         }
         if !response.status().is_success() {
             return Err(AuthError::new(AuthErrorCode::RequestFailed));

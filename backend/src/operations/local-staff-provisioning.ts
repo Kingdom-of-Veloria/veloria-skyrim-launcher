@@ -2,10 +2,10 @@ import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { hashPassword, validatePassword } from "../security/passwords.js";
 
 const sentinelHash = "local-rehearsal-no-login";
-const requiredNames = ["Staff Alice", "Staff Bob"] as const;
+const requiredNames = ["StaffAlice", "StaffBob"] as const;
 
 export interface LocalStaffCredential {
-  readonly characterName: "Staff Alice" | "Staff Bob";
+  readonly characterName: "StaffAlice" | "StaffBob";
   readonly password: string;
 }
 

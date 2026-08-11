@@ -52,7 +52,7 @@ Activate only those two local identities from an interactive console after the s
 .\ops\staff-alpha\Set-LocalStaffCredentials.ps1 -NodePath (Get-Command node).Source
 ```
 
-The wrapper prompts twice without echo, sends the two records only through anonymous child stdin, and stores only Argon2id hashes in `veloria_staff_alpha`. It accepts no password argument and writes no password or hash to evidence.
+The wrapper prompts without echo for the exact local identities `StaffAlice` and `StaffBob`, sends the two records only through anonymous child stdin, and stores only Argon2id hashes in `veloria_staff_alpha`. It accepts no password argument and writes no password or hash to evidence.
 
 The wrapper uses `Read-Host -AsSecureString`; do not substitute plaintext command arguments.
 
@@ -92,11 +92,10 @@ Install the unsigned launcher on the staff PC. In the launcher:
 3. Use **Install Prerequisites**. The launcher processes missing components in dependency order. SKSE, Address Library, SSE Engine Fixes, Skyrim Platform, and Open Cities open only their reviewed official pages and remain manual installations.
 4. For SkyMP, **Install Prerequisites** downloads only the signed SkyMP client package from the loopback artifact server. SkyMP is distributed under GPL-3.0 from the pinned source revision disclosed in the launcher notice. No Nexus archive is bundled or downloaded by Veloria.
 5. After each manual installation, use **Scan Installed Files**. Scanning works while the backend is offline and never repairs or replaces a file.
-6. Use **Verify Veloria Files** only after the loopback artifact server is running. Verify is read-only and never invokes repair.
-7. Use **Repair Veloria Files** only for signed Veloria-owned files. It never changes Skyrim, SKSE, Open Cities, or another Nexus-managed file.
-8. If an operation shows **FAILED — RETRY**, correct the reported prerequisite or restart the loopback artifact server, then retry. A failed download or promotion preserves existing files and the prior completed scan remains visible.
-9. Sign in with a synthetic staff account and select **PLAY LOCAL TEST** only when all fresh gates pass.
-10. After Skyrim starts, enter the displayed code in **Approve Game Link**. The code is cleared before the network request and is never persisted.
+6. Use **Install / Verify Veloria Files** only after the loopback artifact server is running. Existing valid files are verified in place; missing or invalid signed Veloria-owned files are repaired automatically. It never changes Skyrim, SKSE, Open Cities, or another Nexus-managed file.
+7. If an operation shows **FAILED — RETRY**, correct the reported prerequisite or restart the loopback artifact server, then retry. A failed download or promotion preserves existing files and the prior completed scan remains visible.
+8. Sign in as `StaffAlice` or `StaffBob` and select **PLAY LOCAL TEST** only when all fresh gates pass. If the launcher reports that the local account database is offline, start the local server stack before retrying.
+9. After Skyrim starts, enter the displayed code in **Approve Game Link**. The code is cleared before the network request and is never persisted.
 
 Stop immediately if a remote URL appears, the profile is expired, the wallpaper or manifest hash differs, a private key remains, a third-party file changes, or Play unlocks with a failed gate.
 

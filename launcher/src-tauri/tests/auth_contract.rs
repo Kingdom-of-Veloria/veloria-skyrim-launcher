@@ -81,6 +81,37 @@ async fn local_auth_client_uses_only_the_fixed_login_route() {
     assert!(request.starts_with("POST /auth/launcher/login HTTP/1.1"));
 }
 
+#[tokio::test]
+async fn local_auth_client_classifies_database_unavailability() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = stream.read(&mut request).unwrap();
+        let body = r#"{"error":"authentication_unavailable"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body,
+        )
+        .unwrap();
+    });
+    let client =
+        AuthClient::for_validated_origin(Url::parse(&format!("http://{address}/")).unwrap())
+            .unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 8, 11, 12, 0, 0).unwrap();
+
+    let error = client
+        .login("StaffAlice", "not-logged", now)
+        .await
+        .unwrap_err();
+
+    server.join().unwrap();
+    assert_eq!(error.code(), AuthErrorCode::ServiceUnavailable);
+}
+
 #[test]
 fn login_response_enforces_the_thirty_day_refresh_limit_and_redacts_tokens() {
     let now = Utc.with_ymd_and_hms(2026, 8, 3, 12, 0, 0).unwrap();
