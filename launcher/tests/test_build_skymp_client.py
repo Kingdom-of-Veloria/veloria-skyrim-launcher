@@ -33,7 +33,11 @@ class FakeRunner:
             source = Path(argv[-1])
             source.mkdir(parents=True)
             if self.include_license:
-                (source / "LICENSE").write_text("GNU GENERAL PUBLIC LICENSE Version 3", encoding="utf-8")
+                client = source / "skymp5-client"
+                client.mkdir()
+                (client / "LICENSE").write_text(
+                    "GNU GENERAL PUBLIC LICENSE Version 3", encoding="utf-8"
+                )
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[-3:] == ["remote", "get-url", "origin"]:
             return subprocess.CompletedProcess(argv, 0, self.remote + "\n", "")
@@ -93,6 +97,36 @@ def test_build_is_pinned_clean_deterministic_and_contains_only_approved_files(tm
     )
     assert archive.read_bytes() == (second_output / "skymp-client.zip").read_bytes()
     assert runner.calls[0][:4] == ("git", "clone", "--recurse-submodules", SOURCE_URL)
+    assert any(call[:4] == ("cmake", "--build", ".", "--config") for call in runner.calls)
+
+
+def test_build_can_reuse_an_explicit_validated_source_cache(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    source = tmp_path / "source-cache"
+    client = source / "skymp5-client"
+    client.mkdir(parents=True)
+    (client / "LICENSE").write_text(
+        "GNU GENERAL PUBLIC LICENSE Version 3", encoding="utf-8"
+    )
+    (source / "build").mkdir()
+    notice = tmp_path / "SkyMP.md"
+    notice.write_text(
+        f"SkyMP GPL-3.0 corresponding source {PINNED_REVISION} "
+        "https://github.com/skyrim-multiplayer/skymp",
+        encoding="utf-8",
+    )
+
+    result = build_skymp_client_package(
+        skyrim_root=tmp_path / "Skyrim",
+        output_directory=tmp_path / "package",
+        notice_path=notice,
+        source_date_epoch=1_723_168_800,
+        source_cache=source,
+        runner=runner,
+    )
+
+    assert result["sourceRevision"] == PINNED_REVISION
+    assert not any(call[:3] == ("git", "clone", "--recurse-submodules") for call in runner.calls)
     assert any(call[:4] == ("cmake", "--build", ".", "--config") for call in runner.calls)
 
 

@@ -65,7 +65,7 @@ def _validate_source(source: Path, runner: Runner) -> None:
         for line in lines
     ):
         raise ValueError("skymp_submodule_invalid")
-    license_path = source / "LICENSE"
+    license_path = source / "skymp5-client" / "LICENSE"
     if license_path.is_symlink() or not license_path.is_file():
         raise ValueError("skymp_license_invalid")
     try:
@@ -116,6 +116,7 @@ def build_skymp_client_package(
     output_directory: Path,
     notice_path: Path,
     source_date_epoch: int,
+    source_cache: Path | None = None,
     runner: Runner = subprocess.run,
 ) -> dict[str, object]:
     output = Path(output_directory)
@@ -125,13 +126,15 @@ def build_skymp_client_package(
     working = Path(tempfile.mkdtemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent))
     promoted = False
     try:
-        source = working / "source"
-        _run(runner, ["git", "clone", "--recurse-submodules", SOURCE_URL, str(source)])
-        _run(runner, ["git", "-C", str(source), "checkout", "--detach", PINNED_REVISION])
-        _run(runner, ["git", "-C", str(source), "submodule", "update", "--init", "--recursive"])
+        source_is_temporary = source_cache is None
+        source = working / "source" if source_cache is None else Path(source_cache).resolve()
+        if source_is_temporary:
+            _run(runner, ["git", "clone", "--recurse-submodules", SOURCE_URL, str(source)])
+            _run(runner, ["git", "-C", str(source), "checkout", "--detach", PINNED_REVISION])
+            _run(runner, ["git", "-C", str(source), "submodule", "update", "--init", "--recursive"])
         _validate_source(source, runner)
         build = source / "build"
-        build.mkdir()
+        build.mkdir(exist_ok=not source_is_temporary)
         _run(runner, ["cmake", "..", "-DBUILD_CLIENT=ON", f"-DSKYRIM_DIR={Path(skyrim_root)}"], cwd=build)
         _run(runner, ["cmake", "--build", ".", "--config", "Release", "--target", "skymp5-client"], cwd=build)
 
@@ -162,7 +165,8 @@ def build_skymp_client_package(
         (working / "prerequisite-inventory.json").write_text(
             json.dumps(inventory, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
-        shutil.rmtree(source)
+        if source_is_temporary:
+            shutil.rmtree(source)
         shutil.rmtree(staged_files)
         working.replace(output)
         promoted = True
@@ -178,12 +182,14 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--notice", type=Path, required=True)
     parser.add_argument("--source-date-epoch", type=int, required=True)
+    parser.add_argument("--source-cache", type=Path)
     arguments = parser.parse_args()
     result = build_skymp_client_package(
         skyrim_root=arguments.skyrim_root,
         output_directory=arguments.output,
         notice_path=arguments.notice,
         source_date_epoch=arguments.source_date_epoch,
+        source_cache=arguments.source_cache,
     )
     print(json.dumps({"schemaVersion": 1, "status": "built", "archiveSha256": result["archiveSha256"]}))
     return 0
