@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import subprocess
 import zipfile
 from pathlib import Path
@@ -18,13 +20,15 @@ from launcher.scripts.build_skymp_client import (
 class FakeRunner:
     def __init__(self, *, remote: str = SOURCE_URL, revision: str = PINNED_REVISION,
                  status: str = "", submodules: str | None = None,
-                 include_license: bool = True, include_outputs: bool = True) -> None:
+                 include_license: bool = True, include_outputs: bool = True,
+                 include_read_only_git_file: bool = False) -> None:
         self.remote = remote
         self.revision = revision
         self.status = status
         self.submodules = submodules or f" {PINNED_REVISION} extern/sample (heads/main)\n"
         self.include_license = include_license
         self.include_outputs = include_outputs
+        self.include_read_only_git_file = include_read_only_git_file
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -38,6 +42,12 @@ class FakeRunner:
                 (client / "LICENSE").write_text(
                     "GNU GENERAL PUBLIC LICENSE Version 3", encoding="utf-8"
                 )
+            if self.include_read_only_git_file:
+                pack = source / ".git" / "objects" / "pack"
+                pack.mkdir(parents=True)
+                read_only_file = pack / "pack-test.idx"
+                read_only_file.write_bytes(b"git pack index")
+                os.chmod(read_only_file, stat.S_IREAD)
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[-3:] == ["remote", "get-url", "origin"]:
             return subprocess.CompletedProcess(argv, 0, self.remote + "\n", "")
@@ -128,6 +138,27 @@ def test_build_can_reuse_an_explicit_validated_source_cache(tmp_path: Path) -> N
     assert result["sourceRevision"] == PINNED_REVISION
     assert not any(call[:3] == ("git", "clone", "--recurse-submodules") for call in runner.calls)
     assert any(call[:4] == ("cmake", "--build", ".", "--config") for call in runner.calls)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only file cleanup regression")
+def test_temporary_clone_cleanup_handles_read_only_git_files(tmp_path: Path) -> None:
+    notice = tmp_path / "SkyMP.md"
+    notice.write_text(
+        f"SkyMP GPL-3.0 corresponding source {PINNED_REVISION} "
+        "https://github.com/skyrim-multiplayer/skymp",
+        encoding="utf-8",
+    )
+    output = tmp_path / "package"
+
+    build_skymp_client_package(
+        skyrim_root=tmp_path / "Skyrim",
+        output_directory=output,
+        notice_path=notice,
+        source_date_epoch=1_723_168_800,
+        runner=FakeRunner(include_read_only_git_file=True),
+    )
+
+    assert (output / "skymp-client.zip").is_file()
 
 
 @pytest.mark.parametrize(

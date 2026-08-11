@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import zipfile
@@ -35,6 +36,21 @@ def _run(runner: Runner, argv: Sequence[str], *, cwd: Path | None = None) -> str
     if result.returncode != 0:
         raise ValueError("skymp_build_command_failed")
     return result.stdout.rstrip("\r\n")
+
+
+def _remove_temporary_source(source: Path) -> None:
+    def retry_read_only(
+        function: Callable[[str], object],
+        target: str,
+        error_info: tuple[type[BaseException], BaseException, object],
+    ) -> None:
+        error = error_info[1]
+        if os.name != "nt" or not isinstance(error, PermissionError):
+            raise error
+        os.chmod(target, stat.S_IWRITE)
+        function(target)
+
+    shutil.rmtree(source, onerror=retry_read_only)
 
 
 def _digest(path: Path) -> tuple[str, int]:
@@ -166,7 +182,7 @@ def build_skymp_client_package(
             json.dumps(inventory, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
         if source_is_temporary:
-            shutil.rmtree(source)
+            _remove_temporary_source(source)
         shutil.rmtree(staged_files)
         working.replace(output)
         promoted = True
