@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -232,11 +233,36 @@ def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_install
     assert "--compose" in wrapper
     assert "tauri-local-resources.json" in wrapper
     assert "local-release/" in wrapper
+    assert "--bin local-world-host" in wrapper
+    assert "local-world-host-x86_64-pc-windows-msvc.exe" in wrapper
+    assert "Remove-Item -LiteralPath $sidecarStaged -Force" in wrapper
+    assert "local-world-runtime-inventory.json" in wrapper
+    assert "runtimeInventorySha256" in wrapper
+    assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in wrapper
+    assert "externalBin = @('binaries/local-world-host')" in wrapper
+    assert "& $node $pnpm --version" in wrapper
+    assert "& $node $pnpm tauri build" in wrapper
+    assert wrapper.index("$env:VELORIA_LOCAL_TEST_PROFILE_PATH = $profile") < wrapper.index(
+        "cargo build --release --features local-staff-test --bin local-world-host"
+    )
+    assert wrapper.index("$env:PYTHONPATH = $repositoryRoot") < wrapper.index("build_skymp_server.py")
+    build_rs = (root / "launcher" / "src-tauri" / "build.rs").read_text(encoding="utf-8")
+    assert "VELORIA_LOCAL_WORLD_HOST_SHA256" in build_rs
+    assert "local-world-host-x86_64-pc-windows-msvc.exe" in build_rs
     audit = (root / "launcher" / "scripts" / "Test-LocalLauncherRelease.ps1").read_text(
         encoding="utf-8"
     )
     assert "prerequisiteBundleCount" in audit
+    assert "Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe" in audit
+    assert "runtimeInventorySha256" in audit
     assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in audit
+
+    installer_audit = (root / "launcher" / "scripts" / "audit-installer.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "(?i)private|secret|ticket|password|pairing-code" not in installer_audit
+    for forbidden_name in ("private-key", "session-ticket", "pairing-code", r"password\.txt", r"credentials\.json"):
+        assert forbidden_name in installer_audit
 
 
 @pytest.mark.skipif(shutil.which("powershell") is None, reason="PowerShell is required")
@@ -253,6 +279,8 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
     (fixture / "launcher" / "public").mkdir(parents=True)
     (fixture / "launcher" / "public" / "manifest-v2.json").write_bytes(b"production manifest")
     (fixture / "launcher" / "public" / "manifest-v2.sig").write_bytes(b"production signature")
+    (fixture / "ops" / "staff-alpha").mkdir(parents=True)
+    (fixture / "ops" / "staff-alpha" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
     (fixture / "skymp-plugin" / "packaging").mkdir(parents=True)
     (fixture / "launcher" / "docs" / "open-source-notices").mkdir(parents=True)
     (fixture / "launcher" / "docs" / "open-source-notices" / "SkyMP.md").write_text(
@@ -264,16 +292,25 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
     node.write_text(
         "@echo off\n"
         "if \"%~1\"==\"--version\" echo v22.23.2& exit /b 0\n"
+        "if \"%~2\"==\"--version\" echo 11.9.0& exit /b 0\n"
+        "if \"%~2\"==\"tauri\" goto bundle\n"
         ":loop\n"
         "if \"%~1\"==\"\" exit /b 0\n"
         "if \"%~1\"==\"--output\" if not exist \"%~2\" mkdir \"%~2\"\n"
         "shift\n"
-        "goto loop\n",
+        "goto loop\n"
+        ":bundle\n"
+        "set \"bundle=src-tauri\\target\\release\\bundle\\nsis\"\n"
+        "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     python = tools / "python.cmd"
     python.write_text(
         "@echo off\n"
+        "set \"script=%~1\"\n"
         "set \"out=\"\n"
         ":loop\n"
         "if \"%~1\"==\"\" goto done\n"
@@ -282,7 +319,10 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "goto loop\n"
         ":done\n"
         "if not exist \"%out%\" mkdir \"%out%\"\n"
-        "> \"%out%\\local-test-profile.json\" echo {}\n",
+        "echo %script%| findstr /i \"build_backend_runtime.py\" >nul && mkdir \"%out%\\backend\" && > \"%out%\\backend\\server.js\" echo backend\n"
+        "echo %script%| findstr /i \"build_skymp_server.py\" >nul && mkdir \"%out%\\server\" && > \"%out%\\server\\skymp5-server.js\" echo skymp\n"
+        "echo %script%| findstr /i \"local_test_capsule.py\" >nul && > \"%out%\\local-test-profile.json\" echo {}\n"
+        "exit /b 0\n",
         encoding="utf-8",
     )
     pnpm = tools / "pnpm.cmd"
@@ -296,8 +336,18 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
+    (fixture / "launcher" / "src-tauri" / "target" / "release").mkdir(parents=True)
+    cargo = tools / "cargo.cmd"
+    cargo.write_text(
+        "@echo off\n"
+        "> target\\release\\local-world-host.exe echo local-world-host\n",
+        encoding="utf-8",
+    )
     skyrim = fixture / "Skyrim"
     skyrim.mkdir()
+    working_root = tmp_path / "external-build-work"
+    source_cache = tmp_path / "skymp-source-cache"
+    source_cache.mkdir()
 
     result = subprocess.run(
         [
@@ -315,8 +365,13 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
             str(python),
             "-SkyrimRoot",
             str(skyrim),
+            "-WorkingRoot",
+            str(working_root),
+            "-SkyMpSourceCache",
+            str(source_cache),
         ],
         cwd=fixture,
+        env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"},
         check=False,
         capture_output=True,
         text=True,
@@ -324,10 +379,11 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
 
     assert result.returncode == 0, result.stderr
     evidence = json.loads(
-        (fixture / ".staff-alpha" / "local-release" / "build-evidence.json").read_text()
+        (working_root / "local-release" / "build-evidence.json").read_text()
     )
     expected_installer = fixture.joinpath(
         "launcher", "src-tauri", "target", "release", "bundle", "nsis",
         "Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe",
     )
     assert evidence["installerSha256"] == hashlib.sha256(expected_installer.read_bytes()).hexdigest()
+    assert "--source-cache" in (scripts / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")

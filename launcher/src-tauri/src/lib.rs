@@ -32,6 +32,20 @@ pub fn local_world_control_from_app_data(
         .map_err(|_| local_world::runtime::RuntimeError::Invalid)
 }
 
+#[cfg(feature = "local-staff-test")]
+pub fn local_world_control_from_installed_paths(
+    app_data_dir: &std::path::Path,
+    launcher_executable: &std::path::Path,
+) -> Result<local_world::control::LocalWorldControlClient, local_world::runtime::RuntimeError> {
+    let secrets = local_world::runtime::RuntimeSecretsStore::new(app_data_dir)?.load_or_create()?;
+    let sidecar = launcher_executable.parent()
+        .ok_or(local_world::runtime::RuntimeError::Invalid)?
+        .join("local-world-host.exe");
+    local_world::control::LocalWorldControlClient::with_sidecar(
+        secrets.instance_nonce().to_owned(), sidecar,
+    ).map_err(|_| local_world::runtime::RuntimeError::Invalid)
+}
+
 pub fn run() {
     #[cfg(feature = "local-staff-test")]
     let launcher_state = commands::LauncherState::local(
@@ -44,7 +58,9 @@ pub fn run() {
         let app_data = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .expect("the Local Staff Test runtime data directory must be available");
-        let control = local_world_control_from_app_data(&app_data)
+        let executable = std::env::current_exe()
+            .expect("the installed launcher path must be available");
+        let control = local_world_control_from_installed_paths(&app_data, &executable)
             .expect("the protected Local World control identity must be available");
         launcher_state
             .set_local_world_control(control)

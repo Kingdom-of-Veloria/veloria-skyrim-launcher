@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -38,13 +39,20 @@ def _run(runner: Runner, argv: Sequence[str], *, cwd: Path | None = None) -> str
     return result.stdout.rstrip("\r\n")
 
 
-def _remove_temporary_source(source: Path) -> None:
+def _remove_temporary_source(
+    source: Path, *, retry_attempts: int = 40, retry_delay_seconds: float = 0.25,
+) -> None:
+    if retry_attempts < 1 or retry_delay_seconds < 0:
+        raise ValueError("skymp_cleanup_retry_invalid")
+
     def retry_read_only(
         function: Callable[[str], object],
         target: str,
         error_info: tuple[type[BaseException], BaseException, object],
     ) -> None:
         error = error_info[1]
+        if isinstance(error, FileNotFoundError):
+            return
         if os.name != "nt" or not isinstance(error, PermissionError):
             raise error
         read_only_attribute = getattr(stat, "FILE_ATTRIBUTE_READONLY", None)
@@ -59,7 +67,25 @@ def _remove_temporary_source(source: Path) -> None:
         os.chmod(target, stat.S_IWRITE)
         function(target)
 
-    shutil.rmtree(source, onerror=retry_read_only)
+    for attempt in range(retry_attempts):
+        if not source.exists():
+            return
+        try:
+            shutil.rmtree(source, onerror=retry_read_only)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            retryable_windows_error = (
+                os.name == "nt"
+                and (
+                    isinstance(error, PermissionError)
+                    or getattr(error, "winerror", None) in {32, 145}
+                )
+            )
+            if not retryable_windows_error or attempt + 1 == retry_attempts:
+                raise
+            time.sleep(retry_delay_seconds)
 
 
 def _digest(path: Path) -> tuple[str, int]:

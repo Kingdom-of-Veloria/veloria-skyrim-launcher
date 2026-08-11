@@ -10,9 +10,7 @@ $launcherRoot = Join-Path $repositoryRoot 'launcher'
 if (-not $ReleaseRoot) { $ReleaseRoot = Join-Path $repositoryRoot '.staff-alpha\local-release' }
 $release = (Resolve-Path -LiteralPath $ReleaseRoot).Path
 if (-not $InstallerPath) {
-    $installer = Get-ChildItem -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis') -Filter '*.exe' -File |
-        Sort-Object LastWriteTimeUtc -Descending |
-        Select-Object -First 1
+    $installer = Get-Item -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe') -ErrorAction SilentlyContinue
     if ($null -eq $installer) { throw 'local_installer_missing' }
     $InstallerPath = $installer.FullName
 }
@@ -22,13 +20,16 @@ $profilePath = Join-Path $release 'local-test-profile.json'
 $manifestPath = Join-Path $release 'manifest-v2.json'
 $signaturePath = Join-Path $release 'manifest-v2.sig'
 $capsuleEvidencePath = Join-Path $release 'capsule-evidence.json'
+$runtimeInventoryPath = Join-Path $release 'local-world-runtime\local-world-runtime-inventory.json'
+$buildEvidencePath = Join-Path $release 'build-evidence.json'
 $wallpaperPath = Join-Path $launcherRoot 'src\assets\veloria-local-test-wallpaper.png'
-foreach ($required in @($profilePath, $manifestPath, $signaturePath, $capsuleEvidencePath, $wallpaperPath)) {
+foreach ($required in @($profilePath, $manifestPath, $signaturePath, $capsuleEvidencePath, $runtimeInventoryPath, $buildEvidencePath, $wallpaperPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw 'local_release_incomplete' }
 }
 
 $profile = Get-Content -Raw -LiteralPath $profilePath | ConvertFrom-Json
 $capsuleEvidence = Get-Content -Raw -LiteralPath $capsuleEvidencePath | ConvertFrom-Json
+$buildEvidence = Get-Content -Raw -LiteralPath $buildEvidencePath | ConvertFrom-Json
 if ($profile.label -ne 'LOCAL STAFF TEST') { throw 'local_profile_label_invalid' }
 foreach ($property in @('apiOrigin', 'websocketOrigin', 'manifestUrl')) {
     $uri = $null
@@ -84,6 +85,12 @@ if ($manifestSha256 -ne [string]$capsuleEvidence.manifestSha256 -or
 if ($LASTEXITCODE -ne 0) { throw 'local_installer_audit_failed' }
 
 $installerSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $installerFile.FullName).Hash.ToLowerInvariant()
+$runtimeInventorySha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeInventoryPath).Hash.ToLowerInvariant()
+if ($runtimeInventorySha256 -ne [string]$buildEvidence.runtimeInventorySha256 -or
+    $installerSha256 -ne [string]$buildEvidence.installerSha256 -or
+    [string]$buildEvidence.pinnedSkyMpRevision -ne 'd85f18d808f877401c4e20484d2c2f6f73cf9caa') {
+    throw 'local_build_evidence_mismatch'
+}
 $assetCount = @(Get-ChildItem -LiteralPath (Join-Path $release 'files') -Recurse -File).Count
 if ($assetCount -ne [int]$capsuleEvidence.assetCount) { throw 'local_capsule_asset_count_mismatch' }
 $report = [ordered]@{
@@ -95,6 +102,7 @@ $report = [ordered]@{
     wallpaperSha256 = $wallpaperSha256
     manifestSha256 = $manifestSha256
     installerSha256 = $installerSha256
+    runtimeInventorySha256 = $runtimeInventorySha256
     privateKeyRetained = $false
     trustedProductionRelease = $false
     humanPlaytestComplete = $false

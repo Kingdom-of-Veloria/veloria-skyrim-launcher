@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import zipfile
@@ -240,11 +241,58 @@ def test_temporary_clone_cleanup_does_not_retry_non_read_only_permission_errors(
     monkeypatch.setattr(os, "chmod", record_chmod)
 
     with pytest.raises(PermissionError) as caught:
-        _remove_temporary_source(source)
+        _remove_temporary_source(source, retry_attempts=2, retry_delay_seconds=0)
 
     assert caught.value is permission_error
-    assert remove_attempts == [blocked]
+    assert remove_attempts == [blocked, blocked]
     assert chmod_attempts == []
+
+
+def test_temporary_clone_cleanup_ignores_a_file_that_already_disappeared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "remaining.txt").write_text("keep cleanup moving", encoding="utf-8")
+    original_rmtree = shutil.rmtree
+
+    def race_rmtree(target: Path, *, onerror: object) -> None:
+        missing = Path(target) / "already-gone.idx"
+        error = FileNotFoundError(2, "simulated cleanup race", str(missing))
+        assert callable(onerror)
+        onerror(os.unlink, str(missing), (FileNotFoundError, error, None))
+        original_rmtree(target)
+
+    monkeypatch.setattr(shutil, "rmtree", race_rmtree)
+
+    _remove_temporary_source(source, retry_attempts=2, retry_delay_seconds=0)
+
+    assert not source.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows transient lock regression")
+def test_temporary_clone_cleanup_retries_one_transient_windows_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "eventually-free.idx").write_bytes(b"temporary git pack")
+    original_rmtree = shutil.rmtree
+    attempts = 0
+
+    def transient_rmtree(target: Path, *, onerror: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("simulated short-lived scanner lock")
+        original_rmtree(target, onerror=onerror)
+
+    monkeypatch.setattr(shutil, "rmtree", transient_rmtree)
+
+    _remove_temporary_source(source, retry_attempts=2, retry_delay_seconds=0)
+
+    assert attempts == 2
+    assert not source.exists()
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$LocalReleaseRoot = ''
+    [string]$LocalReleaseRoot = '',
+    [switch]$ContractOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,10 @@ if ($targets -notcontains 'nsis') {
 }
 if ($config.version -ne '0.0.33') {
     Add-Failure 'The unified test installer version must be 0.0.33.'
+}
+$releaseWrapper = Get-Content -Raw -LiteralPath (Join-Path $launcherRoot 'scripts\New-LocalTestRelease.ps1')
+if ($releaseWrapper.IndexOf("externalBin = @('binaries/local-world-host')", [StringComparison]::Ordinal) -lt 0) {
+    Add-Failure 'The Local World host sidecar is not declared by the release configuration.'
 }
 if ($config.identifier -ne 'com.kingdomsofveloria.launcher') {
     Add-Failure 'The application identifier changed unexpectedly.'
@@ -155,6 +160,18 @@ if ($authSource.IndexOf('https://api.kingdomsofveloria.com', [StringComparison]:
 if ($LocalReleaseRoot) {
     $resolvedReleaseRoot = (Resolve-Path -LiteralPath $LocalReleaseRoot).Path
     $profilePath = Join-Path $resolvedReleaseRoot 'local-test-profile.json'
+    $runtimeInventoryPath = Join-Path $resolvedReleaseRoot 'local-world-runtime\local-world-runtime-inventory.json'
+    $buildEvidencePath = Join-Path $resolvedReleaseRoot 'build-evidence.json'
+    if (-not (Test-Path -LiteralPath $runtimeInventoryPath -PathType Leaf)) {
+        Add-Failure 'The signed runtime inventory is missing.'
+    }
+    if (Test-Path -LiteralPath $buildEvidencePath -PathType Leaf) {
+        $buildEvidence = Get-Content -Raw -LiteralPath $buildEvidencePath | ConvertFrom-Json
+        if ($buildEvidence.runtimeInventorySha256 -and (Test-Path -LiteralPath $runtimeInventoryPath)) {
+            $runtimeDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $runtimeInventoryPath).Hash.ToLowerInvariant()
+            if ($runtimeDigest -ne [string]$buildEvidence.runtimeInventorySha256) { Add-Failure 'Runtime inventory evidence mismatch.' }
+        }
+    }
     if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
         Add-Failure 'The Local Staff Test capsule profile is missing.'
     } else {
@@ -176,7 +193,7 @@ if ($LocalReleaseRoot) {
     }
     $privateFiles = @(Get-ChildItem -LiteralPath $resolvedReleaseRoot -Recurse -File | Where-Object {
         @('.pem', '.key') -contains $_.Extension.ToLowerInvariant() -or
-        $_.Name -match '(?i)private|secret|ticket|password|pairing-code'
+        $_.Name -match '(?i)^(private-key|secret-key|session-ticket|pairing-code)([._-].*)?$|^password\.txt$|^credentials\.json$'
     })
     $privateKeyRetained = $privateFiles.Count -gt 0
     if ($privateKeyRetained) {

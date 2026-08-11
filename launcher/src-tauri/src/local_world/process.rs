@@ -33,6 +33,10 @@ impl std::fmt::Debug for OwnedProcess {
 
 impl OwnedProcess {
     pub fn for_test(marker: &str) -> Self {
+        Self::managed(marker)
+    }
+
+    pub fn managed(marker: &str) -> Self {
         Self {
             child: None,
             adopted_process: None,
@@ -163,7 +167,24 @@ pub fn spawn_detached_in_with_environment_and_logs(
     environment: &BTreeMap<String, String>,
     log_directory: &Path,
 ) -> Result<OwnedProcess, DirectProcessError> {
+    spawn_detached_in_with_environment_and_named_logs(
+        executable, fixed_args, ownership_marker, working_directory, environment, log_directory, "skymp",
+    )
+}
+
+pub fn spawn_detached_in_with_environment_and_named_logs(
+    executable: &Path,
+    fixed_args: &[String],
+    ownership_marker: String,
+    working_directory: &Path,
+    environment: &BTreeMap<String, String>,
+    log_directory: &Path,
+    log_stem: &str,
+) -> Result<OwnedProcess, DirectProcessError> {
     validate_direct_executable(executable)?;
+    if log_stem.is_empty() || !log_stem.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-') {
+        return Err(DirectProcessError::InvalidExecutable);
+    }
     if environment.iter().any(|(name, value)| {
         !name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
             || value.contains(['\r', '\n', '\0'])
@@ -196,8 +217,8 @@ pub fn spawn_detached_in_with_environment_and_logs(
     let mut child = command.spawn().map_err(|_| DirectProcessError::StartFailed)?;
     let stdout = child.stdout.take().ok_or(DirectProcessError::StartFailed)?;
     let stderr = child.stderr.take().ok_or(DirectProcessError::StartFailed)?;
-    let stdout_path = log_directory.join("skymp.stdout.log");
-    let stderr_path = log_directory.join("skymp.stderr.log");
+    let stdout_path = log_directory.join(format!("{log_stem}.stdout.log"));
+    let stderr_path = log_directory.join(format!("{log_stem}.stderr.log"));
     let log_threads = vec![
         std::thread::spawn(move || copy_sanitized_log(stdout, &stdout_path)),
         std::thread::spawn(move || copy_sanitized_log(stderr, &stderr_path)),
@@ -257,6 +278,30 @@ pub fn run_direct_in(
     if !status.success() {
         return Err(DirectProcessError::StartFailed);
     }
+    Ok(())
+}
+
+pub fn run_direct_in_with_environment(
+    executable: &Path,
+    fixed_args: &[String],
+    working_directory: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<(), DirectProcessError> {
+    validate_direct_executable(executable)?;
+    if environment.iter().any(|(name, value)| {
+        !name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            || value.contains(['\r', '\n', '\0'])
+    }) {
+        return Err(DirectProcessError::InvalidExecutable);
+    }
+    let mut command = Command::new(executable);
+    command.args(fixed_args).current_dir(working_directory).env_clear().envs(environment)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    for inherited in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(inherited) { command.env(inherited, value); }
+    }
+    let status = command.status().map_err(|_| DirectProcessError::StartFailed)?;
+    if !status.success() { return Err(DirectProcessError::StartFailed); }
     Ok(())
 }
 

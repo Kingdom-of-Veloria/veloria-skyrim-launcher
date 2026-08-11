@@ -17,7 +17,9 @@ use super::contracts::{
     LocalWorldRemediationCode, LocalWorldSnapshot, LocalWorldState,
 };
 use super::process::{
-    run_direct_in, spawn_detached_in, spawn_detached_in_with_environment_and_logs, OwnedProcess,
+    run_direct_in, run_direct_in_with_environment, spawn_detached_in,
+    spawn_detached_in_with_environment_and_logs,
+    spawn_detached_in_with_environment_and_named_logs, OwnedProcess,
 };
 
 const LOCAL_SKYMP_SERVER_ID: &str = "018f0000-0000-7000-8000-000000000001";
@@ -267,6 +269,85 @@ impl LocalComponentAdapter for SkyMpLocalAdapter {
     }
 }
 
+pub struct InstalledSkyMpAdapter {
+    node_executable: PathBuf,
+    entrypoint: PathBuf,
+    settings_path: PathBuf,
+    working_directory: PathBuf,
+    key_file: PathBuf,
+    state_directory: PathBuf,
+    server_id: String,
+    instance_nonce: String,
+    log_directory: PathBuf,
+}
+
+impl InstalledSkyMpAdapter {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        node_executable: PathBuf,
+        entrypoint: PathBuf,
+        settings_path: PathBuf,
+        working_directory: PathBuf,
+        key_file: PathBuf,
+        state_directory: PathBuf,
+        server_id: String,
+        instance_nonce: String,
+        log_directory: PathBuf,
+    ) -> Result<Self, LocalWorldError> {
+        if node_executable.file_name().and_then(|value| value.to_str()) != Some("node.exe")
+            || node_executable.parent().and_then(Path::file_name).and_then(|value| value.to_str()) != Some("node-v22.23.2-win-x64")
+            || entrypoint.file_name().and_then(|value| value.to_str()) != Some("skymp5-server.js")
+            || settings_path.file_name().and_then(|value| value.to_str()) != Some("server-settings.json")
+            || !entrypoint.starts_with(&working_directory)
+            || !settings_path.starts_with(&working_directory)
+            || server_id != LOCAL_SKYMP_SERVER_ID
+            || instance_nonce.len() < 43
+            || !log_directory.starts_with(&state_directory)
+        {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        Ok(Self { node_executable, entrypoint, settings_path, working_directory, key_file,
+            state_directory, server_id, instance_nonce, log_directory })
+    }
+
+    fn contract(&self) -> Result<SkyMpLaunchContract, LocalWorldError> {
+        SkyMpLaunchContract::new(
+            self.node_executable.clone(), self.entrypoint.clone(), self.settings_path.clone(),
+            self.working_directory.clone(), self.key_file.clone(), self.state_directory.clone(),
+            self.server_id.clone(), self.instance_nonce.clone(),
+        )
+    }
+}
+
+#[async_trait]
+impl LocalComponentAdapter for InstalledSkyMpAdapter {
+    fn component_id(&self) -> LocalComponentId { LocalComponentId::Skymp }
+
+    async fn probe(&self) -> ProbeResult {
+        let Ok(contract) = self.contract() else { return ProbeResult::stopped(); };
+        let Ok(adapter) = SkyMpLocalAdapter::new(contract, self.log_directory.clone()) else {
+            return ProbeResult::stopped();
+        };
+        if adapter.strong_probe().await.is_ok() { ProbeResult::ready() } else { ProbeResult::stopped() }
+    }
+
+    async fn adopt(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let adapter = SkyMpLocalAdapter::new(self.contract()?, self.log_directory.clone())?;
+        adapter.adopt().await
+    }
+
+    async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let adapter = SkyMpLocalAdapter::new(self.contract()?, self.log_directory.clone())?;
+        adapter.start().await
+    }
+
+    async fn stop(&self, process: OwnedProcess) -> Result<(), LocalWorldError> {
+        process.terminate().map_err(|_| LocalWorldError::StopFailed)?;
+        let _ = fs::remove_file(self.state_directory.join("skymp-readiness.json"));
+        Ok(())
+    }
+}
+
 fn readiness_canonical(server_id: &str, key_version: &str, nonce: &str, port: u16, pid: u32, expires: i64) -> String {
     format!("veloria:local-skymp-ready:v1\n{server_id}\n{key_version}\n{nonce}\n{port}\n{pid}\n{expires}")
 }
@@ -320,6 +401,13 @@ pub struct FastifyLocalAdapter {
     working_directory: PathBuf,
     instance_nonce: String,
     client: reqwest::Client,
+    installed_runtime: Option<FastifyInstalledRuntime>,
+}
+
+struct FastifyInstalledRuntime {
+    migration_entrypoint: PathBuf,
+    environment: BTreeMap<String, String>,
+    log_directory: PathBuf,
 }
 
 impl std::fmt::Debug for FastifyLocalAdapter {
@@ -368,7 +456,35 @@ impl FastifyLocalAdapter {
                 .timeout(Duration::from_secs(2))
                 .build()
                 .map_err(|_| LocalWorldError::AdapterContractInvalid)?,
+            installed_runtime: None,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_installed(
+        node_executable: PathBuf,
+        server_entrypoint: PathBuf,
+        migration_entrypoint: PathBuf,
+        provision_entrypoint: PathBuf,
+        working_directory: PathBuf,
+        instance_nonce: String,
+        environment: BTreeMap<String, String>,
+        log_directory: PathBuf,
+    ) -> Result<Self, LocalWorldError> {
+        if migration_entrypoint.file_name().and_then(|value| value.to_str()) != Some("run-migrations.mjs")
+            || !migration_entrypoint.starts_with(&working_directory)
+            || !log_directory.is_absolute()
+        {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let mut adapter = Self::new(
+            node_executable, server_entrypoint, provision_entrypoint, working_directory,
+            instance_nonce,
+        )?;
+        adapter.installed_runtime = Some(FastifyInstalledRuntime {
+            migration_entrypoint, environment, log_directory,
+        });
+        Ok(adapter)
     }
 }
 
@@ -393,6 +509,47 @@ impl LocalComponentAdapter for FastifyLocalAdapter {
     }
 
     async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        if let Some(runtime) = &self.installed_runtime {
+            let mut migration_environment = BTreeMap::from([
+                ("DATABASE_URL".to_owned(), runtime.environment.get("VELORIA_LOCAL_DATABASE_URL").cloned().ok_or(LocalWorldError::StartFailed)?),
+                ("NODE_ENV".to_owned(), "development".to_owned()),
+            ]);
+            if let Some(value) = runtime.environment.get("PATH") {
+                migration_environment.insert("PATH".to_owned(), value.clone());
+            }
+            run_direct_in_with_environment(
+                &self.node_executable,
+                &[runtime.migration_entrypoint.to_string_lossy().into_owned()],
+                &self.working_directory,
+                &migration_environment,
+            ).map_err(|_| LocalWorldError::StartFailed)?;
+            run_direct_in_with_environment(
+                &self.node_executable,
+                &[self.provision_entrypoint.to_string_lossy().into_owned()],
+                &self.working_directory,
+                &runtime.environment,
+            ).map_err(|_| LocalWorldError::StartFailed)?;
+            let process = spawn_detached_in_with_environment_and_named_logs(
+                &self.node_executable,
+                &[self.server_entrypoint.to_string_lossy().into_owned()],
+                "veloria-local-fastify".to_owned(),
+                &self.working_directory,
+                &runtime.environment,
+                &runtime.log_directory,
+                "fastify",
+            ).map_err(|_| LocalWorldError::StartFailed)?;
+            let ready = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if self.probe().await.state == LocalComponentState::Ready { return; }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await;
+            if ready.is_err() {
+                let _ = process.terminate();
+                return Err(LocalWorldError::StartFailed);
+            }
+            return Ok(process);
+        }
         run_direct_in(
             &self.node_executable,
             &[self.provision_entrypoint.to_string_lossy().into_owned()],

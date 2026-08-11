@@ -192,6 +192,8 @@ fn detached_host_entrypoint_accepts_no_cli_or_environment_configuration() {
     assert!(!source.contains("std::env::var"));
     assert!(!source.contains("powershell"));
     assert!(!source.contains("cmd.exe"));
+    assert!(source.contains("run_installed"));
+    assert!(!source.contains("fail_closed_until_runtime_is_provisioned"));
 }
 
 #[test]

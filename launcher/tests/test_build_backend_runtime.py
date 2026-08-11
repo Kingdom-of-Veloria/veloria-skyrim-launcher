@@ -49,6 +49,17 @@ def _backend(root: Path) -> Path:
         encoding="utf-8",
     )
     (backend / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    (backend / "scripts").mkdir()
+    (backend / "scripts" / "run-migrations.mjs").write_text(
+        "export const migrations = true;\n", encoding="utf-8"
+    )
+    (backend / "scripts" / "provision-local-bridge.mjs").write_text(
+        "export const bridge = true;\n", encoding="utf-8"
+    )
+    (backend / "src" / "db" / "migrations").mkdir(parents=True)
+    (backend / "src" / "db" / "migrations" / "001_accounts.sql").write_text(
+        "SELECT 1;\n", encoding="utf-8"
+    )
     return backend
 
 
@@ -71,6 +82,9 @@ def test_backend_bundle_is_deterministic_production_only_and_closed(tmp_path: Pa
     paths = [record["path"] for record in inventory["files"]]
     assert paths == sorted(paths)
     assert "backend/dist/local-staff/server.js" in paths
+    assert "backend/scripts/run-migrations.mjs" in paths
+    assert "backend/scripts/provision-local-bridge.mjs" in paths
+    assert "backend/src/db/migrations/001_accounts.sql" in paths
     assert "backend/node_modules/fastify/package.json" in paths
     assert not any("vitest" in value or ".git" in value or value.endswith(".pem") for value in paths)
     assert not any(".bin" in value or ".modules.yaml" in value for value in paths)

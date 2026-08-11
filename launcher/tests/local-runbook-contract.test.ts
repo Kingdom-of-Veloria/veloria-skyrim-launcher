@@ -72,4 +72,23 @@ describe("Local Staff Test operator contract", () => {
     expect(verifier).toContain("installerSha256");
     expect(verifier).not.toContain("Write-Host $env:");
   });
+
+  it("documents supervised start, adoption, recovery, and rollback without secrets", async () => {
+    const playtest = await read("../docs/local-world-playtest.md");
+    for (const term of [
+      "Start Local World",
+      "Retry",
+      "Stop Local World",
+      "StaffAlice",
+      "StaffBob",
+      "Remember securely",
+      "automatic read-only verification",
+      "adopts",
+      "preserves MariaDB and Redis volumes",
+      "previous installer",
+      "Play relocks",
+    ]) expect(playtest).toContain(term);
+    expect(playtest).not.toContain("password=");
+    expect(playtest).not.toContain("C:\\Users\\");
+  });
 });

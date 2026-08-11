@@ -5,7 +5,7 @@ use veloria_launcher_lib::local_world::contracts::{
     LocalWorldSnapshot, LocalWorldState,
 };
 use veloria_launcher_lib::local_world::control::{
-    decode_control_request, encode_control_request, MAX_CONTROL_FRAME_BYTES,
+    decode_control_request, encode_control_request, LocalWorldControlClient, MAX_CONTROL_FRAME_BYTES,
 };
 
 #[test]
@@ -116,6 +116,20 @@ fn authenticated_control_frames_reject_injection_wrong_nonce_and_oversize() {
         )
         .is_err());
     }
+}
+
+#[test]
+fn launcher_bootstrap_accepts_only_the_fixed_sibling_host_name() {
+    assert!(LocalWorldControlClient::with_sidecar(
+        "private-instance-nonce-private-instance-nonce".to_owned(),
+        std::path::PathBuf::from(r"C:\Program Files\Kingdoms of Veloria\local-world-host.exe"),
+    )
+    .is_ok());
+    assert!(LocalWorldControlClient::with_sidecar(
+        "private-instance-nonce-private-instance-nonce".to_owned(),
+        std::path::PathBuf::from(r"C:\Temp\custom-host.exe"),
+    )
+    .is_err());
 }
 
 #[cfg(windows)]

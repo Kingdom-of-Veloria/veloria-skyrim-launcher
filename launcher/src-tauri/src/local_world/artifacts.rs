@@ -6,7 +6,13 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use async_trait::async_trait;
+
+use super::contracts::{LocalComponentId, LocalComponentState, LocalWorldRemediationCode};
+use super::process::OwnedProcess;
+use super::supervisor::{LocalComponentAdapter, LocalWorldError, ProbeResult};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
@@ -66,6 +72,91 @@ pub struct LocalArtifactServer {
     address: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+}
+
+pub fn resources_from_routes(
+    release_root: &std::path::Path,
+    routes: &[String],
+) -> Result<Vec<ArtifactResource>, ArtifactServerError> {
+    let root = std::fs::canonicalize(release_root).map_err(|_| ArtifactServerError::ContractInvalid)?;
+    routes.iter().map(|route| {
+        let relative = route.strip_prefix('/').ok_or(ArtifactServerError::ContractInvalid)?;
+        let path = std::fs::canonicalize(root.join(relative)).map_err(|_| ArtifactServerError::ContractInvalid)?;
+        if !path.starts_with(&root) || !path.is_file() {
+            return Err(ArtifactServerError::ContractInvalid);
+        }
+        let content_type = if route.ends_with(".json") { "application/json" }
+            else if route.ends_with(".sig") { "application/octet-stream" }
+            else if route.ends_with(".zip") { "application/zip" }
+            else if route.ends_with(".yaml") { "application/yaml" }
+            else { "application/octet-stream" };
+        ArtifactResource::new(route.clone(), path, content_type)
+    }).collect()
+}
+
+pub struct ArtifactServerAdapter {
+    resources: Vec<ArtifactResource>,
+    instance_nonce: String,
+    server: Mutex<Option<LocalArtifactServer>>,
+    client: reqwest::Client,
+}
+
+impl ArtifactServerAdapter {
+    pub fn new(resources: Vec<ArtifactResource>, instance_nonce: String) -> Result<Self, ArtifactServerError> {
+        if resources.is_empty() || instance_nonce.len() < 43 {
+            return Err(ArtifactServerError::ContractInvalid);
+        }
+        Ok(Self {
+            resources,
+            instance_nonce,
+            server: Mutex::new(None),
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(1))
+                .timeout(std::time::Duration::from_secs(2))
+                .build().map_err(|_| ArtifactServerError::ContractInvalid)?,
+        })
+    }
+
+    async fn ready(&self) -> bool {
+        self.client.get("http://127.0.0.1:33081/healthz")
+            .header("x-veloria-local-instance", &self.instance_nonce)
+            .send().await.is_ok_and(|response| response.status() == reqwest::StatusCode::OK)
+    }
+}
+
+#[async_trait]
+impl LocalComponentAdapter for ArtifactServerAdapter {
+    fn component_id(&self) -> LocalComponentId { LocalComponentId::ArtifactServer }
+
+    async fn probe(&self) -> ProbeResult {
+        if self.ready().await { ProbeResult::ready() }
+        else if tokio::net::TcpStream::connect(("127.0.0.1", 33081)).await.is_ok() {
+            ProbeResult { state: LocalComponentState::NeedsAttention, remediation_code: Some(LocalWorldRemediationCode::ArtifactServerUnavailable) }
+        } else { ProbeResult::stopped() }
+    }
+
+    async fn adopt(&self) -> Result<OwnedProcess, LocalWorldError> {
+        if self.server.lock().await.is_some() && self.ready().await {
+            Ok(OwnedProcess::managed("veloria-local-artifacts"))
+        } else { Err(LocalWorldError::StartFailed) }
+    }
+
+    async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let server = LocalArtifactServer::start_on(
+            "127.0.0.1:33081".parse().map_err(|_| LocalWorldError::StartFailed)?,
+            self.resources.clone(),
+            self.instance_nonce.clone(),
+        ).await.map_err(|_| LocalWorldError::StartFailed)?;
+        *self.server.lock().await = Some(server);
+        Ok(OwnedProcess::managed("veloria-local-artifacts"))
+    }
+
+    async fn stop(&self, _process: OwnedProcess) -> Result<(), LocalWorldError> {
+        if let Some(mut server) = self.server.lock().await.take() {
+            server.stop().await.map_err(|_| LocalWorldError::StopFailed)?;
+        }
+        Ok(())
+    }
 }
 
 impl LocalArtifactServer {

@@ -5,6 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::Deserialize;
 use thiserror::Error;
+use super::contracts::{LocalComponentId, LocalComponentState, LocalWorldRemediationCode};
+use super::process::OwnedProcess;
+use super::supervisor::{LocalComponentAdapter, LocalWorldError, ProbeResult};
 
 const PROJECT: &str = "veloria-staff-alpha";
 
@@ -14,6 +17,56 @@ pub enum DockerError {
     Invalid,
     #[error("local_world_docker_unavailable")]
     Unavailable,
+}
+
+pub struct DockerComponentAdapter {
+    stack: Arc<DockerStack>,
+    component_id: LocalComponentId,
+}
+
+impl DockerComponentAdapter {
+    pub fn new(stack: Arc<DockerStack>, component_id: LocalComponentId) -> Result<Self, DockerError> {
+        if !matches!(component_id, LocalComponentId::MariaDb | LocalComponentId::Redis) {
+            return Err(DockerError::Invalid);
+        }
+        Ok(Self { stack, component_id })
+    }
+}
+
+#[async_trait]
+impl LocalComponentAdapter for DockerComponentAdapter {
+    fn component_id(&self) -> LocalComponentId { self.component_id }
+
+    async fn probe(&self) -> ProbeResult {
+        match self.stack.probe().await {
+            DockerProbeState::Stopped => ProbeResult::stopped(),
+            DockerProbeState::Ready => ProbeResult::ready(),
+            DockerProbeState::NeedsAttention => ProbeResult {
+                state: LocalComponentState::NeedsAttention,
+                remediation_code: Some(if self.component_id == LocalComponentId::MariaDb {
+                    LocalWorldRemediationCode::DatabaseUnavailable
+                } else {
+                    LocalWorldRemediationCode::CacheUnavailable
+                }),
+            },
+        }
+    }
+
+    async fn adopt(&self) -> Result<OwnedProcess, LocalWorldError> {
+        Ok(OwnedProcess::managed(self.component_id.public_label()))
+    }
+
+    async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        self.stack.start().await.map_err(|_| LocalWorldError::StartFailed)?;
+        Ok(OwnedProcess::managed(self.component_id.public_label()))
+    }
+
+    async fn stop(&self, _process: OwnedProcess) -> Result<(), LocalWorldError> {
+        if self.component_id == LocalComponentId::MariaDb {
+            self.stack.stop().await.map_err(|_| LocalWorldError::StopFailed)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

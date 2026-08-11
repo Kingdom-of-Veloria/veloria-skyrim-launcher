@@ -1,9 +1,149 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use super::contracts::{LocalWorldIntent, LocalWorldSnapshot};
 use super::control::{decode_control_request, LocalWorldControlError};
-use super::supervisor::LocalWorldSupervisor;
+use super::artifacts::{resources_from_routes, ArtifactServerAdapter};
+use super::contracts::{LocalComponentId, LocalWorldIntent, LocalWorldSnapshot};
+use super::docker::{DirectDockerCommandRunner, DockerComponentAdapter, DockerStack};
+use super::runtime::{RuntimeLayout, RuntimeSecretsStore};
+use super::supervisor::{FastifyLocalAdapter, InstalledSkyMpAdapter, LocalComponentAdapter, LocalWorldSupervisor};
+use crate::local_profile::LocalTestProfile;
+
+#[derive(Debug, Clone)]
+pub struct InstalledHostLayout {
+    runtime_root: PathBuf,
+    release_root: PathBuf,
+    app_data_root: PathBuf,
+}
+
+impl InstalledHostLayout {
+    pub fn from_roots(install_root: &Path, app_data_root: &Path) -> Result<Self, LocalWorldControlError> {
+        let runtime_root = install_root.join("local-world-runtime");
+        let release_root = install_root.join("local-release");
+        let required = [
+            runtime_root.join("backend/dist/local-staff/server.js"),
+            runtime_root.join("backend/scripts/run-migrations.mjs"),
+            runtime_root.join("backend/scripts/provision-local-bridge.mjs"),
+            runtime_root.join("backend/src/db/migrations/001_accounts.sql"),
+            runtime_root.join("skymp/dist_back/skymp5-server.js"),
+            runtime_root.join("skymp/VeloriaBridgeServer.js"),
+            runtime_root.join("skymp/server-settings.json"),
+            runtime_root.join("node-v22.23.2-win-x64/node.exe"),
+            runtime_root.join("compose.yaml"),
+            runtime_root.join("local-world-runtime-inventory.json"),
+            release_root.join("manifest-v2.json"),
+            release_root.join("manifest-v2.sig"),
+        ];
+        if required.iter().any(|path| !path.is_file()) {
+            return Err(LocalWorldControlError::Unavailable);
+        }
+        Ok(Self { runtime_root, release_root, app_data_root: app_data_root.to_owned() })
+    }
+
+    pub fn runtime_root(&self) -> PathBuf { self.runtime_root.clone() }
+    pub fn release_root(&self) -> PathBuf { self.release_root.clone() }
+    pub fn app_data_root(&self) -> PathBuf { self.app_data_root.clone() }
+    pub fn backend_entrypoint(&self) -> PathBuf { self.runtime_root.join("backend/dist/local-staff/server.js") }
+    pub fn skymp_entrypoint(&self) -> PathBuf { self.runtime_root.join("skymp/dist_back/skymp5-server.js") }
+}
+
+#[cfg(windows)]
+fn current_user_local_app_data() -> Result<PathBuf, LocalWorldControlError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::ptr;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_LocalAppData, KF_FLAG_DEFAULT};
+    let mut raw = ptr::null_mut();
+    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT as u32, ptr::null_mut(), &mut raw) };
+    if status != 0 || raw.is_null() { return Err(LocalWorldControlError::Unavailable); }
+    let mut length = 0usize;
+    unsafe { while *raw.add(length) != 0 { length += 1; } }
+    let path = PathBuf::from(OsString::from_wide(unsafe { std::slice::from_raw_parts(raw, length) }));
+    unsafe { CoTaskMemFree(raw.cast()); }
+    Ok(path)
+}
+
+#[cfg(not(windows))]
+fn current_user_local_app_data() -> Result<PathBuf, LocalWorldControlError> {
+    Err(LocalWorldControlError::Unavailable)
+}
+
+pub async fn run_installed() -> Result<(), LocalWorldControlError> {
+    let executable = std::env::current_exe().map_err(|_| LocalWorldControlError::Unavailable)?;
+    let install_root = executable.parent().ok_or(LocalWorldControlError::Unavailable)?;
+    let app_data = current_user_local_app_data()?;
+    let installed = InstalledHostLayout::from_roots(install_root, &app_data)?;
+    let runtime = RuntimeLayout::from_signed_inventory(&installed.runtime_root, &app_data)
+        .map_err(|_| LocalWorldControlError::Invalid)?;
+    let profile = LocalTestProfile::embedded(chrono::Utc::now())
+        .map_err(|_| LocalWorldControlError::Invalid)?;
+    let secrets_store = RuntimeSecretsStore::new(&app_data).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let secrets = secrets_store.load_or_create().map_err(|_| LocalWorldControlError::Invalid)?;
+    let environment_file = secrets_store.write_environment(&secrets).map_err(|_| LocalWorldControlError::Invalid)?;
+    let state_root = runtime.state_root().to_owned();
+    let secret_root = state_root.join("secrets");
+    let log_root = state_root.join("logs");
+    std::fs::create_dir_all(&secret_root).map_err(|_| LocalWorldControlError::Unavailable)?;
+    std::fs::create_dir_all(&log_root).map_err(|_| LocalWorldControlError::Unavailable)?;
+
+    let docker = Arc::new(DockerStack::new(
+        PathBuf::from(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"),
+        runtime.compose_path().to_owned(), environment_file, secrets.instance_id(),
+        Arc::new(DirectDockerCommandRunner),
+    ).map_err(|_| LocalWorldControlError::Unavailable)?);
+
+    let database_url = format!(
+        "mysql://veloria_staff:{}@127.0.0.1:33306/veloria_staff_alpha",
+        secrets.database_password(),
+    );
+    let server_keys = secret_root.join("server-keys.json");
+    let channel_keys = secret_root.join("channel-keys.json");
+    let operator_keys = secret_root.join("operator-keys.json");
+    let backend_environment = BTreeMap::from([
+        ("VELORIA_LOCAL_MODE".to_owned(), "local_staff_test".to_owned()),
+        ("VELORIA_LOCAL_API_ORIGIN".to_owned(), "http://127.0.0.1:33080".to_owned()),
+        ("VELORIA_LOCAL_DATABASE_URL".to_owned(), database_url),
+        ("VELORIA_LOCAL_REDIS_URL".to_owned(), "redis://127.0.0.1:36379".to_owned()),
+        ("VELORIA_LOCAL_STATE_ROOT".to_owned(), state_root.to_string_lossy().into_owned()),
+        ("VELORIA_LOCAL_SERVER_ID".to_owned(), "018f0000-0000-7000-8000-000000000001".to_owned()),
+        ("VELORIA_LOCAL_AUDIENCE".to_owned(), "skymp:development:veloria-one".to_owned()),
+        ("VELORIA_LOCAL_SERVER_KEYS_FILE".to_owned(), server_keys.to_string_lossy().into_owned()),
+        ("VELORIA_LOCAL_CHANNEL_KEYS_FILE".to_owned(), channel_keys.to_string_lossy().into_owned()),
+        ("VELORIA_LOCAL_OPERATOR_KEYS_FILE".to_owned(), operator_keys.to_string_lossy().into_owned()),
+        ("VELORIA_LOCAL_INSTANCE_ID".to_owned(), secrets.instance_id()),
+        ("VELORIA_LOCAL_INSTANCE_NONCE".to_owned(), secrets.instance_nonce().to_owned()),
+    ]);
+    let node = installed.runtime_root.join("node-v22.23.2-win-x64/node.exe");
+    let backend = installed.runtime_root.join("backend");
+    let skymp = installed.runtime_root.join("skymp");
+    let artifact_resources = resources_from_routes(&installed.release_root, profile.artifact_routes())
+        .map_err(|_| LocalWorldControlError::Invalid)?;
+    let adapters: Vec<Arc<dyn LocalComponentAdapter>> = vec![
+        Arc::new(DockerComponentAdapter::new(docker.clone(), LocalComponentId::MariaDb)
+            .map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(DockerComponentAdapter::new(docker, LocalComponentId::Redis)
+            .map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(FastifyLocalAdapter::new_installed(
+            node.clone(), installed.backend_entrypoint(), backend.join("scripts/run-migrations.mjs"),
+            backend.join("scripts/provision-local-bridge.mjs"), backend.clone(),
+            secrets.instance_nonce().to_owned(), backend_environment, log_root.clone(),
+        ).map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(ArtifactServerAdapter::new(artifact_resources, secrets.instance_nonce().to_owned())
+            .map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(InstalledSkyMpAdapter::new(
+            node, installed.skymp_entrypoint(), skymp.join("server-settings.json"), skymp,
+            server_keys, state_root.clone(), "018f0000-0000-7000-8000-000000000001".to_owned(),
+            secrets.instance_nonce().to_owned(), log_root,
+        ).map_err(|_| LocalWorldControlError::Invalid)?),
+    ];
+    let supervisor = Arc::new(LocalWorldSupervisor::new(adapters, Duration::from_secs(45))
+        .map_err(|_| LocalWorldControlError::Invalid)?);
+    serve(supervisor, Arc::new(secrets.instance_nonce().to_owned())).await
+}
 
 pub async fn dispatch_intent(
     supervisor: &LocalWorldSupervisor,
@@ -43,8 +183,4 @@ pub async fn serve(
             return Ok(());
         }
     }
-}
-
-pub fn fail_closed_until_runtime_is_provisioned() -> ! {
-    std::process::exit(78)
 }

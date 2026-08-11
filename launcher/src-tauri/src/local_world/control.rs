@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -99,6 +102,7 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
 #[derive(Clone)]
 pub struct LocalWorldControlClient {
     instance_nonce: Arc<Zeroizing<String>>,
+    sidecar_executable: Option<Arc<PathBuf>>,
 }
 
 impl std::fmt::Debug for LocalWorldControlClient {
@@ -114,7 +118,20 @@ impl LocalWorldControlClient {
         }
         Ok(Self {
             instance_nonce: Arc::new(Zeroizing::new(instance_nonce)),
+            sidecar_executable: None,
         })
+    }
+
+    pub fn with_sidecar(
+        instance_nonce: String,
+        sidecar_executable: PathBuf,
+    ) -> Result<Self, LocalWorldControlError> {
+        if sidecar_executable.file_name().and_then(|value| value.to_str()) != Some("local-world-host.exe") {
+            return Err(LocalWorldControlError::Invalid);
+        }
+        let mut client = Self::new(instance_nonce)?;
+        client.sidecar_executable = Some(Arc::new(sidecar_executable));
+        Ok(client)
     }
 
     pub async fn request(
@@ -123,7 +140,28 @@ impl LocalWorldControlClient {
     ) -> Result<LocalWorldSnapshot, LocalWorldControlError> {
         let frame = encode_control_request(intent, self.instance_nonce.as_str())?;
         #[cfg(windows)]
-        let response = windows_pipe::exchange(&frame).await?;
+        let response = match windows_pipe::exchange(&frame).await {
+            Ok(response) => response,
+            Err(LocalWorldControlError::Unavailable) if self.sidecar_executable.is_some() => {
+                static START_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+                let _guard = START_LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+                if let Ok(response) = windows_pipe::exchange(&frame).await {
+                    response
+                } else {
+                    let executable = self.sidecar_executable.as_ref().ok_or(LocalWorldControlError::Unavailable)?;
+                    let process = super::process::spawn_detached(executable, &[], "veloria-local-world-host".to_owned())
+                        .map_err(|_| LocalWorldControlError::Unavailable)?;
+                    drop(process);
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            if let Ok(response) = windows_pipe::exchange(&frame).await { return response; }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }).await.map_err(|_| LocalWorldControlError::Unavailable)?
+                }
+            }
+            Err(error) => return Err(error),
+        };
         #[cfg(not(windows))]
         let response = return Err(LocalWorldControlError::Unavailable);
         decode_control_response(&response)
