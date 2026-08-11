@@ -39,4 +39,29 @@ describe("plugin page model", () => {
     expect(rows.find((row) => row.id === "veloria-bridge")?.status).toBe("Verified");
     expect(rows.find((row) => row.id === "skymp-client")?.action?.kind).toBe("install-signed-package");
   });
+
+  it("fails closed when a third-party component reports a signed-package action", () => {
+    const view = derivePluginPageView({
+      gates: [{
+        id: "skyrim-platform",
+        componentId: "skyrim-platform",
+        label: "Skyrim Platform 2.9.0",
+        summary: "Missing",
+        remediation: "Install it.",
+        tone: "blocked",
+        statusText: "BLOCKED",
+        action: "install-signed-package",
+      }],
+      prerequisites: { gates: [{
+        componentId: "skyrim-platform",
+        state: "download_available",
+        summary: "Missing",
+        remediation: "Install it.",
+        action: "install-signed-package",
+      }] },
+      hasRepairableManagedFiles: false,
+    });
+
+    expect(view.groups[0]?.rows[0]?.action).toBeNull();
+  });
 });

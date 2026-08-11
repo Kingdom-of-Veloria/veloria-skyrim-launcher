@@ -42,6 +42,8 @@ const dependencies: readonly ReadinessGateView["id"][] = [
   "veloria-bridge",
 ];
 
+const signedPackageComponentIds = new Set(["skymp-client", "skymp-settings"]);
+
 export function derivePluginPageView(input: PluginPageInput): PluginPageView {
   const gates = new Map(input.gates.map((gate) => [gate.id, gate]));
   const prerequisites = new Map(input.prerequisites?.gates.map((gate) => [gate.componentId, gate]));
@@ -83,7 +85,7 @@ function toRow(
     expectedVersion: prerequisite?.expectedVersion ?? null,
     action: isManaged
       ? managedAction(hasRepairableManagedFiles)
-      : actionForPrerequisite(prerequisite?.action ?? gate.action),
+      : actionForPrerequisite(gate.componentId, prerequisite?.action ?? gate.action),
   };
 }
 
@@ -108,11 +110,18 @@ function managedAction(hasRepairableManagedFiles: boolean): PluginRowView["actio
     : { kind: "verify-managed", label: "Verify Veloria Files" };
 }
 
-function actionForPrerequisite(action: PrerequisiteAction): PluginRowView["action"] {
+function actionForPrerequisite(
+  componentId: string,
+  action: PrerequisiteAction,
+): PluginRowView["action"] {
   if (action === "none") return null;
   if (action === "open-official-page" || action === "install-skyrim") {
     return { kind: action, label: "Open Official Page" };
   }
-  if (action === "install-signed-package") return { kind: action, label: "Install Signed Package" };
+  if (action === "install-signed-package") {
+    return signedPackageComponentIds.has(componentId)
+      ? { kind: action, label: "Install Signed Package" }
+      : null;
+  }
   return { kind: action, label: "Scan Again" };
 }
