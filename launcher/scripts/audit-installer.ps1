@@ -95,7 +95,7 @@ $files = foreach ($root in $scanRoots) {
     }
 }
 
-$forbiddenExtensions = @('.esm', '.bsa', '.ba2', '.pem', '.key', '.asar', '.7z')
+$forbiddenExtensions = @('.esm', '.bsa', '.ba2', '.pem', '.key', '.asar', '.7z', '.zip')
 foreach ($file in $files) {
     if ($forbiddenExtensions -contains $file.Extension.ToLowerInvariant()) {
         Add-Failure "Forbidden packaged file type: $($file.FullName)"
@@ -106,6 +106,8 @@ $forbiddenBundleNames = @(
     'local-test-profile.json',
     'skse64_loader.exe',
     'Open Cities Skyrim.esp',
+    'skymp5-client.js',
+    'skymp5-client-settings.txt',
     'auth-data-no-load.js',
     'cmd.exe',
     'powershell.exe',
@@ -179,6 +181,22 @@ if ($LocalReleaseRoot) {
     $privateKeyRetained = $privateFiles.Count -gt 0
     if ($privateKeyRetained) {
         Add-Failure 'The local capsule retained a private key or plaintext credential artifact.'
+    }
+    $localManifestPath = Join-Path $resolvedReleaseRoot 'manifest-v2.json'
+    $localPackagePath = Join-Path $resolvedReleaseRoot 'packages\skymp-client.zip'
+    if (-not (Test-Path -LiteralPath $localManifestPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $localPackagePath -PathType Leaf)) {
+        Add-Failure 'The signed local SkyMP package is missing.'
+    } else {
+        $localManifest = Get-Content -Raw -LiteralPath $localManifestPath | ConvertFrom-Json
+        $prerequisite_bundles = @($localManifest.prerequisite_bundles)
+        if ($prerequisite_bundles.Count -ne 1 -or
+            $prerequisite_bundles[0].component_id -ne 'skymp-client' -or
+            $prerequisite_bundles[0].redistribution -ne 'gpl-3.0' -or
+            (Get-Item -LiteralPath $localPackagePath).Length -ne [long]$prerequisite_bundles[0].archive_size -or
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $localPackagePath).Hash.ToLowerInvariant() -ne [string]$prerequisite_bundles[0].archive_sha256) {
+            Add-Failure 'The signed local SkyMP package does not match its manifest.'
+        }
     }
 }
 

@@ -14,8 +14,12 @@ describe("Local Staff Test operator contract", () => {
       "Set-LocalStaffCredentials.ps1",
       "New-LocalTestRelease.ps1",
       "Start-LocalArtifactServer.ps1",
+      "Install Skyrim",
       "Select Skyrim",
-      "Verify",
+      "Install Prerequisites",
+      "Scan Installed Files",
+      "Verify Veloria Files",
+      "Repair Veloria Files",
       "Approve Game Link",
       "Invoke-AutomatedPlaytest.ps1",
       "docker compose --env-file .staff-alpha\\runtime.env -f ops\\staff-alpha\\compose.yaml down",
@@ -32,7 +36,11 @@ describe("Local Staff Test operator contract", () => {
     expect(operations).toContain("humanPlaytestComplete=false");
     expect(operations).toContain("Mod Organizer 2");
     expect(operations).toContain("direct or Vortex");
-    expect(launcher).toContain("third-party prerequisites are installed manually");
+    expect(operations).toContain("GPL-3.0");
+    expect(operations).toContain("FAILED — RETRY");
+    expect(operations).toContain("preserves existing files");
+    expect(launcher).toContain("Nexus prerequisites are installed manually");
+    expect(launcher).toContain("signed SkyMP client package");
     expect(launcher).toContain("Unsigned Local Staff Test installer");
   });
 
@@ -45,6 +53,9 @@ describe("Local Staff Test operator contract", () => {
       "skse64_loader.exe",
       "Open Cities Skyrim.esp",
       ".7z",
+      ".zip",
+      "skymp5-client.js",
+      "prerequisite_bundles",
       "cmd.exe",
       "powershell.exe",
       "auth-data-no-load.js",

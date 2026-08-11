@@ -52,9 +52,22 @@ fn prerequisites(open_cities_enabled: bool) -> PrerequisiteSummary {
     let game = tempdir().unwrap();
     let plugins = game.path().join("plugins.txt");
     fs::create_dir_all(game.path().join("Data/Platform/Plugins")).unwrap();
+    fs::create_dir_all(game.path().join("Data/SKSE/Plugins")).unwrap();
     for (path, contents) in [
         ("SkyrimSE.exe", b"runtime".as_slice()),
         ("skse64_loader.exe", b"skse".as_slice()),
+        (
+            "Data/SKSE/Plugins/versionlib-1-6-1170-0.bin",
+            b"address-library".as_slice(),
+        ),
+        (
+            "Data/SKSE/Plugins/EngineFixes.dll",
+            b"engine-fixes".as_slice(),
+        ),
+        (
+            "Data/SKSE/Plugins/SkyrimPlatformImpl.dll",
+            b"skyrim-platform".as_slice(),
+        ),
         (
             "Data/Platform/Plugins/skymp5-client.js",
             b"third-party-client".as_slice(),

@@ -2,11 +2,14 @@
 
 This directory contains the Windows-first Tauri 2 launcher. The current Target 1 profile is an **Unsigned Local Staff Test installer** for direct or Vortex deployments only.
 
-SKSE, SkyMP, Open Cities Skyrim, and all Nexus content are third-party prerequisites. These third-party prerequisites are installed manually by each authorized tester. The launcher scans them read-only and never downloads, repairs, bundles, or redistributes them. Mod Organizer 2 is not supported in Target 1; use a direct or Vortex deployment.
+Skyrim, SKSE, Address Library, SSE Engine Fixes, Skyrim Platform, Open Cities Skyrim, and other Nexus prerequisites are installed manually by each authorized tester. The launcher scans them read-only and never downloads, repairs, bundles, or redistributes Nexus files. The one exception is the signed SkyMP client package: Veloria builds the pinned open-source revision, includes its GPL-3.0 notice, and serves it from the loopback artifact service. Mod Organizer 2 is not supported in Target 1; use a direct or Vortex deployment.
 
 ## Current test-build capabilities
 
 - Select a Skyrim installation using the native directory picker.
+- Open reviewed official prerequisite pages without accepting arbitrary URLs.
+- Scan installed prerequisite files while the backend is offline.
+- Install only the signed SkyMP client package with exact hashes, atomic promotion, and rollback.
 - Verify signed Manifest v2 managed assets.
 - Display compatibility warnings without scanning unrelated player files.
 - Atomically repair only approved redistributable Veloria assets.
@@ -15,7 +18,7 @@ SKSE, SkyMP, Open Cities Skyrim, and all Nexus content are third-party prerequis
 - Launch only root-level `skse64_loader.exe` without a shell.
 - Approve the one-time `XXXX-XXXX` game-link code through the authenticated launcher without exposing the internal ticket to Skyrim or the filesystem.
 
-The bundled manifest is a signed offline development fixture with no distributable SkyMP assets. It proves the trust pipeline but intentionally cannot make a real game client ready. Staff-alpha Play also requires the login, refresh, and game-link approval endpoints documented in `tests/fixtures/launcher-auth-contract.json`.
+The packaged Local Staff Test capsule contains a short-lived signed manifest and the approved SkyMP client package. Start the separate loopback artifact server before **Verify Veloria Files** or SkyMP installation. Staff-alpha Play also requires the login, refresh, and game-link approval endpoints documented in `tests/fixtures/launcher-auth-contract.json`.
 
 ## Deployment status
 
@@ -23,7 +26,7 @@ The bundled manifest is a signed offline development fixture with no distributab
 - Run `scripts\check-staging-contract.ps1 -ContractOnly` to inspect the expected public endpoint contract without making network requests.
 - Run the script without `-ContractOnly` only during an approved isolated staging rehearsal.
 
-The unsigned integration installer may be tested for local security and interface behavior. A real staff-alpha release still requires an approved staging host, reviewed redistributable assets, an external signing key, and the supervised two-player gate.
+The unsigned integration installer may be tested for local security and interface behavior. Nexus prerequisites are installed manually and remain read-only. A real staff-alpha release still requires an approved staging host, reviewed redistributable assets, an external signing key, and the supervised two-player gate.
 
 ## Verification
 

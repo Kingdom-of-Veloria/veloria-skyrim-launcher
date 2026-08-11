@@ -61,13 +61,18 @@ The wrapper uses `Read-Host -AsSecureString`; do not substitute plaintext comman
 Confirm `node --version` is `v22.23.2` and `pnpm --version` is `11.9.0`, then run:
 
 ```powershell
+$nodePath = (Get-Command node).Source
+$pnpmPath = (Get-Command pnpm.cmd).Source
+$pythonPath = (Get-Command python).Source
+$skyrimRoot = Read-Host 'Enter the Skyrim installation folder for this local build'
 .\launcher\scripts\New-LocalTestRelease.ps1 `
-  -NodePath 'F:\tools\node-v22.23.2-win-x64\node.exe' `
-  -PnpmPath (Get-Command pnpm.cmd).Source `
-  -PythonPath (Get-Command python).Source
+  -NodePath $nodePath `
+  -PnpmPath $pnpmPath `
+  -PythonPath $pythonPath `
+  -SkyrimRoot $skyrimRoot
 ```
 
-The build embeds the expiring `LOCAL STAFF TEST` profile and its public verification key. The ephemeral private key must be deleted by the capsule builder. The unsigned installer is test-only and is never a trusted production release.
+The build embeds the expiring `LOCAL STAFF TEST` profile and its public verification key. It also builds the signed SkyMP client package from the pinned reviewed revision. The ephemeral private key must be deleted by the capsule builder. The unsigned installer is test-only and is never a trusted production release.
 
 ## 6. Start the loopback artifact server
 
@@ -76,18 +81,22 @@ The build embeds the expiring `LOCAL STAFF TEST` profile and its public verifica
   -ReleaseRoot "$PWD\.staff-alpha\local-release"
 ```
 
-Keep this terminal open. It serves exact signed Veloria-owned artifacts only on loopback. Start the Fastify backend and SkyMP server separately using their approved local configuration; the launcher does not start Docker, MariaDB, Redis, Fastify, or SkyMP.
+Keep this terminal open. It serves exact signed Veloria-owned artifacts and the single approved SkyMP package only on loopback. Start the Fastify backend and SkyMP server separately using their approved local configuration; the launcher does not start Docker, MariaDB, Redis, Fastify, or SkyMP.
 
 ## 7. Launch and approve the game link
 
 Install the unsigned launcher on the staff PC. In the launcher:
 
-1. Select Skyrim from a direct or Vortex deployment.
-2. Resolve SKSE, SkyMP, and Open Cities findings manually. Mod Organizer 2 is not supported in Target 1; use direct or Vortex.
-3. Sign in with a synthetic staff account, then select **Verify**.
-4. Use repair only for signed Veloria-owned files; third-party files remain read-only.
-5. Select **PLAY LOCAL TEST** only when all six fresh gates pass.
-6. After Skyrim starts, enter the displayed code in **Approve Game Link**. The code is cleared before the network request and is never persisted.
+1. If Skyrim is absent, use **Install Skyrim** to open its official Steam page. Complete installation before continuing.
+2. Use **Select Skyrim** for a direct or Vortex deployment. Mod Organizer 2 is not supported in Target 1. Selection immediately performs an offline read-only scan.
+3. Use **Install Prerequisites**. The launcher processes missing components in dependency order. SKSE, Address Library, SSE Engine Fixes, Skyrim Platform, and Open Cities open only their reviewed official pages and remain manual installations.
+4. For SkyMP, **Install Prerequisites** downloads only the signed SkyMP client package from the loopback artifact server. SkyMP is distributed under GPL-3.0 from the pinned source revision disclosed in the launcher notice. No Nexus archive is bundled or downloaded by Veloria.
+5. After each manual installation, use **Scan Installed Files**. Scanning works while the backend is offline and never repairs or replaces a file.
+6. Use **Verify Veloria Files** only after the loopback artifact server is running. Verify is read-only and never invokes repair.
+7. Use **Repair Veloria Files** only for signed Veloria-owned files. It never changes Skyrim, SKSE, Open Cities, or another Nexus-managed file.
+8. If an operation shows **FAILED — RETRY**, correct the reported prerequisite or restart the loopback artifact server, then retry. A failed download or promotion preserves existing files and the prior completed scan remains visible.
+9. Sign in with a synthetic staff account and select **PLAY LOCAL TEST** only when all fresh gates pass.
+10. After Skyrim starts, enter the displayed code in **Approve Game Link**. The code is cleared before the network request and is never persisted.
 
 Stop immediately if a remote URL appears, the profile is expired, the wallpaper or manifest hash differs, a private key remains, a third-party file changes, or Play unlocks with a failed gate.
 
@@ -99,7 +108,7 @@ node .\skymp-plugin\packaging\write-package.mjs `
   --source-date-epoch 1723168800
 ```
 
-The writer emits only Veloria bridge files and a SHA-256 inventory. It does not package Skyrim, SKSE, SkyMP, Nexus archives, Open Cities, Immersive Citizens, Populated Cities, Seasons, or any other third-party binary. Those components must be acquired and verified by each authorized tester under their own licenses.
+The writer emits only Veloria bridge files and a SHA-256 inventory. It does not package Skyrim, SKSE, Nexus archives, Open Cities, Immersive Citizens, Populated Cities, Seasons, or any other Nexus-distributed binary. The separate release wrapper builds only the reviewed SkyMP client source at the disclosed revision and packages it with its GPL-3.0 notice.
 
 ## 9. Run the untrusted test-signing rehearsal
 

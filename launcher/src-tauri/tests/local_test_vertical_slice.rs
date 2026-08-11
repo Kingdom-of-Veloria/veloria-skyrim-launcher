@@ -69,9 +69,25 @@ async fn direct_install_repairs_only_veloria_then_launches_and_pairs_without_dis
     let temp = TempDir::new().unwrap();
     let root = temp.path();
     std::fs::create_dir_all(root.join("Data/Platform/Plugins")).unwrap();
+    std::fs::create_dir_all(root.join("Data/SKSE/Plugins")).unwrap();
     std::fs::create_dir_all(root.join("Data/Veloria")).unwrap();
     std::fs::write(root.join("SkyrimSE.exe"), b"skyrim-third-party").unwrap();
     std::fs::write(root.join("skse64_loader.exe"), b"skse-third-party").unwrap();
+    std::fs::write(
+        root.join("Data/SKSE/Plugins/versionlib-1-6-1170-0.bin"),
+        b"address-library-third-party",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Data/SKSE/Plugins/EngineFixes.dll"),
+        b"engine-fixes-third-party",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        b"skyrim-platform-third-party",
+    )
+    .unwrap();
     std::fs::write(
         root.join("Data/Platform/Plugins/skymp5-client.js"),
         b"skymp-third-party",

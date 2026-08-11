@@ -123,9 +123,15 @@ pub fn evaluate_client_readiness(
         .filter(|gate| gate.state != GateState::Ready)
         .map(|gate| gate.component_id.clone())
         .collect();
-    let skse_ready = ["skyrim-runtime", "skse-skymp"]
-        .iter()
-        .all(|component_id| prerequisites.gate(component_id).state == GateState::Ready);
+    let skse_ready = [
+        "skyrim-runtime",
+        "skse",
+        "address-library",
+        "sse-engine-fixes",
+        "skyrim-platform",
+    ]
+    .iter()
+    .all(|component_id| prerequisites.gate(component_id).state == GateState::Ready);
     let prerequisites_ready = prerequisites.all_ready();
 
     let required_veloria: Vec<&ManagedAsset> = assets
