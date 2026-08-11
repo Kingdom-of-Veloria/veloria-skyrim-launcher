@@ -695,6 +695,7 @@ pub async fn approve_game_link(
 pub struct VerificationSummary {
     pub operation_id: String,
     pub verification_id: String,
+    pub valid_until: DateTime<Utc>,
     pub report: VerificationReport,
     pub readiness: ClientReadiness,
 }
@@ -950,17 +951,21 @@ pub async fn verify_installation_with_progress(
         })?;
         let readiness =
             evaluate_readiness(state, installation_id, &installation, &manifest, &report)?;
+        let created_at = Utc::now();
+        let lifetime = Duration::from_secs(30 * 60);
         let verification_id = store_verification(
             state,
             installation_id,
             Some(manifest),
             report.clone(),
-            Utc::now(),
-            Duration::from_secs(30 * 60),
+            created_at,
+            lifetime,
         )?;
         Ok(VerificationSummary {
             operation_id: lease.operation_id().to_string(),
             verification_id: verification_id.to_string(),
+            valid_until: created_at
+                + chrono::Duration::from_std(lifetime).map_err(|_| state_unavailable())?,
             report,
             readiness,
         })
@@ -1054,13 +1059,15 @@ pub async fn repair_installation(
         )
     })?;
     let readiness = evaluate_readiness(&state, installation_id, &installation, &manifest, &report)?;
+    let created_at = Utc::now();
+    let lifetime = Duration::from_secs(30 * 60);
     let new_verification_id = store_verification(
         &state,
         installation_id,
         Some(manifest),
         report.clone(),
-        Utc::now(),
-        Duration::from_secs(30 * 60),
+        created_at,
+        lifetime,
     )?;
     send_progress(
         &progress,
@@ -1069,6 +1076,8 @@ pub async fn repair_installation(
     Ok(VerificationSummary {
         operation_id: lease.operation_id().to_string(),
         verification_id: new_verification_id.to_string(),
+        valid_until: created_at
+            + chrono::Duration::from_std(lifetime).map_err(|_| state_unavailable())?,
         report,
         readiness,
     })

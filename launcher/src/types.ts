@@ -38,6 +38,7 @@ export interface VerificationReport {
 export interface VerificationSummary {
   operationId: string;
   verificationId: string;
+  validUntil: string;
   report: VerificationReport;
   readiness: ClientReadiness;
   warnings?: string[];

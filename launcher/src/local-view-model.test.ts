@@ -31,6 +31,8 @@ const readyState: LocalLauncherState = {
   account: { username: "Sarah", role: "staff" },
   progress: null,
   gameLaunched: false,
+  verificationValid: true,
+  verificationFresh: true,
 };
 
 describe("local launcher view model", () => {
@@ -82,12 +84,31 @@ describe("local launcher view model", () => {
       ...readyState,
       launchGate: { ...readyState.launchGate!, veloriaFilesReady: false, verificationFresh: false },
       prerequisites: { ...readyState.prerequisites!, managedFilesPresent: true },
+      verificationValid: false,
+      verificationFresh: false,
     });
 
     expect(view.gates.at(-1)).toMatchObject({
       summary: "Installed — verification required.",
       statusText: "VERIFY",
       tone: "attention",
+    });
+    expect(view.playEnabled).toBe(false);
+  });
+
+  it("shows verified managed files while signed out and keeps Play locked", () => {
+    const view = deriveLocalLauncherView({
+      ...readyState,
+      account: null,
+      launchGate: null,
+      verificationValid: true,
+      verificationFresh: true,
+    });
+
+    expect(view.gates.at(-1)).toMatchObject({
+      summary: "Signed Veloria files verified.",
+      statusText: "VERIFIED",
+      tone: "ready",
     });
     expect(view.playEnabled).toBe(false);
   });

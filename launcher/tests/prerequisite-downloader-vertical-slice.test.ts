@@ -20,6 +20,7 @@ const ready: PrerequisiteSummary = { gates: missing.gates.map((gate) => ({
 const verified: VerificationSummary = {
   operationId: "operation-1",
   verificationId: "verification-1",
+  validUntil: "2099-08-11T16:30:00Z",
   report: { components: [{
     component_id: "veloria-bridge",
     relative_path: "Data/Platform/Plugins/VeloriaBridge.js",

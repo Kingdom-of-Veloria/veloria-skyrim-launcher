@@ -49,6 +49,8 @@ export interface LocalLauncherState {
   readonly account: Pick<AccountSession, "username" | "role"> | null;
   readonly progress: ProgressEvent | null;
   readonly gameLaunched: boolean;
+  readonly verificationValid: boolean;
+  readonly verificationFresh: boolean;
 }
 
 const missingGate = (id: ReadinessGateView["id"], label: string): ReadinessGateView => ({
@@ -133,7 +135,7 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
         componentId: "veloria-bridge",
         action: "none",
       }
-    : input.launchGate?.veloriaFilesReady
+    : input.verificationValid && input.verificationFresh
       ? {
         id: "veloria-bridge",
         label: "Veloria bridge files",

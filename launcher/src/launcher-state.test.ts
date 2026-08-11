@@ -19,6 +19,7 @@ const prerequisites: PrerequisiteSummary = {
 const verification: VerificationSummary = {
   operationId: "operation-1",
   verificationId: "verification-1",
+  validUntil: "2099-08-11T16:30:00Z",
   report: { components: [] },
   readiness: {
     skseReady: true,

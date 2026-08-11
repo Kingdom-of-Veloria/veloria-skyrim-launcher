@@ -8,7 +8,7 @@ import type { LaunchGateSnapshot, LocalStackReadiness, VerificationSummary } fro
 const session = { sessionId: "session-1", username: "Sarah", role: "staff", whitelisted: true, approvedCharacter: true, refreshExpiresAt: "2026-08-11T12:00:00Z" };
 const readyGate: LaunchGateSnapshot = { profileReady: true, localStackReady: true, accountReady: true, prerequisitesReady: true, veloriaFilesReady: true, verificationFresh: true, blockingCodes: [] };
 const online: LocalStackReadiness = { backend: "online", skymp: "online", observedAt: "2026-08-10T12:00:00Z", validUntil: "2026-08-10T12:00:15Z" };
-const verified: VerificationSummary = { operationId: "op-1", verificationId: "verify-1", report: { components: [{ component_id: "veloria", relative_path: "Data/Veloria/bridge.bin", expected_size: 2, observed_size: 2, status: "valid", repair_eligible: true }] }, readiness: { skseReady: true, skympReady: true, missingComponents: [], blockingReasons: [] }, warnings: [] };
+const verified: VerificationSummary = { operationId: "op-1", verificationId: "verify-1", validUntil: "2099-08-11T16:30:00Z", report: { components: [{ component_id: "veloria", relative_path: "Data/Veloria/bridge.bin", expected_size: 2, observed_size: 2, status: "valid", repair_eligible: true }] }, readiness: { skseReady: true, skympReady: true, missingComponents: [], blockingReasons: [] }, warnings: [] };
 
 beforeEach(() => { document.body.innerHTML = '<main id="app"></main>'; });
 

@@ -17,6 +17,7 @@ import type { PrerequisiteSummary, ProgressEvent, VerificationSummary } from "./
 const validSummary: VerificationSummary = {
   operationId: "operation-1",
   verificationId: "verification-1",
+  validUntil: "2099-08-10T12:30:00Z",
   report: {
     components: [
       {
@@ -634,6 +635,24 @@ describe("launcher interface", () => {
 
     expect(scanPrerequisites).toHaveBeenCalledTimes(2);
     expect(verifyInstallation).not.toHaveBeenCalled();
+  });
+
+  it("automatically verifies managed Veloria files after a trusted scan", async () => {
+    const scanPrerequisites = vi.fn(async () => ({
+      ...await fakeBridge().scanPrerequisites("installation-1", () => undefined),
+      managedFilesPresent: true,
+    }));
+    const verifyInstallation = vi.fn(async () => validSummary);
+    renderLauncher(
+      fakeBridge({ scanPrerequisites, verifyInstallation, restoreSession: vi.fn(async () => null) }),
+      document.querySelector("#app")!,
+    );
+
+    await click("Select Skyrim");
+
+    await vi.waitFor(() => expect(verifyInstallation).toHaveBeenCalledTimes(1));
+    expect(document.querySelector('[data-gate-id="veloria-bridge"]')?.textContent).toContain("VERIFIED");
+    expect(document.querySelector('[data-action="play"]')?.textContent).toContain("PLAY LOCKED");
   });
 
   it("keeps the completed prerequisite result visible while a replacement scan runs", async () => {

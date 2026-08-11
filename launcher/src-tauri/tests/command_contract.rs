@@ -6,9 +6,31 @@ use tempfile::tempdir;
 use uuid::Uuid;
 use veloria_launcher_lib::commands::{
     CommandErrorCode, LauncherState, OperationKind, OperationState, ProgressSequencer,
-    ProgressStage,
+    ProgressStage, VerificationSummary,
 };
+use veloria_launcher_lib::readiness::ClientReadiness;
 use veloria_launcher_lib::verifier::VerificationReport;
+
+#[test]
+fn verification_summary_exposes_only_opaque_identity_and_freshness() {
+    let summary = VerificationSummary {
+        operation_id: Uuid::nil().to_string(),
+        verification_id: Uuid::nil().to_string(),
+        valid_until: Utc.with_ymd_and_hms(2026, 8, 11, 16, 30, 0).unwrap(),
+        report: VerificationReport { components: vec![] },
+        readiness: ClientReadiness {
+            skse_ready: true,
+            skymp_ready: true,
+            missing_components: vec![],
+            blocking_reasons: vec![],
+        },
+    };
+    let json = serde_json::to_value(summary).unwrap();
+
+    assert_eq!(json["validUntil"], "2026-08-11T16:30:00Z");
+    assert!(json.get("path").is_none());
+    assert!(json.get("manifest").is_none());
+}
 
 #[test]
 fn selected_installation_uses_an_opaque_id_and_never_serializes_the_path() {

@@ -14,6 +14,7 @@ import {
   type LauncherNavigationEvent,
 } from "./launcher-navigation";
 import { derivePluginPageView } from "./plugin-page-model";
+import { deriveVerificationState, shouldAutoVerify } from "./verification-state";
 import type {
   AccountSession,
   GameLinkApproval,
@@ -179,8 +180,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   };
 
   const integrityValid = (): boolean =>
-    Boolean(state.verification) &&
-    state.verification!.report.components.every((component) => component.status === "valid");
+    deriveVerificationState({ verification: state.verification, nowMs: Date.now() }).valid;
 
   const clientReady = (): boolean =>
     integrityValid()
@@ -191,9 +191,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     Boolean(state.session?.whitelisted && state.session?.approvedCharacter);
 
   const hasRepairable = (): boolean =>
-    Boolean(state.verification?.report.components.some(
-      (component) => component.status !== "valid" && component.repair_eligible,
-    ));
+    deriveVerificationState({ verification: state.verification, nowMs: Date.now() }).repairable;
 
   const run = async (kind: NonNullable<ViewState["busy"]>, action: () => Promise<void>) => {
     if (disposed || state.busy) return;
@@ -246,9 +244,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
   const scanInstalledFiles = (): void => {
     if (!state.installation) return;
+    const installationId = state.installation.installationId;
     void run("scan", async () => {
       const prerequisites = await bridge.scanPrerequisites(
-        state.installation!.installationId,
+        installationId,
         acceptProgress,
       );
       state.operationState = reduceLauncherState(state.operationState, {
@@ -259,6 +258,30 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       state.prerequisites = state.operationState.lastCompletedPrerequisites;
       state.officialActionCompletedId = null;
       state.localStack = await bridge.checkLocalStack();
+    }).then(() => autoVerifyAfterScan(installationId));
+  };
+
+  const autoVerifyAfterScan = async (scannedInstallationId: string): Promise<void> => {
+    if (!shouldAutoVerify({
+      installationId: state.installation?.installationId ?? null,
+      scannedInstallationId,
+      managedFilesPresent: state.prerequisites?.managedFilesPresent === true,
+      verification: state.verification,
+      nowMs: Date.now(),
+    })) return;
+    await run("verify", async () => {
+      const verification = await bridge.verifyInstallation(scannedInstallationId, acceptProgress);
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_completed",
+        operation: "verify",
+        verification,
+      });
+      state.verification = state.operationState.lastCompletedVerification;
+      state.localStack = await bridge.checkLocalStack();
+      await refreshLaunchGate();
+      state.message = integrityValid()
+        ? "All required managed files passed verification."
+        : "Managed files need repair. Use Install / Verify Veloria Files.";
     });
   };
 
@@ -337,10 +360,12 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
   const paint = (): void => {
     if (disposed) return;
-    const validCount = state.verification?.report.components.filter(
-      (component) => component.status === "valid",
-    ).length ?? 0;
-    const totalCount = state.verification?.report.components.length ?? 0;
+    const verificationState = deriveVerificationState({
+      verification: state.verification,
+      nowMs: Date.now(),
+    });
+    const validCount = verificationState.validCount;
+    const totalCount = verificationState.totalCount;
     const warnings = state.verification?.warnings ?? [];
     const ready = clientReady();
     const launchGate = state.launchGate ? {
@@ -359,6 +384,8 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       account: state.session,
       progress: state.progress,
       gameLaunched: state.gameLaunched,
+      verificationValid: verificationState.valid,
+      verificationFresh: verificationState.fresh,
     });
     const pluginPage = derivePluginPageView({
       gates: localView.gates,
@@ -532,9 +559,11 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
 
     root.querySelector('[data-action="select"]')?.addEventListener("click", () => {
+      let selectedInstallationId: string | null = null;
       void run("select", async () => {
         const selected = await bridge.selectGameDirectory();
         if (disposed || !selected) return;
+        selectedInstallationId = selected.installationId;
         state.installation = selected;
         state.verification = null;
         state.launchGate = null;
@@ -549,6 +578,8 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.officialActionCompletedId = null;
         state.localStack = await bridge.checkLocalStack();
         state.message = "Installation selected and installed files scanned.";
+      }).then(async () => {
+        if (selectedInstallationId) await autoVerifyAfterScan(selectedInstallationId);
       });
     });
     root.querySelector('[data-action="scan-prerequisites"]')?.addEventListener("click", () => {
