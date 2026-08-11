@@ -50,6 +50,23 @@ describe("plugin page model", () => {
     expect(rows.find((row) => row.id === "skymp-client")?.action?.kind).toBe("install-signed-package");
   });
 
+  it("exposes one managed bridge action for install or verification", () => {
+    for (const hasRepairableManagedFiles of [false, true]) {
+      const view = derivePluginPageView({
+        gates: [
+          { id: "veloria-bridge", componentId: "veloria-bridge", label: "Veloria bridge files", summary: "Verification required", remediation: "Install or verify files.", tone: "blocked", statusText: "LOCKED", action: "none" },
+        ],
+        prerequisites: null,
+        hasRepairableManagedFiles,
+      });
+
+      expect(view.groups[0]?.rows[0]?.action).toEqual({
+        kind: "install-or-verify-managed",
+        label: "Install / Verify Veloria Files",
+      });
+    }
+  });
+
   it("fails closed when a third-party component reports a signed-package action", () => {
     const view = derivePluginPageView({
       gates: [{

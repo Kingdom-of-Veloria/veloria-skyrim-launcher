@@ -2,7 +2,7 @@ import type { ReadinessGateView } from "./local-view-model";
 import type { PrerequisiteAction, PrerequisiteGate, PrerequisiteSummary } from "./types";
 
 export type PluginStatus = "Verified" | "Missing" | "Needs Review" | "Checking" | "Locked";
-export type PluginActionKind = PrerequisiteAction | "verify-managed" | "repair-managed";
+export type PluginActionKind = PrerequisiteAction | "install-or-verify-managed";
 
 export interface PluginRowView {
   readonly id: ReadinessGateView["id"];
@@ -121,9 +121,8 @@ function statusForGate(gate: ReadinessGateView): PluginStatus {
 }
 
 function managedAction(hasRepairableManagedFiles: boolean): PluginRowView["action"] {
-  return hasRepairableManagedFiles
-    ? { kind: "repair-managed", label: "Repair Veloria Files" }
-    : { kind: "verify-managed", label: "Verify Veloria Files" };
+  void hasRepairableManagedFiles;
+  return { kind: "install-or-verify-managed", label: "Install / Verify Veloria Files" };
 }
 
 function actionForPrerequisite(

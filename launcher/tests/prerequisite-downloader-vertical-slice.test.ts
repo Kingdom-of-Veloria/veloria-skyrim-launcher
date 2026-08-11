@@ -72,12 +72,12 @@ it("scans offline, installs signed SkyMP, preserves readiness across rejection, 
   await click("Install Prerequisites");
   expect(document.querySelector('[data-gate-id="skymp-client"]')?.textContent).toContain("VERIFIED");
 
-  await click("Verify Veloria Files");
+  await click("Install / Verify Veloria Files");
   expect(document.body.textContent).toContain("The signed manifest was rejected.");
   expect(document.querySelector('[data-gate-id="skymp-client"]')?.textContent).toContain("VERIFIED");
 
   artifactOnline = true;
-  await click("Verify Veloria Files");
+  await click("Install / Verify Veloria Files");
   expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain("Ready");
   expect(repairInstallation).not.toHaveBeenCalled();
 });

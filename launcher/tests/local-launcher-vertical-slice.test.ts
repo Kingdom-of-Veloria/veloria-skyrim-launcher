@@ -44,7 +44,7 @@ it("moves from locked through verification to launch, clears pairing, and relock
   await vi.waitFor(() => expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sarah"));
   expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   await click("Select Skyrim");
-  await click("Verify Veloria Files");
+  await click("Install / Verify Veloria Files");
   await vi.waitFor(() => expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(false));
   (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
   await vi.waitFor(() => expect(document.querySelector('[data-field="game-link-code"]')).toBeTruthy());

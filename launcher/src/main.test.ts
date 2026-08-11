@@ -180,7 +180,7 @@ describe("launcher interface", () => {
     (document.querySelector('[data-field="password"]') as HTMLInputElement).value = "safe-password";
     await click("Sign in");
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(document.body.textContent).toContain("Whitelist required");
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
@@ -211,7 +211,7 @@ describe("launcher interface", () => {
     );
   });
 
-  it("keeps Play locked and exposes repair for blocking integrity failures", async () => {
+  it("keeps Play locked when installation cannot repair a blocking integrity failure", async () => {
     const summary: VerificationSummary = {
       ...validSummary,
       report: {
@@ -223,18 +223,18 @@ describe("launcher interface", () => {
         ],
       },
     };
+    const repairInstallation = vi.fn(async () => summary);
     renderLauncher(
-      fakeBridge({ verifyInstallation: vi.fn(async () => summary) }),
+      fakeBridge({ verifyInstallation: vi.fn(async () => summary), repairInstallation }),
       document.querySelector("#app")!,
     );
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(integrityStatus()).toBe("Required Repair");
-    expect((document.querySelector('[data-action="repair"]') as HTMLButtonElement).disabled).toBe(
-      false,
-    );
+    expect(repairInstallation).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-action="repair"]')).toBeNull();
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(
       true,
     );
@@ -251,7 +251,7 @@ describe("launcher interface", () => {
     );
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
       "Ready",
@@ -275,7 +275,7 @@ describe("launcher interface", () => {
     );
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(document.querySelector('[data-testid="integrity-summary"]')?.textContent).toContain(
       "Ready",
@@ -304,7 +304,7 @@ describe("launcher interface", () => {
     );
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(integrityStatus()).toBe("Awaiting Verification");
   });
@@ -322,7 +322,7 @@ describe("launcher interface", () => {
     };
     renderLauncher(fakeBridge({ verifyInstallation: vi.fn(async () => summary) }), root());
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     expect(integritySummary()).toContain("Client Not Ready");
     expect(integritySummary().trim()).not.toBe("Ready");
   });
@@ -330,7 +330,7 @@ describe("launcher interface", () => {
   it("labels a fully verified SKSE and SkyMP client as Ready", async () => {
     renderLauncher(fakeBridge(), root());
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     expect(integritySummary()).toContain("Ready");
   });
 
@@ -350,7 +350,7 @@ describe("launcher interface", () => {
     );
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(document.body.textContent).toContain("Install SKSE at the Skyrim installation root.");
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
@@ -369,7 +369,7 @@ describe("launcher interface", () => {
     renderLauncher(fakeBridge({ verifyInstallation: vi.fn(async () => incomplete) }), root());
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     const bridgeGate = document.querySelector('[data-gate-id="veloria-bridge"]');
     expect(bridgeGate?.querySelector("[data-status-text]")?.textContent).toBe("VERIFIED");
@@ -388,7 +388,7 @@ describe("launcher interface", () => {
     renderLauncher(bridge, document.querySelector("#app")!);
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(document.querySelector('[data-testid="progress-stage"]')?.textContent).toContain(
       "Hashing",
@@ -416,7 +416,7 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="progress-stage"]')).toBeNull();
   });
 
-  it("repairs eligible files and launches without a plaintext ticket handoff", async () => {
+  it("installs or verifies managed files in one action and launches without a plaintext ticket handoff", async () => {
     const broken: VerificationSummary = {
       ...validSummary,
       report: {
@@ -425,15 +425,20 @@ describe("launcher interface", () => {
         ],
       },
     };
-    const bridge = fakeBridge({
-      verifyInstallation: vi.fn(async () => broken),
-      repairInstallation: vi.fn(async () => validSummary),
-    });
+    const verifyInstallation = vi.fn(async () => broken);
+    const repairInstallation = vi.fn(async () => validSummary);
+    const bridge = fakeBridge({ verifyInstallation, repairInstallation });
     renderLauncher(bridge, document.querySelector("#app")!);
 
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
-    await click("Repair Veloria Files");
+    await click("Install / Verify Veloria Files");
+
+    expect(verifyInstallation).toHaveBeenCalledTimes(1);
+    expect(repairInstallation).toHaveBeenCalledWith(
+      "installation-1",
+      "verification-1",
+      expect.any(Function),
+    );
 
     const play = document.querySelector('[data-action="play"]') as HTMLButtonElement;
     expect(play.disabled).toBe(false);
@@ -448,6 +453,19 @@ describe("launcher interface", () => {
     await vi.waitFor(() => {
       expect(document.querySelector('[role="status"]')?.textContent).toContain("Skyrim started");
     });
+  });
+
+  it("does not download managed files when install or verify finds valid files", async () => {
+    const verifyInstallation = vi.fn(async () => validSummary);
+    const repairInstallation = vi.fn(async () => validSummary);
+    renderLauncher(fakeBridge({ verifyInstallation, repairInstallation }), document.querySelector("#app")!);
+
+    await click("Select Skyrim");
+    await click("Install / Verify Veloria Files");
+
+    expect(verifyInstallation).toHaveBeenCalledTimes(1);
+    expect(repairInstallation).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("All required managed files passed verification.");
   });
 
   it("runs prerequisite scanning through its offline native command and forwards progress", async () => {
@@ -516,8 +534,7 @@ describe("launcher interface", () => {
       "Install Skyrim",
       "Install Prerequisites",
       "Scan Installed Files",
-      "Verify Veloria Files",
-      "Repair Veloria Files",
+      "Install / Verify Veloria Files",
     ]) expect(document.body.textContent).toContain(label);
 
     await click("Select Skyrim");
@@ -646,10 +663,10 @@ describe("launcher interface", () => {
       .mockRejectedValueOnce({ code: "manifest_rejected", message: "The signed launcher manifest was rejected." });
     renderLauncher(fakeBridge({ verifyInstallation }), document.querySelector("#app")!);
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     expect(integrityStatus()).toBe("Ready");
 
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
 
     expect(integrityStatus()).toBe("Ready");
     expect(document.body.textContent).toContain("The signed launcher manifest was rejected.");
@@ -785,7 +802,7 @@ describe("launcher interface", () => {
     await click("Install Signed Package");
     expect(install).toHaveBeenCalledWith("installation-1", "skymp-client", expect.any(Function));
     await openPlugin("Veloria bridge files");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     expect(verify).toHaveBeenCalledTimes(1);
   });
 
@@ -819,7 +836,7 @@ describe("launcher interface", () => {
     const bridge = fakeBridge({ approveGameLink });
     renderLauncher(bridge, root());
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(document.querySelector('[data-field="game-link-code"]')).toBeTruthy());
     const code = document.querySelector('[data-field="game-link-code"]') as HTMLInputElement;
@@ -837,7 +854,7 @@ describe("launcher interface", () => {
     const bridge = fakeBridge({ approveGameLink });
     renderLauncher(bridge, root());
     await click("Select Skyrim");
-    await click("Verify Veloria Files");
+    await click("Install / Verify Veloria Files");
     (document.querySelector('[data-action="play"]') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(bridge.launchGame).toHaveBeenCalled());
     await vi.waitFor(() => {

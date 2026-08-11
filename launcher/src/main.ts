@@ -289,13 +289,36 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     });
   };
 
-  const verifyManagedFiles = (): void => {
+  const installOrVerifyManagedFiles = (): void => {
     if (!state.installation) return;
     void run("verify", async () => {
-      const verification = await bridge.verifyInstallation(
-        state.installation!.installationId,
+      const installationId = state.installation!.installationId;
+      const initialVerification = await bridge.verifyInstallation(
+        installationId,
         acceptProgress,
       );
+      const repairable = initialVerification.report.components.some(
+        (component) => component.status !== "valid" && component.repair_eligible,
+      );
+      let verification = initialVerification;
+      if (repairable) {
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_completed",
+          operation: "verify",
+          verification: initialVerification,
+        });
+        state.operationState = reduceLauncherState(state.operationState, {
+          type: "operation_started",
+          operation: "verify",
+        });
+        state.progress = null;
+        paint();
+        verification = await bridge.repairInstallation(
+          installationId,
+          initialVerification.verificationId,
+          acceptProgress,
+        );
+      }
       state.operationState = reduceLauncherState(state.operationState, {
         type: "operation_completed",
         operation: "verify",
@@ -305,30 +328,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       state.localStack = await bridge.checkLocalStack();
       await refreshLaunchGate();
       state.message = integrityValid()
-        ? "All required managed files passed verification."
-        : "One or more required managed files need repair.";
-    });
-  };
-
-  const repairManagedFiles = (): void => {
-    if (!state.installation || !state.verification) return;
-    void run("repair", async () => {
-      const verification = await bridge.repairInstallation(
-        state.installation!.installationId,
-        state.verification!.verificationId,
-        acceptProgress,
-      );
-      state.operationState = reduceLauncherState(state.operationState, {
-        type: "operation_completed",
-        operation: "repair",
-        verification,
-      });
-      state.verification = state.operationState.lastCompletedVerification;
-      state.localStack = await bridge.checkLocalStack();
-      await refreshLaunchGate();
-      state.message = integrityValid()
-        ? "Repair completed and all managed files are valid."
-        : "Repair finished, but verification still reports a blocking issue.";
+        ? repairable
+          ? "Veloria files were installed and all managed files are valid."
+          : "All required managed files passed verification."
+        : "Managed files are still blocked after installation and verification.";
     });
   };
 
@@ -426,8 +429,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <button class="button secondary" data-action="install-skyrim" type="button" aria-busy="${state.busy === "prerequisite-action"}" ${state.busy ? "disabled" : ""}>Install Skyrim</button>
               <button class="button secondary" data-action="install-prerequisites" type="button" aria-busy="${state.busy === "prerequisite-action" || state.busy === "install-prerequisite"}" ${!state.installation || !pendingPrerequisite || state.busy ? "disabled" : ""}>${installPrerequisiteLabel}</button>
               <button class="button secondary" data-action="scan-prerequisites" type="button" aria-busy="${state.busy === "scan"}" ${!state.installation || state.busy ? "disabled" : ""}>Scan Installed Files</button>
-              <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Verify Veloria Files</button>
-              <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair Veloria Files</button>
+              <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Install / Verify Veloria Files</button>
             </div>
             </div>
             <div id="launcher-panel-plugins" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-plugins" ${navigation.activePage === "plugins" ? "" : "hidden"}>
@@ -555,12 +557,8 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="plugin-action"]')?.addEventListener("click", () => {
       if (!state.installation || !expandedPlugin || !expandedPluginAction) return;
       const action = expandedPluginAction.kind;
-      if (action === "verify-managed") {
-        verifyManagedFiles();
-        return;
-      }
-      if (action === "repair-managed") {
-        repairManagedFiles();
+      if (action === "install-or-verify-managed") {
+        installOrVerifyManagedFiles();
         return;
       }
       if (action === "scan-again") {
@@ -599,10 +597,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
     });
     root.querySelector('[data-action="verify"]')?.addEventListener("click", () => {
-      verifyManagedFiles();
-    });
-    root.querySelector('[data-action="repair"]')?.addEventListener("click", () => {
-      repairManagedFiles();
+      installOrVerifyManagedFiles();
     });
     root.querySelector('[data-action="play"]')?.addEventListener("click", () => {
       if (!clientReady() || !state.session || !state.installation || !state.verification) return;
