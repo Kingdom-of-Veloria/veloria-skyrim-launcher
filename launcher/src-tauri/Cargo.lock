@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "veloria-launcher"
-version = "0.0.32"
+version = "0.0.33"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

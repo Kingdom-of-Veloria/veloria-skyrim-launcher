@@ -49,6 +49,35 @@ pub struct LocalTestProfile {
     signing_key_id: String,
     verifying_key: VerifyingKey,
     expires_at: DateTime<Utc>,
+    runtime_bundles: Vec<RuntimeBundle>,
+    artifact_routes: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeBundle {
+    component_id: String,
+    entry_point: Option<String>,
+    sha256: String,
+    size: u64,
+    download_url: Url,
+}
+
+impl RuntimeBundle {
+    pub fn component_id(&self) -> &str {
+        &self.component_id
+    }
+    pub fn entry_point(&self) -> Option<&str> {
+        self.entry_point.as_deref()
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn download_url(&self) -> &Url {
+        &self.download_url
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +93,21 @@ struct LocalTestProfileWire {
     signing_key_id: String,
     verifying_key: String,
     expires_at: String,
+    #[serde(default)]
+    runtime_bundles: Vec<RuntimeBundleWire>,
+    #[serde(default)]
+    artifact_routes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RuntimeBundleWire {
+    component_id: String,
+    #[serde(default)]
+    entry_point: Option<String>,
+    sha256: String,
+    size: u64,
+    download_url: String,
 }
 
 impl LocalTestProfile {
@@ -97,6 +141,8 @@ impl LocalTestProfile {
         if expires_at <= now {
             return Err(LocalProfileError::new(LocalProfileErrorCode::Expired));
         }
+        let runtime_bundles = parse_runtime_bundles(wire.runtime_bundles)?;
+        let artifact_routes = parse_artifact_routes(wire.artifact_routes)?;
 
         Ok(Self {
             api_origin,
@@ -107,6 +153,8 @@ impl LocalTestProfile {
             signing_key_id,
             verifying_key,
             expires_at,
+            runtime_bundles,
+            artifact_routes,
         })
     }
 
@@ -156,6 +204,102 @@ impl LocalTestProfile {
     pub fn expires_at(&self) -> DateTime<Utc> {
         self.expires_at
     }
+
+    pub fn runtime_bundles(&self) -> &[RuntimeBundle] {
+        &self.runtime_bundles
+    }
+
+    pub fn artifact_routes(&self) -> &[String] {
+        &self.artifact_routes
+    }
+}
+
+fn parse_runtime_bundles(
+    wires: Vec<RuntimeBundleWire>,
+) -> Result<Vec<RuntimeBundle>, LocalProfileError> {
+    if wires.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected = [
+        (
+            "local-world-compose",
+            None,
+            "/packages/local-world-compose.yaml",
+        ),
+        (
+            "skymp-server",
+            Some("server/dist_back/skymp5-server.js"),
+            "/packages/skymp-server.zip",
+        ),
+        (
+            "veloria-local-backend",
+            Some("backend/dist/local-staff/server.js"),
+            "/packages/veloria-local-backend.zip",
+        ),
+    ];
+    if wires.len() != expected.len() {
+        return Err(LocalProfileError::new(LocalProfileErrorCode::InvalidJson));
+    }
+    wires
+        .into_iter()
+        .zip(expected)
+        .map(|(wire, (component_id, entry_point, route))| {
+            if wire.component_id != component_id
+                || wire.entry_point.as_deref() != entry_point
+                || wire.size == 0
+                || wire.sha256.len() != 64
+                || !wire
+                    .sha256
+                    .bytes()
+                    .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
+            {
+                return Err(LocalProfileError::new(LocalProfileErrorCode::InvalidJson));
+            }
+            let download_url = parse_loopback_url(
+                &wire.download_url,
+                LocalProfileErrorCode::InvalidManifestUrl,
+            )?;
+            if download_url.scheme() != "http"
+                || download_url.port() != Some(33081)
+                || download_url.path() != route
+            {
+                return Err(LocalProfileError::new(
+                    LocalProfileErrorCode::InvalidManifestUrl,
+                ));
+            }
+            Ok(RuntimeBundle {
+                component_id: wire.component_id,
+                entry_point: wire.entry_point,
+                sha256: wire.sha256,
+                size: wire.size,
+                download_url,
+            })
+        })
+        .collect()
+}
+
+fn parse_artifact_routes(routes: Vec<String>) -> Result<Vec<String>, LocalProfileError> {
+    if routes.is_empty() {
+        return Ok(routes);
+    }
+    if routes.len() > 128
+        || routes[0] != "/manifest-v2.json"
+        || routes
+            .get(1)
+            .is_none_or(|value| value != "/manifest-v2.sig")
+        || routes.iter().any(|route| {
+            !(route.starts_with("/files/")
+                || route.starts_with("/packages/")
+                || route == "/manifest-v2.json"
+                || route == "/manifest-v2.sig")
+                || route.contains("..")
+                || route.contains('%')
+                || route.ends_with('/')
+        })
+    {
+        return Err(LocalProfileError::new(LocalProfileErrorCode::InvalidJson));
+    }
+    Ok(routes)
 }
 
 fn parse_origin(raw: &str, required_scheme: &str) -> Result<Url, LocalProfileError> {

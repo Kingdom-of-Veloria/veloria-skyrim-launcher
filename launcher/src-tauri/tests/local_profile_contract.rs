@@ -23,7 +23,17 @@ fn valid_profile_value() -> Value {
         "skyMpPort": 7777,
         "signingKeyId": "local-test-2026-08-10",
         "verifyingKey": STANDARD.encode(signing_key.verifying_key().as_bytes()),
-        "expiresAt": "2026-08-11T12:00:00Z"
+        "expiresAt": "2026-08-11T12:00:00Z",
+        "runtimeBundles": [
+            {"componentId":"local-world-compose","sha256":"a".repeat(64),"size":12,"downloadUrl":"http://127.0.0.1:33081/packages/local-world-compose.yaml"},
+            {"componentId":"skymp-server","entryPoint":"server/dist_back/skymp5-server.js","sha256":"b".repeat(64),"size":13,"downloadUrl":"http://127.0.0.1:33081/packages/skymp-server.zip"},
+            {"componentId":"veloria-local-backend","entryPoint":"backend/dist/local-staff/server.js","sha256":"c".repeat(64),"size":14,"downloadUrl":"http://127.0.0.1:33081/packages/veloria-local-backend.zip"}
+        ],
+        "artifactRoutes": [
+            "/manifest-v2.json", "/manifest-v2.sig",
+            "/packages/local-world-compose.yaml", "/packages/skymp-server.zip",
+            "/packages/veloria-local-backend.zip"
+        ]
     })
 }
 
@@ -52,12 +62,33 @@ fn accepts_an_unexpired_loopback_profile() {
     assert_eq!(profile.sky_mp_port(), 7777);
     assert_eq!(profile.signing_key_id(), "local-test-2026-08-10");
     assert_eq!(profile.verifying_key().as_bytes().len(), 32);
+    assert_eq!(profile.runtime_bundles().len(), 3);
+    assert_eq!(profile.runtime_bundles()[1].component_id(), "skymp-server");
+    assert_eq!(profile.artifact_routes()[0], "/manifest-v2.json");
     assert_eq!(
         profile.expires_at(),
         Utc.with_ymd_and_hms(2026, 8, 11, 12, 0, 0)
             .single()
             .expect("valid expiry")
     );
+}
+
+#[test]
+fn rejects_remote_or_malformed_runtime_bundle_contracts() {
+    let mut remote = valid_profile_value();
+    remote["runtimeBundles"][1]["downloadUrl"] = json!("https://example.invalid/server.zip");
+    assert_eq!(
+        error_code(remote),
+        LocalProfileErrorCode::InvalidManifestUrl
+    );
+
+    let mut bad_digest = valid_profile_value();
+    bad_digest["runtimeBundles"][0]["sha256"] = json!("ABC");
+    assert_eq!(error_code(bad_digest), LocalProfileErrorCode::InvalidJson);
+
+    let mut traversal = valid_profile_value();
+    traversal["artifactRoutes"][2] = json!("/packages/../secret");
+    assert_eq!(error_code(traversal), LocalProfileErrorCode::InvalidJson);
 }
 
 #[test]
@@ -224,5 +255,5 @@ fn default_build_has_no_embedded_local_profile() {
 fn feature_build_embeds_the_operator_supplied_profile() {
     let profile = LocalTestProfile::embedded(now()).expect("embedded profile must parse");
     assert_eq!(profile.api_origin().as_str(), "http://127.0.0.1:33080/");
-    assert_eq!(profile.signing_key_id(), "local-test-2026-08-10");
+    assert!(profile.signing_key_id().starts_with("veloria-local-"));
 }

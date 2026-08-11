@@ -18,19 +18,20 @@ function digestFiles(files) {
   return createHash("sha256").update(Buffer.from(JSON.stringify(files))).digest("hex");
 }
 
-async function writeSelectedPackage({ outputDirectory, sourceDateEpoch, clientOnly }) {
+async function writeSelectedPackage({ outputDirectory, sourceDateEpoch, selection }) {
   if (typeof outputDirectory !== "string" || !isAbsolute(outputDirectory)) {
     throw new Error("package_output_invalid");
   }
   if (await pathExists(outputDirectory)) throw new Error("package_output_exists");
   const result = await buildPackageInMemory({ sourceDateEpoch });
-  const artifacts = clientOnly
-    ? result.artifacts.filter((artifact) => artifact.path.startsWith("Data/"))
-    : result.artifacts;
-  const files = clientOnly
-    ? result.files.filter((entry) => entry.path.startsWith("Data/"))
-    : result.files;
-  const packageSha256 = clientOnly ? digestFiles(files) : result.sha256;
+  const accepts = selection === "client"
+    ? (path) => path.startsWith("Data/")
+    : selection === "server"
+      ? (path) => path.startsWith("server/")
+      : () => true;
+  const artifacts = result.artifacts.filter((artifact) => accepts(artifact.path));
+  const files = result.files.filter((entry) => accepts(entry.path));
+  const packageSha256 = selection === "all" ? result.sha256 : digestFiles(files);
   const temporary = `${outputDirectory}.tmp-${randomBytes(8).toString("hex")}`;
   const timestamp = new Date(sourceDateEpoch * 1_000);
   try {
@@ -60,11 +61,15 @@ async function writeSelectedPackage({ outputDirectory, sourceDateEpoch, clientOn
 }
 
 export function writePackage(options) {
-  return writeSelectedPackage({ ...options, clientOnly: false });
+  return writeSelectedPackage({ ...options, selection: "all" });
 }
 
 export function writeClientPackage(options) {
-  return writeSelectedPackage({ ...options, clientOnly: true });
+  return writeSelectedPackage({ ...options, selection: "client" });
+}
+
+export function writeServerPackage(options) {
+  return writeSelectedPackage({ ...options, selection: "server" });
 }
 
 function parseArguments(argv) {

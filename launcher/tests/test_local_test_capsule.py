@@ -66,6 +66,25 @@ def _prerequisite_package(root: Path) -> Path:
     return package
 
 
+def _runtime_bundle(root: Path, component_id: str, entry_point: str) -> Path:
+    bundle = root / component_id
+    target = bundle.joinpath(*entry_point.split("/"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"export const component = '{component_id}';\n", encoding="utf-8")
+    payload = target.read_bytes()
+    (bundle / "runtime-inventory.json").write_text(json.dumps({
+        "schemaVersion": 1,
+        "componentId": component_id,
+        "entryPoint": entry_point,
+        "files": [{
+            "path": entry_point,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size": len(payload),
+        }],
+    }, sort_keys=True), encoding="utf-8")
+    return bundle
+
+
 def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_path: Path) -> None:
     files = _client_package(tmp_path)
     release = tmp_path / "release"
@@ -83,7 +102,7 @@ def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_
     public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(profile["verifyingKey"]))
     assert verify_detached(manifest_bytes, signature, public_key)
     assert result["assetCount"] == 2
-    assert manifest["minimum_launcher_version"] == "0.0.32"
+    assert manifest["minimum_launcher_version"] == "0.0.33"
     assert profile["label"] == "LOCAL STAFF TEST"
     assert profile["apiOrigin"] == "http://127.0.0.1:33080/"
     assert profile["websocketOrigin"] == "ws://127.0.0.1:33080/"
@@ -153,6 +172,43 @@ def test_capsule_rejects_tampered_or_extra_prerequisite_package_files(tmp_path: 
     assert not (tmp_path / "release").exists()
 
 
+def test_capsule_signs_runtime_bundle_ids_hashes_and_fixed_artifact_routes(tmp_path: Path) -> None:
+    backend = _runtime_bundle(
+        tmp_path, "veloria-local-backend", "backend/dist/local-staff/server.js"
+    )
+    skymp = _runtime_bundle(tmp_path, "skymp-server", "server/dist_back/skymp5-server.js")
+    compose = tmp_path / "compose.yaml"
+    compose.write_text("name: veloria-local-world\nservices: {}\n", encoding="utf-8")
+    release = tmp_path / "release-runtime"
+
+    build_local_test_capsule(
+        files_root=_client_package(tmp_path),
+        output_directory=release,
+        source_date_epoch=1_723_168_800,
+        backend_runtime_root=backend,
+        skymp_server_root=skymp,
+        compose_path=compose,
+    )
+
+    profile = json.loads((release / "local-test-profile.json").read_text(encoding="utf-8"))
+    assert [record["componentId"] for record in profile["runtimeBundles"]] == [
+        "local-world-compose", "skymp-server", "veloria-local-backend"
+    ]
+    assert all("path" not in record and len(record["sha256"]) == 64 for record in profile["runtimeBundles"])
+    assert (release / "packages" / "veloria-local-backend.zip").is_file()
+    assert (release / "packages" / "skymp-server.zip").is_file()
+    assert (release / "packages" / "local-world-compose.yaml").is_file()
+    manifest = json.loads((release / "manifest-v2.json").read_text(encoding="utf-8"))
+    assert manifest["runtime_bundles"] == profile["runtimeBundles"]
+    assert profile["artifactRoutes"] == [
+        "/manifest-v2.json", "/manifest-v2.sig",
+        "/files/Data/Platform/Plugins/VeloriaBridge-settings.txt",
+        "/files/Data/Platform/Plugins/VeloriaBridge.js",
+        "/packages/local-world-compose.yaml", "/packages/skymp-server.zip",
+        "/packages/veloria-local-backend.zip",
+    ]
+
+
 def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_installer() -> None:
     root = Path(__file__).resolve().parents[2]
     wrapper = (root / "launcher" / "scripts" / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")
@@ -167,7 +223,15 @@ def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_install
     assert "build-evidence.json" in wrapper
     assert "*.pem" in wrapper
     assert "build_skymp_client.py" in wrapper
+    assert "build_backend_runtime.py" in wrapper
+    assert "build_skymp_server.py" in wrapper
+    assert "writeServerPackage" in wrapper
     assert "--prerequisite-package" in wrapper
+    assert "--backend-runtime" in wrapper
+    assert "--skymp-server" in wrapper
+    assert "--compose" in wrapper
+    assert "tauri-local-resources.json" in wrapper
+    assert "local-release/" in wrapper
     audit = (root / "launcher" / "scripts" / "Test-LocalLauncherRelease.ps1").read_text(
         encoding="utf-8"
     )
@@ -228,7 +292,8 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "set \"bundle=src-tauri\\target\\release\\bundle\\nsis\"\n"
         "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
-        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo new\n",
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     skyrim = fixture / "Skyrim"
@@ -263,6 +328,6 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
     )
     expected_installer = fixture.joinpath(
         "launcher", "src-tauri", "target", "release", "bundle", "nsis",
-        "Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe",
+        "Kingdoms of Veloria Launcher_0.0.33_x64-setup.exe",
     )
     assert evidence["installerSha256"] == hashlib.sha256(expected_installer.read_bytes()).hexdigest()

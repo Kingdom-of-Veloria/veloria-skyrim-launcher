@@ -21,7 +21,7 @@ describe("Local Staff Test operator contract", () => {
       "Install / Verify Veloria Files",
       "Approve Game Link",
       "Invoke-AutomatedPlaytest.ps1",
-      "docker compose --env-file .staff-alpha\\runtime.env -f ops\\staff-alpha\\compose.yaml down",
+      "docker compose --env-file .staff-alpha\\runtime.env -f ops\\staff-alpha\\compose.yaml stop redis mariadb",
     ];
     let cursor = -1;
     for (const item of ordered) {
@@ -38,6 +38,7 @@ describe("Local Staff Test operator contract", () => {
     expect(operations).toContain("GPL-3.0");
     expect(operations).toContain("FAILED — RETRY");
     expect(operations).toContain("preserves existing files");
+    expect(operations).toContain("never runs `down -v`");
     expect(launcher).toContain("Nexus prerequisites are installed manually");
     expect(launcher).toContain("signed SkyMP client package");
     expect(launcher).toContain("Unsigned Local Staff Test installer");

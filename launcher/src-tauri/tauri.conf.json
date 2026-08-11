@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Kingdoms of Veloria Launcher",
-  "version": "0.0.32",
+  "version": "0.0.33",
   "identifier": "com.kingdomsofveloria.launcher",
   "build": {
     "beforeDevCommand": "pnpm dev",
