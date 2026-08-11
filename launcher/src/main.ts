@@ -14,6 +14,7 @@ import {
   type LauncherNavigationEvent,
 } from "./launcher-navigation";
 import { derivePluginPageView } from "./plugin-page-model";
+import { SessionBootstrap } from "./session-bootstrap";
 import { deriveVerificationState, shouldAutoVerify } from "./verification-state";
 import type {
   AccountSession,
@@ -165,6 +166,25 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     state.progress = next.operation.kind === "active" ? next.operation.progress : state.progress;
     paint();
   };
+  const sessionBootstrap = new SessionBootstrap();
+
+  const restoreRememberedSessionIfReady = async (): Promise<void> => {
+    if (disposed || state.session) return;
+    let session: AccountSession | null;
+    try {
+      session = await sessionBootstrap.restore(
+        bridge,
+        state.localStack?.backend === "online",
+      );
+    } catch {
+      return;
+    }
+    if (!disposed && !state.session && session) {
+      state.session = session;
+      state.message = `Welcome back, ${session.username}.`;
+      paint();
+    }
+  };
   let navigation = initialLauncherNavigation;
 
   const refreshLaunchGate = async (): Promise<void> => {
@@ -258,6 +278,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       state.prerequisites = state.operationState.lastCompletedPrerequisites;
       state.officialActionCompletedId = null;
       state.localStack = await bridge.checkLocalStack();
+      await restoreRememberedSessionIfReady();
     }).then(() => autoVerifyAfterScan(installationId));
   };
 
@@ -278,6 +299,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
       state.verification = state.operationState.lastCompletedVerification;
       state.localStack = await bridge.checkLocalStack();
+      await restoreRememberedSessionIfReady();
       await refreshLaunchGate();
       state.message = integrityValid()
         ? "All required managed files passed verification."
@@ -349,6 +371,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
       state.verification = state.operationState.lastCompletedVerification;
       state.localStack = await bridge.checkLocalStack();
+      await restoreRememberedSessionIfReady();
       await refreshLaunchGate();
       state.message = integrityValid()
         ? repairable
@@ -577,6 +600,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.prerequisites = state.operationState.lastCompletedPrerequisites;
         state.officialActionCompletedId = null;
         state.localStack = await bridge.checkLocalStack();
+        await restoreRememberedSessionIfReady();
         state.message = "Installation selected and installed files scanned.";
       }).then(async () => {
         if (selectedInstallationId) await autoVerifyAfterScan(selectedInstallationId);
@@ -663,20 +687,11 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   };
 
   paint();
-  void bridge
-    .restoreSession()
-    .then((session) => {
-      if (!disposed && session) {
-        state.session = session;
-        state.message = `Welcome back, ${session.username}.`;
-        paint();
-      }
-    })
-    .catch(() => undefined);
   void bridge.checkLocalStack().then((stack) => {
     if (!disposed) {
       state.localStack = stack;
       paint();
+      void restoreRememberedSessionIfReady().catch(() => undefined);
     }
   }).catch(() => undefined);
   return {

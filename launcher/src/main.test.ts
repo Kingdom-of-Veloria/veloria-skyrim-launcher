@@ -357,6 +357,46 @@ describe("launcher interface", () => {
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("waits for the local backend before restoring a remembered account", async () => {
+    let resolveStack!: (value: Awaited<ReturnType<LauncherBridge["checkLocalStack"]>>) => void;
+    const checkLocalStack = vi.fn(() => new Promise<Awaited<ReturnType<LauncherBridge["checkLocalStack"]>>>(
+      (resolve) => { resolveStack = resolve; },
+    ));
+    const restoreSession = vi.fn(async () => ({
+      sessionId: "session-1",
+      username: "StaffAlice",
+      role: "staff",
+      whitelisted: true,
+      approvedCharacter: true,
+      refreshExpiresAt: "2099-09-02T12:00:00Z",
+    }));
+    renderLauncher(fakeBridge({ checkLocalStack, restoreSession }), root());
+
+    expect(restoreSession).not.toHaveBeenCalled();
+    resolveStack({
+      backend: "online",
+      skymp: "unavailable",
+      observedAt: "2026-08-11T16:00:00Z",
+      validUntil: "2026-08-11T16:00:15Z",
+    });
+
+    await vi.waitFor(() => expect(restoreSession).toHaveBeenCalledTimes(1));
+    expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("StaffAlice");
+    expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sign out");
+    expect(document.querySelector('[data-field="password"]')).toBeNull();
+  });
+
+  it("does not fail a successful selection when remembered-session restore is unavailable", async () => {
+    const restoreSession = vi.fn(async () => { throw new Error("authentication unavailable"); });
+    renderLauncher(fakeBridge({ restoreSession }), root());
+
+    await click("Select Skyrim");
+
+    expect(document.body.textContent).toContain("Installation selected and installed files scanned.");
+    expect(document.body.textContent).not.toContain("authentication unavailable");
+    expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sign in");
+  });
+
   it("shows verified Veloria files independently while SkyMP keeps Play locked", async () => {
     const incomplete: VerificationSummary = {
       ...validSummary,
