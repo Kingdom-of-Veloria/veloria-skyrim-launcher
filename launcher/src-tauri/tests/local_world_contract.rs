@@ -4,6 +4,9 @@ use veloria_launcher_lib::local_world::contracts::{
     LocalComponentId, LocalComponentSnapshot, LocalComponentState, LocalWorldRequest,
     LocalWorldSnapshot, LocalWorldState,
 };
+use veloria_launcher_lib::local_world::control::{
+    decode_control_request, encode_control_request, MAX_CONTROL_FRAME_BYTES,
+};
 
 #[test]
 fn snapshot_serializes_only_the_closed_sanitized_contract() {
@@ -83,4 +86,77 @@ fn snapshots_require_exact_component_order_and_fresh_times() {
         observed,
     )
     .is_err());
+}
+
+#[test]
+fn authenticated_control_frames_reject_injection_wrong_nonce_and_oversize() {
+    let valid = encode_control_request(
+        veloria_launcher_lib::local_world::contracts::LocalWorldIntent::Start,
+        "private-instance-nonce",
+    )
+    .unwrap();
+    assert_eq!(
+        decode_control_request(&valid, "private-instance-nonce")
+            .unwrap()
+            .schema_version,
+        1
+    );
+    assert!(decode_control_request(&valid, "wrong-nonce").is_err());
+    assert!(decode_control_request(
+        &vec![b'x'; MAX_CONTROL_FRAME_BYTES + 1],
+        "private-instance-nonce"
+    )
+    .is_err());
+    for injected in ["path", "args", "url", "port", "environment", "componentId"] {
+        let mut value: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        value[injected] = json!("hostile");
+        assert!(decode_control_request(
+            &serde_json::to_vec(&value).unwrap(),
+            "private-instance-nonce"
+        )
+        .is_err());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn protected_named_pipe_round_trip_returns_only_a_valid_snapshot() {
+    use veloria_launcher_lib::local_world::contracts::LocalWorldIntent;
+    use veloria_launcher_lib::local_world::control::{decode_control_response, windows_pipe};
+
+    let server = tokio::spawn(async {
+        windows_pipe::serve_one(|request| async move {
+            let decoded = decode_control_request(&request, "private-instance-nonce")?;
+            assert_eq!(decoded.intent, LocalWorldIntent::Snapshot);
+            let observed = Utc::now();
+            let snapshot = LocalWorldSnapshot::new(
+                None,
+                LocalWorldState::Stopped,
+                LocalComponentId::ORDER
+                    .map(|component_id| LocalComponentSnapshot {
+                        component_id,
+                        label: component_id.public_label().to_owned(),
+                        state: LocalComponentState::Stopped,
+                        remediation_code: None,
+                    })
+                    .to_vec(),
+                observed,
+                observed + chrono::Duration::seconds(15),
+            )
+            .unwrap();
+            serde_json::to_vec(&snapshot).map_err(|_| {
+                veloria_launcher_lib::local_world::control::LocalWorldControlError::Invalid
+            })
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let request =
+        encode_control_request(LocalWorldIntent::Snapshot, "private-instance-nonce").unwrap();
+    let response = windows_pipe::exchange(&request).await.unwrap();
+    assert_eq!(
+        decode_control_response(&response).unwrap().state,
+        LocalWorldState::Stopped
+    );
+    server.await.unwrap().unwrap();
 }

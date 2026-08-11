@@ -68,8 +68,8 @@ pub struct LocalComponentSnapshot {
     pub remediation_code: Option<LocalWorldRemediationCode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LocalWorldSnapshot {
     pub operation_id: Option<String>,
     pub state: LocalWorldState,
@@ -94,11 +94,24 @@ impl LocalWorldSnapshot {
         observed_at: DateTime<Utc>,
         valid_until: DateTime<Utc>,
     ) -> Result<Self, LocalWorldContractError> {
-        if valid_until <= observed_at {
+        let snapshot = Self {
+            operation_id,
+            state,
+            components,
+            observed_at,
+            valid_until,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    pub fn validate(&self) -> Result<(), LocalWorldContractError> {
+        if self.valid_until <= self.observed_at {
             return Err(LocalWorldContractError::SnapshotTimeInvalid);
         }
-        if components.len() != LocalComponentId::ORDER.len()
-            || components
+        if self.components.len() != LocalComponentId::ORDER.len()
+            || self
+                .components
                 .iter()
                 .zip(LocalComponentId::ORDER)
                 .any(|(actual, expected)| {
@@ -107,17 +120,11 @@ impl LocalWorldSnapshot {
         {
             return Err(LocalWorldContractError::ComponentContractInvalid);
         }
-        Ok(Self {
-            operation_id,
-            state,
-            components,
-            observed_at,
-            valid_until,
-        })
+        Ok(())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalWorldIntent {
     Snapshot,
@@ -126,7 +133,7 @@ pub enum LocalWorldIntent {
     Stop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LocalWorldRequest {
     pub schema_version: u32,

@@ -172,3 +172,16 @@ fn local_commands_accept_only_opaque_installation_identity_and_no_endpoint_or_ex
     assert!(!source.contains("powershell.exe"));
     assert!(!source.contains("auth-data-no-load.js\", b"));
 }
+
+#[test]
+fn local_world_commands_are_feature_gated_and_accept_no_paths_or_process_arguments() {
+    let source = include_str!("../src/commands.rs");
+    for command in ["get_local_world", "start_local_world", "retry_local_world", "stop_local_world"] {
+        let marker = format!("#[cfg(feature = \"local-staff-test\")]\n#[tauri::command]\npub async fn {command}");
+        assert!(source.contains(&marker), "{command} must remain local-profile-only");
+    }
+    let control = include_str!("../src/local_world/control.rs");
+    assert!(!control.contains("pub path:"));
+    assert!(!control.contains("pub args:"));
+    assert!(!control.contains("pub command:"));
+}

@@ -23,6 +23,10 @@ use crate::launch::{
 };
 use crate::local_profile::LocalTestProfile;
 use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
+#[cfg(feature = "local-staff-test")]
+use crate::local_world::contracts::{LocalWorldIntent, LocalWorldSnapshot};
+#[cfg(feature = "local-staff-test")]
+use crate::local_world::control::LocalWorldControlClient;
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::package_install::{bundle_for_component, install_package_from_stream};
 use crate::prerequisites::{
@@ -197,6 +201,8 @@ pub struct LauncherState {
     local_stack_readiness: Mutex<Option<LocalStackReadiness>>,
     current_release_id: Mutex<Option<String>>,
     awaiting_game_link: AtomicBool,
+    #[cfg(feature = "local-staff-test")]
+    local_world_control: Mutex<Option<LocalWorldControlClient>>,
 }
 
 impl std::fmt::Debug for LauncherState {
@@ -266,7 +272,15 @@ impl LauncherState {
             local_stack_readiness: Mutex::new(None),
             current_release_id: Mutex::new(None),
             awaiting_game_link: AtomicBool::new(false),
+            #[cfg(feature = "local-staff-test")]
+            local_world_control: Mutex::new(None),
         }
+    }
+
+    #[cfg(feature = "local-staff-test")]
+    pub fn set_local_world_control(&self, client: LocalWorldControlClient) -> Result<(), CommandError> {
+        *self.local_world_control.lock().map_err(|_| state_unavailable())? = Some(client);
+        Ok(())
     }
 
     pub fn for_test() -> Self {
@@ -893,6 +907,44 @@ pub async fn check_local_stack(
         .lock()
         .map_err(|_| state_unavailable())? = Some(readiness.clone());
     Ok(readiness)
+}
+
+#[cfg(feature = "local-staff-test")]
+async fn local_world_request(
+    state: &LauncherState,
+    intent: LocalWorldIntent,
+) -> Result<LocalWorldSnapshot, CommandError> {
+    let client = state
+        .local_world_control
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .clone()
+        .ok_or_else(state_unavailable)?;
+    client.request(intent).await.map_err(|_| state_unavailable())
+}
+
+#[cfg(feature = "local-staff-test")]
+#[tauri::command]
+pub async fn get_local_world(state: State<'_, LauncherState>) -> Result<LocalWorldSnapshot, CommandError> {
+    local_world_request(&state, LocalWorldIntent::Snapshot).await
+}
+
+#[cfg(feature = "local-staff-test")]
+#[tauri::command]
+pub async fn start_local_world(state: State<'_, LauncherState>) -> Result<LocalWorldSnapshot, CommandError> {
+    local_world_request(&state, LocalWorldIntent::Start).await
+}
+
+#[cfg(feature = "local-staff-test")]
+#[tauri::command]
+pub async fn retry_local_world(state: State<'_, LauncherState>) -> Result<LocalWorldSnapshot, CommandError> {
+    local_world_request(&state, LocalWorldIntent::Retry).await
+}
+
+#[cfg(feature = "local-staff-test")]
+#[tauri::command]
+pub async fn stop_local_world(state: State<'_, LauncherState>) -> Result<LocalWorldSnapshot, CommandError> {
+    local_world_request(&state, LocalWorldIntent::Stop).await
 }
 
 #[tauri::command]

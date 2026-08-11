@@ -42,8 +42,37 @@ pub fn run() {
         builder
     };
 
+    let builder = builder.plugin(tauri_plugin_process::init());
+
+    #[cfg(feature = "local-staff-test")]
     builder
-        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            commands::login,
+            commands::restore_session,
+            commands::logout,
+            commands::get_account_readiness,
+            commands::approve_game_link,
+            commands::select_game_directory,
+            commands::inspect_prerequisites,
+            commands::scan_prerequisites,
+            prerequisite_actions::open_prerequisite_action,
+            commands::check_local_stack,
+            commands::get_local_world,
+            commands::start_local_world,
+            commands::retry_local_world,
+            commands::stop_local_world,
+            commands::get_launch_gate,
+            commands::verify_installation,
+            commands::repair_installation,
+            commands::install_signed_prerequisite,
+            commands::launch_game,
+            commands::get_operation_status,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Kingdoms of Veloria launcher");
+
+    #[cfg(not(feature = "local-staff-test"))]
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::login,
             commands::restore_session,
