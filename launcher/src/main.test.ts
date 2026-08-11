@@ -337,6 +337,27 @@ describe("launcher interface", () => {
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("shows verified Veloria files independently while SkyMP keeps Play locked", async () => {
+    const incomplete: VerificationSummary = {
+      ...validSummary,
+      readiness: {
+        skseReady: true,
+        skympReady: false,
+        missingComponents: ["Data/Platform/Plugins/skymp5-client.js"],
+        blockingReasons: ["Install the Veloria SkyMP client."],
+      },
+    };
+    renderLauncher(fakeBridge({ verifyInstallation: vi.fn(async () => incomplete) }), root());
+
+    await click("Select Skyrim");
+    await click("Verify Veloria Files");
+
+    const bridgeGate = document.querySelector('[data-gate-id="veloria-bridge"]');
+    expect(bridgeGate?.querySelector("[data-status-text]")?.textContent).toBe("VERIFIED");
+    expect(bridgeGate?.classList.contains("tone-ready")).toBe(true);
+    expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("ignores stale progress messages", async () => {
     const bridge = fakeBridge({
       verifyInstallation: vi.fn(async (_id, onProgress) => {

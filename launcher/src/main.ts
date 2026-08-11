@@ -251,8 +251,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       ...state.launchGate,
       accountReady: state.launchGate.accountReady && accountReady(),
       prerequisitesReady: state.launchGate.prerequisitesReady
-        && Boolean(state.prerequisites?.gates.every((gate) => gate.state === "ready")),
-      veloriaFilesReady: state.launchGate.veloriaFilesReady && ready,
+        && Boolean(state.prerequisites?.gates.every((gate) => gate.state === "ready"))
+        && state.verification?.readiness.skseReady === true
+        && state.verification?.readiness.skympReady === true,
+      veloriaFilesReady: state.launchGate.veloriaFilesReady && integrityValid(),
     } : null;
     const localView = deriveLocalLauncherView({
       launchGate,
