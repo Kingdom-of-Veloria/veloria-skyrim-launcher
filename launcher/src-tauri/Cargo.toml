@@ -1,6 +1,6 @@
 [package]
 name = "veloria-launcher"
-version = "0.0.31"
+version = "0.0.32"
 description = "Kingdoms of Veloria launcher integrity foundation"
 edition = "2021"
 rust-version = "1.77.2"

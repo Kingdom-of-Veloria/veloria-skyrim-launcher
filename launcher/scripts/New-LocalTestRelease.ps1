@@ -65,7 +65,7 @@ try {
         (Get-FileHash -Algorithm SHA256 -LiteralPath $productionManifest).Hash -ne $manifestBefore -or
         (Get-FileHash -Algorithm SHA256 -LiteralPath $productionSignature).Hash -ne $signatureBefore
     ) { throw 'production_launcher_trust_changed' }
-    $installerPath = Join-Path $repositoryRoot 'launcher\src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe'
+    $installerPath = Join-Path $repositoryRoot 'launcher\src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe'
     $installer = Get-Item -LiteralPath $installerPath -ErrorAction SilentlyContinue
     if ($null -eq $installer) { throw 'local_installer_missing' }
     $evidence = @{
