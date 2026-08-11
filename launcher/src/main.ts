@@ -14,6 +14,7 @@ import {
   type LauncherNavigationEvent,
 } from "./launcher-navigation";
 import { derivePluginPageView } from "./plugin-page-model";
+import { buildLocalWorldView } from "./local-world-model";
 import { SessionBootstrap } from "./session-bootstrap";
 import { deriveVerificationState, shouldAutoVerify } from "./verification-state";
 import type {
@@ -22,6 +23,7 @@ import type {
   LaunchReceipt,
   LaunchGateSnapshot,
   LocalStackReadiness,
+  LocalWorldSnapshot,
   PrerequisiteSummary,
   ProgressEvent,
   SelectedInstallation,
@@ -80,6 +82,7 @@ interface ViewState {
   gameLaunched: boolean;
   prerequisites: PrerequisiteSummary | null;
   localStack: LocalStackReadiness | null;
+  localWorld: LocalWorldSnapshot | null;
   launchGate: LaunchGateSnapshot | null;
   officialActionCompletedId: string | null;
   message: string;
@@ -147,6 +150,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     gameLaunched: false,
     prerequisites: null,
     localStack: null,
+    localWorld: null,
     launchGate: null,
     officialActionCompletedId: null,
     message: "Select your Skyrim installation to begin.",
@@ -410,6 +414,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       verificationValid: verificationState.valid,
       verificationFresh: verificationState.fresh,
     });
+    const localWorldView = buildLocalWorldView(state.localWorld, Date.now());
     const pluginPage = derivePluginPageView({
       gates: localView.gates,
       prerequisites: state.prerequisites,
@@ -511,7 +516,19 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <p class="panel-kicker">ACCOUNT</p>
               ${state.session ? `<strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong><small>${accountReady() ? "Paired security" : state.session.whitelisted ? "Approved character required" : "Whitelist required"}</small><button class="text-button" data-action="logout" type="button" aria-busy="${state.busy === "auth"}">Sign out</button>` : `<form class="compact-login" data-action="login"><input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" aria-label="Username or email" required><input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" aria-label="Password" required><label class="remember"><input data-field="remember" type="checkbox" checked> Remember securely</label><button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button></form>`}
             </section>
-            <section class="side-card glass-panel" data-testid="local-world-card"><p class="panel-kicker">LOCAL WORLD</p><strong>${state.localStack?.backend === "online" ? "Backend ready" : "Backend offline"}</strong><small>MariaDB · Redis · SkyMP</small></section>
+            <section class="side-card glass-panel" data-testid="local-world-card">
+              <details class="local-world-details" open>
+                <summary><span class="panel-kicker">LOCAL WORLD</span><strong>${escapeHtml(localWorldView.statusText)}</strong></summary>
+                <div class="local-world-services" data-testid="local-world-components">
+                  ${localWorldView.components.map((component) => `<div class="local-world-service local-world-${component.tone}"><span>${escapeHtml(component.label)}</span><strong>${escapeHtml(component.statusText)}</strong>${component.remediation ? `<small>${escapeHtml(component.remediation)}</small>` : ""}</div>`).join("")}
+                </div>
+                <div class="local-world-actions">
+                  <button class="button" data-action="start-local-world" type="button" ${localWorldView.startEnabled ? "" : "disabled"}>Start</button>
+                  <button class="button" data-action="retry-local-world" type="button" ${localWorldView.retryEnabled ? "" : "disabled"}>Retry</button>
+                  <button class="button" data-action="stop-local-world" type="button" ${localWorldView.stopEnabled ? "" : "disabled"}>Stop</button>
+                </div>
+              </details>
+            </section>
           </aside>
 
           <section class="play-zone"><button class="play-control" data-action="play" type="button" aria-busy="${state.busy === "launch"}" ${!localView.playEnabled || state.busy ? "disabled" : ""}>${localView.playLabel}</button></section>

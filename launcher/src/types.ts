@@ -118,6 +118,49 @@ export interface LocalStackReadiness {
   validUntil: string;
 }
 
+export type LocalComponentId =
+  | "mariadb"
+  | "redis"
+  | "fastify"
+  | "artifact_server"
+  | "skymp";
+
+export type LocalComponentState =
+  | "stopped"
+  | "starting"
+  | "ready"
+  | "needs_attention"
+  | "stopping";
+
+export type LocalWorldState = LocalComponentState;
+
+export type LocalWorldRemediationCode =
+  | "profile_invalid"
+  | "runtime_invalid"
+  | "docker_unavailable"
+  | "database_unavailable"
+  | "cache_unavailable"
+  | "backend_unavailable"
+  | "artifact_server_unavailable"
+  | "skymp_unavailable"
+  | "operation_in_progress"
+  | "stop_incomplete";
+
+export interface LocalComponentSnapshot {
+  componentId: LocalComponentId;
+  label: string;
+  state: LocalComponentState;
+  remediationCode: LocalWorldRemediationCode | null;
+}
+
+export interface LocalWorldSnapshot {
+  operationId: string | null;
+  state: LocalWorldState;
+  components: readonly LocalComponentSnapshot[];
+  observedAt: string;
+  validUntil: string;
+}
+
 export interface LaunchGateSnapshot {
   profileReady: boolean;
   localStackReady: boolean;

@@ -22,3 +22,11 @@ it("keeps plugin rows within the viewport and their text status visible at narro
     /@media\s*\(max-width:\s*560px\)[^{]*\{[\s\S]*?\.plugin-row-status\s*\{[^}]*display:\s*inline/s,
   );
 });
+
+it("keeps the expanded Local World services bounded and independently scrollable", async () => {
+  const css = new TextDecoder().decode(await readFile("src/styles.css"));
+
+  expect(css).toContain(".local-world-services");
+  expect(css).toMatch(/\.local-world-services\s*\{[^}]*overflow-y:\s*auto/isu);
+  expect(css).toMatch(/\.local-world-services\s*\{[^}]*max-height:/isu);
+});

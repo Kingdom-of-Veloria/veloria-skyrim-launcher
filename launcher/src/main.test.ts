@@ -743,6 +743,11 @@ describe("launcher interface", () => {
     expect(document.querySelectorAll('[data-testid="readiness-gate"]')).toHaveLength(9);
     expect(document.querySelector('[data-testid="account-card"]')).toBeTruthy();
     expect(document.querySelector('[data-testid="local-world-card"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="local-world-components"]')?.textContent).toContain("MariaDB");
+    expect(document.querySelector('[data-testid="local-world-components"]')?.textContent).toContain("Artifact Server");
+    expect(document.querySelector('[data-action="start-local-world"]')).toBeTruthy();
+    expect(document.querySelector('[data-action="retry-local-world"]')).toBeTruthy();
+    expect(document.querySelector('[data-action="stop-local-world"]')).toBeTruthy();
     expect(document.querySelector('[data-action="play"]')?.textContent).toContain("PLAY LOCKED");
     expect(document.querySelector('[data-testid="raw-path"]')).toBeNull();
     expect(document.querySelector('.secondary-dashboard')).toBeNull();

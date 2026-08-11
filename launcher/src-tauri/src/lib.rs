@@ -5,6 +5,8 @@ pub mod credentials;
 pub mod launch;
 pub mod local_profile;
 pub mod local_stack;
+#[cfg(feature = "local-staff-test")]
+pub mod local_world;
 pub mod manifest;
 pub mod package_install;
 pub mod paths;

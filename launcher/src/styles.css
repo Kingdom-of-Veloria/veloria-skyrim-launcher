@@ -69,6 +69,21 @@ button, input { font: inherit; }
 .side-card { display: grid; gap: 5px; padding: 14px; }
 .side-card strong { font-size: .78rem; }
 .side-card small { color: #93aaae; font-size: .65rem; line-height: 1.35; }
+.local-world-details { min-width: 0; }
+.local-world-details > summary { display: grid; gap: 4px; cursor: pointer; list-style-position: inside; }
+.local-world-details > summary .panel-kicker { margin: 0; }
+.local-world-services { display: grid; gap: 6px; max-height: min(260px,36vh); margin-top: 10px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.local-world-service { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 3px 8px; padding: 8px; border-left: 3px solid #61757a; background: rgba(11,30,37,.86); }
+.local-world-service > span { min-width: 0; font-size: .7rem; font-weight: 700; overflow-wrap: anywhere; }
+.local-world-service > strong { font-size: .55rem; letter-spacing: .06em; text-transform: uppercase; }
+.local-world-service > small { grid-column: 1 / -1; }
+.local-world-ready { border-left-color: #62dcb1; }
+.local-world-ready > strong { color: #73e5ba; }
+.local-world-working { border-left-color: #55cdd6; }
+.local-world-working > strong { color: #6bdae2; }
+.local-world-attention { border-left-color: #e3b45f; }
+.local-world-attention > strong { color: #f0c873; }
+.local-world-actions { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 5px; margin-top: 9px; }
 .compact-login { display: grid; gap: 7px; }
 .compact-login input, .game-link-controls input { min-width: 0; padding: 9px 10px; color: #eef8f8; border: 1px solid #36535c; background: #06151c; }
 .remember { display: flex; gap: 6px; align-items: center; color: #9bb0b3; font-size: .62rem; }
