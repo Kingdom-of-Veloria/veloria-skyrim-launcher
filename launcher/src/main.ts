@@ -244,6 +244,94 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     }
   };
 
+  const scanInstalledFiles = (): void => {
+    if (!state.installation) return;
+    void run("scan", async () => {
+      const prerequisites = await bridge.scanPrerequisites(
+        state.installation!.installationId,
+        acceptProgress,
+      );
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_completed",
+        operation: "scan",
+        prerequisites,
+      });
+      state.prerequisites = state.operationState.lastCompletedPrerequisites;
+      state.officialActionCompletedId = null;
+      state.localStack = await bridge.checkLocalStack();
+    });
+  };
+
+  const installSignedComponent = (componentId: string): void => {
+    if (!state.installation) return;
+    void run("install-prerequisite", async () => {
+      const prerequisites = await bridge.installSignedPrerequisite(
+        state.installation!.installationId,
+        componentId === "skymp-settings" ? "skymp-client" : componentId,
+        acceptProgress,
+      );
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_completed",
+        operation: "install",
+        prerequisites,
+      });
+      state.prerequisites = state.operationState.lastCompletedPrerequisites;
+      state.verification = null;
+      state.launchGate = null;
+      state.officialActionCompletedId = null;
+    });
+  };
+
+  const openOfficialComponent = (componentId: string): void => {
+    void run("prerequisite-action", async () => {
+      await bridge.openPrerequisiteAction(componentId);
+      state.officialActionCompletedId = componentId;
+    });
+  };
+
+  const verifyManagedFiles = (): void => {
+    if (!state.installation) return;
+    void run("verify", async () => {
+      const verification = await bridge.verifyInstallation(
+        state.installation!.installationId,
+        acceptProgress,
+      );
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_completed",
+        operation: "verify",
+        verification,
+      });
+      state.verification = state.operationState.lastCompletedVerification;
+      state.localStack = await bridge.checkLocalStack();
+      await refreshLaunchGate();
+      state.message = integrityValid()
+        ? "All required managed files passed verification."
+        : "One or more required managed files need repair.";
+    });
+  };
+
+  const repairManagedFiles = (): void => {
+    if (!state.installation || !state.verification) return;
+    void run("repair", async () => {
+      const verification = await bridge.repairInstallation(
+        state.installation!.installationId,
+        state.verification!.verificationId,
+        acceptProgress,
+      );
+      state.operationState = reduceLauncherState(state.operationState, {
+        type: "operation_completed",
+        operation: "repair",
+        verification,
+      });
+      state.verification = state.operationState.lastCompletedVerification;
+      state.localStack = await bridge.checkLocalStack();
+      await refreshLaunchGate();
+      state.message = integrityValid()
+        ? "Repair completed and all managed files are valid."
+        : "Repair finished, but verification still reports a blocking issue.";
+    });
+  };
+
   const paint = (): void => {
     if (disposed) return;
     const validCount = state.verification?.report.components.filter(
@@ -349,11 +437,11 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
                   <h3 id="plugin-group-${group.id}">${group.label}</h3>
                   <div class="gate-stack">
                     ${group.rows.map((row) => `
-                      <button class="readiness-gate" data-plugin-id="${row.id}" type="button" aria-expanded="${expandedPlugin?.id === row.id}">
-                        <span class="gate-copy"><strong>${escapeHtml(row.label)}</strong><small>${escapeHtml(row.summary)}</small></span>
+                      <div class="readiness-gate">
+                        <button data-plugin-id="${row.id}" type="button" aria-expanded="${expandedPlugin?.id === row.id}" aria-controls="plugin-detail-${row.id}">${escapeHtml(row.label)}</button>
                         <span class="gate-status">${escapeHtml(row.status)}</span>
-                      </button>
-                      ${expandedPlugin?.id === row.id ? `<div id="plugin-detail-${row.id}" class="plugin-remediation" role="region" aria-live="polite"><strong>${escapeHtml(row.label)}</strong><p>${escapeHtml(row.remediation)}</p>${expandedPluginAction ? `<button class="button secondary" data-action="plugin-action" type="button" ${state.busy ? "disabled" : ""}>${escapeHtml(expandedPluginAction.label)}</button>` : ""}</div>` : ""}
+                      </div>
+                      ${expandedPlugin?.id === row.id ? `<div id="plugin-detail-${row.id}" class="plugin-remediation" data-testid="plugin-details" role="region" aria-live="polite"><p>${escapeHtml(row.summary)}</p><p>${escapeHtml(row.remediation)}</p>${row.observedVersion ? `<p>Installed version: ${escapeHtml(row.observedVersion)}</p>` : ""}${row.expectedVersion ? `<p>Required version: ${escapeHtml(row.expectedVersion)}</p>` : ""}${expandedPluginAction ? `<button class="button secondary" data-action="plugin-action" type="button" ${state.busy ? "disabled" : ""}>${escapeHtml(expandedPluginAction.label)}</button>` : ""}</div>` : ""}
                     `).join("")}
                   </div>
                 </section>
@@ -420,44 +508,15 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
     });
 
-    const installSignedPackage = (componentId: string): void => {
-      if (!state.installation) return;
-      void run("install-prerequisite", async () => {
-        const prerequisites = await bridge.installSignedPrerequisite(
-          state.installation!.installationId,
-          componentId === "skymp-settings" ? "skymp-client" : componentId,
-          acceptProgress,
-        );
-        state.operationState = reduceLauncherState(state.operationState, {
-          type: "operation_completed",
-          operation: "install",
-          prerequisites,
-        });
-        state.prerequisites = state.operationState.lastCompletedPrerequisites;
-        state.verification = null;
-        state.launchGate = null;
-        state.officialActionCompletedId = null;
-        state.message = "Signed SkyMP package installed. Verify Veloria files when ready.";
-      });
-    };
-
-    const openOfficialPrerequisite = (componentId: string): void => {
-      void run("prerequisite-action", async () => {
-        await bridge.openPrerequisiteAction(componentId);
-        state.officialActionCompletedId = componentId;
-        state.message = "Official prerequisite destination opened. Install it, then scan again.";
-      });
-    };
-
     root.querySelector('[data-action="install-skyrim"]')?.addEventListener("click", () => {
-      openOfficialPrerequisite("skyrim-runtime");
+      openOfficialComponent("skyrim-runtime");
     });
     root.querySelector('[data-action="install-prerequisites"]')?.addEventListener("click", () => {
       if (!pendingPrerequisite) return;
       if (pendingPrerequisite.action === "install-signed-package") {
-        installSignedPackage(pendingPrerequisite.componentId);
+        installSignedComponent(pendingPrerequisite.componentId);
       } else if (pendingPrerequisite.action === "open-official-page") {
-        openOfficialPrerequisite(pendingPrerequisite.componentId);
+        openOfficialComponent(pendingPrerequisite.componentId);
       }
     });
 
@@ -483,43 +542,29 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
     });
     root.querySelector('[data-action="scan-prerequisites"]')?.addEventListener("click", () => {
-      if (!state.installation) return;
-      void run("scan", async () => {
-        const prerequisites = await bridge.scanPrerequisites(
-          state.installation!.installationId,
-          acceptProgress,
-        );
-        state.operationState = reduceLauncherState(state.operationState, {
-          type: "operation_completed",
-          operation: "scan",
-          prerequisites,
-        });
-        state.prerequisites = state.operationState.lastCompletedPrerequisites;
-        state.officialActionCompletedId = null;
-        state.message = "Installed prerequisite files scanned.";
-      });
+      scanInstalledFiles();
     });
     root.querySelector('[data-action="plugin-action"]')?.addEventListener("click", () => {
       if (!expandedPlugin || !expandedPluginAction) return;
       const action = expandedPluginAction.kind;
       if (action === "verify-managed") {
-        (root.querySelector('[data-action="verify"]') as HTMLButtonElement | null)?.click();
+        verifyManagedFiles();
         return;
       }
       if (action === "repair-managed") {
-        (root.querySelector('[data-action="repair"]') as HTMLButtonElement | null)?.click();
+        repairManagedFiles();
         return;
       }
       if (action === "scan-again") {
-        (root.querySelector('[data-action="scan-prerequisites"]') as HTMLButtonElement | null)?.click();
+        scanInstalledFiles();
         return;
       }
       if (action === "install-signed-package") {
-        installSignedPackage(expandedPlugin.componentId);
+        installSignedComponent(expandedPlugin.componentId);
         return;
       }
       if (action === "open-official-page" || action === "install-skyrim") {
-        openOfficialPrerequisite(expandedPlugin.componentId);
+        openOfficialComponent(expandedPlugin.componentId);
       }
     });
     root.querySelector('[data-action="login"]')?.addEventListener("submit", (event) => {
@@ -546,45 +591,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
     });
     root.querySelector('[data-action="verify"]')?.addEventListener("click", () => {
-      if (!state.installation) return;
-      void run("verify", async () => {
-        const verification = await bridge.verifyInstallation(
-          state.installation!.installationId,
-          acceptProgress,
-        );
-        state.operationState = reduceLauncherState(state.operationState, {
-          type: "operation_completed",
-          operation: "verify",
-          verification,
-        });
-        state.verification = state.operationState.lastCompletedVerification;
-        state.localStack = await bridge.checkLocalStack();
-        await refreshLaunchGate();
-        state.message = integrityValid()
-          ? "All required managed files passed verification."
-          : "One or more required managed files need repair.";
-      });
+      verifyManagedFiles();
     });
     root.querySelector('[data-action="repair"]')?.addEventListener("click", () => {
-      if (!state.installation || !state.verification) return;
-      void run("repair", async () => {
-        const verification = await bridge.repairInstallation(
-          state.installation!.installationId,
-          state.verification!.verificationId,
-          acceptProgress,
-        );
-        state.operationState = reduceLauncherState(state.operationState, {
-          type: "operation_completed",
-          operation: "repair",
-          verification,
-        });
-        state.verification = state.operationState.lastCompletedVerification;
-        state.localStack = await bridge.checkLocalStack();
-        await refreshLaunchGate();
-        state.message = integrityValid()
-          ? "Repair completed and all managed files are valid."
-          : "Repair finished, but verification still reports a blocking issue.";
-      });
+      repairManagedFiles();
     });
     root.querySelector('[data-action="play"]')?.addEventListener("click", () => {
       if (!clientReady() || !state.session || !state.installation || !state.verification) return;

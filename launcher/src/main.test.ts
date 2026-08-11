@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { createTauriBridge, renderLauncher, type LauncherBridge } from "./main";
-import type { ProgressEvent, VerificationSummary } from "./types";
+import type { PrerequisiteSummary, ProgressEvent, VerificationSummary } from "./types";
 
 const validSummary: VerificationSummary = {
   operationId: "operation-1",
@@ -105,6 +105,16 @@ async function click(label: string): Promise<void> {
     );
     expect(current?.getAttribute("aria-busy")).not.toBe("true");
   });
+}
+
+async function openPlugin(label: string): Promise<void> {
+  if (tab("Plugins").getAttribute("aria-selected") !== "true") await click("Plugins");
+  await click(label);
+}
+
+async function selectAndScan(): Promise<void> {
+  await click("Select Skyrim");
+  await click("Scan Installed Files");
 }
 
 function tab(label: "Readiness" | "Plugins"): HTMLButtonElement {
@@ -671,6 +681,34 @@ describe("launcher interface", () => {
     expect(focusable).toContain("identity");
     expect(focusable.indexOf("identity")).toBeLessThan(focusable.indexOf("play"));
     expect(document.querySelector("[tabindex]:not([tabindex='0']):not([tabindex='-1'])")).toBeNull();
+  });
+
+  it("renders one expanded row and routes only its reviewed action", async () => {
+    const open = vi.fn(async () => undefined);
+    renderLauncher(fakeBridge({ openPrerequisiteAction: open }), root());
+    await selectAndScan();
+    await click("Plugins");
+    await click("Skyrim Platform 2.9.0");
+    expect(document.querySelectorAll('[data-testid="plugin-details"]')).toHaveLength(1);
+    await click("Open Official Page");
+    expect(open).toHaveBeenCalledWith("skyrim-platform");
+  });
+
+  it("uses existing signed install and managed verification commands", async () => {
+    const installedSummary: PrerequisiteSummary = { gates: [
+      { componentId: "skymp-client", state: "ready", summary: "Prerequisite verified.", remediation: "No action required.", action: "none" },
+      { componentId: "skymp-settings", state: "ready", summary: "Prerequisite verified.", remediation: "No action required.", action: "none" },
+    ] };
+    const install = vi.fn(async () => installedSummary);
+    const verify = vi.fn(async () => validSummary);
+    renderLauncher(fakeBridge({ installSignedPrerequisite: install, verifyInstallation: verify }), root());
+    await selectAndScan();
+    await openPlugin("Veloria SkyMP client");
+    await click("Install Signed Package");
+    expect(install).toHaveBeenCalledWith("installation-1", "skymp-client", expect.any(Function));
+    await openPlugin("Veloria bridge files");
+    await click("Verify Veloria Files");
+    expect(verify).toHaveBeenCalledTimes(1);
   });
 
   it("switches tabs with ArrowRight and keeps account controls mounted", async () => {

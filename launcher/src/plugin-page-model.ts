@@ -43,6 +43,16 @@ const dependencies: readonly ReadinessGateView["id"][] = [
 ];
 
 const signedPackageComponentIds = new Set(["skymp-client", "skymp-settings"]);
+const reviewedCatalogActions = new Map<string, PrerequisiteAction>([
+  ["skyrim-runtime", "install-skyrim"],
+  ["skse", "open-official-page"],
+  ["address-library", "open-official-page"],
+  ["sse-engine-fixes", "open-official-page"],
+  ["skyrim-platform", "open-official-page"],
+  ["skymp-client", "install-signed-package"],
+  ["skymp-settings", "install-signed-package"],
+  ["open-cities-order", "open-official-page"],
+]);
 
 export function derivePluginPageView(input: PluginPageInput): PluginPageView {
   const gates = new Map(input.gates.map((gate) => [gate.id, gate]));
@@ -114,7 +124,10 @@ function actionForPrerequisite(
   componentId: string,
   action: PrerequisiteAction,
 ): PluginRowView["action"] {
-  if (action === "none") return null;
+  if (action === "none") {
+    const reviewedAction = reviewedCatalogActions.get(componentId);
+    return reviewedAction ? actionForPrerequisite(componentId, reviewedAction) : null;
+  }
   if (action === "open-official-page" || action === "install-skyrim") {
     return { kind: action, label: "Open Official Page" };
   }
