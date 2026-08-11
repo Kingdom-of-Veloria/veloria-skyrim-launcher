@@ -105,6 +105,7 @@ export interface PrerequisiteGate {
 
 export interface PrerequisiteSummary {
   gates: PrerequisiteGate[];
+  managedFilesPresent?: boolean;
 }
 
 export type LocalServiceState = "online" | "not_ready" | "unavailable" | "profile_expired";

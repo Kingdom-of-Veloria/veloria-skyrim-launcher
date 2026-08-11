@@ -77,6 +77,21 @@ describe("local launcher view model", () => {
     expect(view.gates.at(-1)).toMatchObject({ tone: "checking", progressPercent: 75 });
   });
 
+  it("distinguishes installed managed files that still require fresh verification", () => {
+    const view = deriveLocalLauncherView({
+      ...readyState,
+      launchGate: { ...readyState.launchGate!, veloriaFilesReady: false, verificationFresh: false },
+      prerequisites: { ...readyState.prerequisites!, managedFilesPresent: true },
+    });
+
+    expect(view.gates.at(-1)).toMatchObject({
+      summary: "Installed — verification required.",
+      statusText: "VERIFY",
+      tone: "attention",
+    });
+    expect(view.playEnabled).toBe(false);
+  });
+
   it("uses an accessible indeterminate state while preparing a signed manifest", () => {
     const view = deriveLocalLauncherView({
       ...readyState,

@@ -133,18 +133,38 @@ export function deriveLocalLauncherView(input: LocalLauncherState): LocalLaunche
         componentId: "veloria-bridge",
         action: "none",
       }
-    : {
+    : input.launchGate?.veloriaFilesReady
+      ? {
         id: "veloria-bridge",
         label: "Veloria bridge files",
-        summary: input.launchGate?.veloriaFilesReady
-          ? "Signed Veloria files verified."
-          : "Veloria files require verification.",
-        remediation: "Verify or repair Veloria-owned files.",
-        tone: input.launchGate?.veloriaFilesReady ? "ready" : "blocked",
-        statusText: input.launchGate?.veloriaFilesReady ? "VERIFIED" : "LOCKED",
+        summary: "Signed Veloria files verified.",
+        remediation: "No action required.",
+        tone: "ready",
+        statusText: "VERIFIED",
         componentId: "veloria-bridge",
         action: "none",
-      };
+      }
+      : input.prerequisites?.managedFilesPresent
+        ? {
+            id: "veloria-bridge",
+            label: "Veloria bridge files",
+            summary: "Installed — verification required.",
+            remediation: "Run Install / Verify Veloria Files.",
+            tone: "attention",
+            statusText: "VERIFY",
+            componentId: "veloria-bridge",
+            action: "none",
+          }
+        : {
+            id: "veloria-bridge",
+            label: "Veloria bridge files",
+            summary: "Veloria files require installation or verification.",
+            remediation: "Run Install / Verify Veloria Files.",
+            tone: "blocked",
+            statusText: "LOCKED",
+            componentId: "veloria-bridge",
+            action: "none",
+          };
 
   const stack = input.localStack;
   const serverLabel = stack?.backend === "online" && stack.skymp === "online"

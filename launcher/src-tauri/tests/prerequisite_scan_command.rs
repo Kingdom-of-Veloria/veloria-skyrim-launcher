@@ -137,6 +137,34 @@ fn offline_scan_emits_monotonic_gate_progress_and_a_terminal_event_without_write
 }
 
 #[test]
+fn scan_reports_managed_bridge_presence_without_modifying_the_files() {
+    let game = tempdir().unwrap();
+    let profile = tempdir().unwrap();
+    let plugins = profile.path().join("plugins.txt");
+    write_layout(game.path(), &plugins, true);
+    let bridge = game.path().join("Data/Platform/Plugins/VeloriaBridge.js");
+    let settings = game
+        .path()
+        .join("Data/Platform/Plugins/VeloriaBridge-settings.txt");
+    fs::write(&bridge, b"bridge-before-scan").unwrap();
+    fs::write(&settings, b"settings-before-scan").unwrap();
+    let before = snapshot_tree(game.path());
+    let state = LauncherState::for_test();
+    let selected = state
+        .register_installation_for_test(game.path().to_path_buf())
+        .unwrap();
+    let installation_id = Uuid::parse_str(&selected.installation_id).unwrap();
+
+    let present = scan(&state, installation_id, &plugins, &mut Vec::new());
+    assert!(present.managed_files_present());
+    assert_eq!(snapshot_tree(game.path()), before);
+
+    fs::remove_file(settings).unwrap();
+    let incomplete = scan(&state, installation_id, &plugins, &mut Vec::new());
+    assert!(!incomplete.managed_files_present());
+}
+
+#[test]
 fn a_repeated_scan_detects_files_installed_after_the_previous_scan() {
     let game = tempdir().unwrap();
     let profile = tempdir().unwrap();

@@ -14,6 +14,8 @@ const SKYRIM_PLATFORM_MODULE: &str = "Data/Platform/Modules/skyrimPlatform.ts";
 const SKYRIM_PLATFORM_UI: &str = "Data/Platform/UI/index.html";
 const SKYMP_CLIENT: &str = "Data/Platform/Plugins/skymp5-client.js";
 const SKYMP_SETTINGS: &str = "Data/Platform/Plugins/skymp5-client-settings.txt";
+const VELORIA_BRIDGE: &str = "Data/Platform/Plugins/VeloriaBridge.js";
+const VELORIA_BRIDGE_SETTINGS: &str = "Data/Platform/Plugins/VeloriaBridge-settings.txt";
 const OPEN_CITIES_PLUGIN: &str = "Open Cities Skyrim.esp";
 const OPEN_CITIES_PATH: &str = "Data/Open Cities Skyrim.esp";
 const VELORIA_OPEN_CITIES_PATCH: &str = "KingdomsOfVeloria-OpenCities.esp";
@@ -60,6 +62,7 @@ pub struct PrerequisiteGate {
 #[serde(rename_all = "camelCase")]
 pub struct PrerequisiteSummary {
     gates: Vec<PrerequisiteGate>,
+    managed_files_present: bool,
 }
 
 impl PrerequisiteSummary {
@@ -76,6 +79,10 @@ impl PrerequisiteSummary {
 
     pub fn all_ready(&self) -> bool {
         self.gates.iter().all(|gate| gate.state == GateState::Ready)
+    }
+
+    pub fn managed_files_present(&self) -> bool {
+        self.managed_files_present
     }
 }
 
@@ -186,7 +193,13 @@ pub fn inspect_prerequisites_incremental<E>(
         ),
         &mut on_gate,
     )?;
-    Ok(PrerequisiteSummary { gates })
+    let managed_files_present = [VELORIA_BRIDGE, VELORIA_BRIDGE_SETTINGS]
+        .iter()
+        .all(|relative_path| safe_file(&root, relative_path).is_some());
+    Ok(PrerequisiteSummary {
+        gates,
+        managed_files_present,
+    })
 }
 
 fn push_gate<E>(
@@ -221,6 +234,7 @@ fn uniform_summary(state: GateState) -> PrerequisiteSummary {
             gate("skymp-settings", state, None, Some("Veloria signed")),
             gate("open-cities-order", state, None, Some("approved order")),
         ],
+        managed_files_present: false,
     }
 }
 
