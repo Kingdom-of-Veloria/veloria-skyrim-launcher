@@ -17,6 +17,9 @@ foreach ($line in Get-Content -LiteralPath $environmentPath) {
 if ([string]$settings.VELORIA_DB_NAME -ne 'veloria_staff_alpha') {
     throw 'staff_alpha_database_invalid'
 }
+if ([string]$settings.VELORIA_INSTANCE_ID -notmatch '^[0-9a-f]{32}$') {
+    throw 'staff_alpha_instance_identity_invalid'
+}
 
 $result = Get-Content -Raw -LiteralPath $sqlPath |
     & docker compose --env-file $environmentPath -f $composePath exec -T mariadb sh -lc 'mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" "$MARIADB_DATABASE" -N'

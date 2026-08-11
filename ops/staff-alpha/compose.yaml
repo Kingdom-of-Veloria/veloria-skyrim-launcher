@@ -20,6 +20,8 @@ services:
       retries: 30
       start_period: 10s
     restart: "no"
+    labels:
+      com.kingdomsofveloria.instance: ${VELORIA_INSTANCE_ID:?set VELORIA_INSTANCE_ID}
 
   redis:
     image: redis:7.4-alpine
@@ -34,6 +36,8 @@ services:
       timeout: 3s
       retries: 30
     restart: "no"
+    labels:
+      com.kingdomsofveloria.instance: ${VELORIA_INSTANCE_ID:?set VELORIA_INSTANCE_ID}
 
 volumes:
   veloria_mariadb_data:

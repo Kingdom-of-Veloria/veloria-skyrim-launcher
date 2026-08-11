@@ -36,10 +36,15 @@ if (-not (Test-Path -LiteralPath $environmentPath)) {
         'VELORIA_DB_NAME=veloria_staff_alpha'
         'VELORIA_DB_USER=veloria_staff'
         "VELORIA_DB_PASSWORD=$databasePassword"
+        "VELORIA_INSTANCE_ID=$(([Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((New-LocalSecret))))).Substring(0, 32).ToLowerInvariant())"
         'VELORIA_MARIADB_PORT=33306'
         'VELORIA_REDIS_PORT=36379'
     ) -join [Environment]::NewLine
     Set-Utf8NoBomFile -Path $environmentPath -Value ($environmentContents + [Environment]::NewLine)
+} elseif (-not (Select-String -LiteralPath $environmentPath -Pattern '^VELORIA_INSTANCE_ID=[0-9a-f]{32}$' -Quiet)) {
+    $existing = [System.IO.File]::ReadAllText($environmentPath).TrimEnd("`r", "`n")
+    $instanceId = ([Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((New-LocalSecret))))).Substring(0, 32).ToLowerInvariant()
+    Set-Utf8NoBomFile -Path $environmentPath -Value ($existing + [Environment]::NewLine + "VELORIA_INSTANCE_ID=$instanceId" + [Environment]::NewLine)
 }
 
 if (-not $SkipStart) {

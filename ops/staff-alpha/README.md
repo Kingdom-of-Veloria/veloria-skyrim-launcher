@@ -18,7 +18,7 @@ From the repository root:
 docker compose --env-file .staff-alpha\runtime.env -f ops\staff-alpha\compose.yaml ps
 ```
 
-MariaDB binds only to `127.0.0.1:33306`; Redis binds only to `127.0.0.1:36379`. The script generates local random database credentials and never prints them.
+MariaDB binds only to `127.0.0.1:33306`; Redis binds only to `127.0.0.1:36379`. The script generates local random database credentials and an opaque local instance identity, and never prints them. The installed 0.0.33 Local Staff Test launcher uses an equivalent current-user-only runtime file under `%LOCALAPPDATA%\Kingdoms of Veloria\LocalWorld` rather than the repository rehearsal directory.
 
 ## 2. Apply the immutable migration ledger
 
@@ -81,7 +81,7 @@ The build embeds the expiring `LOCAL STAFF TEST` profile and its public verifica
   -ReleaseRoot "$PWD\.staff-alpha\local-release"
 ```
 
-Keep this terminal open. It serves exact signed Veloria-owned artifacts and the single approved SkyMP package only on loopback. Start the Fastify backend and SkyMP server separately using their approved local configuration; the launcher does not start Docker, MariaDB, Redis, Fastify, or SkyMP.
+For legacy command-line rehearsals, keep this terminal open. It serves exact signed Veloria-owned artifacts and the single approved SkyMP package only on loopback. The 0.0.33 Local Staff Test launcher instead controls the signed Local World sidecar, which starts or adopts the five reviewed local components without exposing commands or secrets to the UI.
 
 ## 7. Launch and approve the game link
 
@@ -141,8 +141,6 @@ The immersion-lab profile remains disabled throughout the first human test.
 
 ## 12. Stop the local rehearsal
 
-```powershell
-docker compose --env-file .staff-alpha\runtime.env -f ops\staff-alpha\compose.yaml down
-```
+Use **Stop** in the launcher's Local World panel. The legacy rehearsal command remains `docker compose --env-file .staff-alpha\runtime.env -f ops\staff-alpha\compose.yaml stop redis mariadb`.
 
-This stops containers but retains local named volumes and ignored evidence. Removing those volumes or evidence is a separate destructive action and is not performed by this runbook.
+This stops containers but retains local named volumes and ignored evidence. It never runs `down -v`. Removing volumes or evidence is a separate destructive action and is not performed by this runbook.

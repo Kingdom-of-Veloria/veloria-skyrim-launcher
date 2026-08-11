@@ -241,7 +241,26 @@ pub mod windows_pipe {
         result.map_err(|_| LocalWorldControlError::Unavailable)
     }
 
-    fn current_user_security_descriptor() -> Result<*mut c_void, LocalWorldControlError> {
+    pub(crate) fn current_user_security_descriptor() -> Result<*mut c_void, LocalWorldControlError> {
+        unsafe {
+            let sid = current_user_sid_string()?;
+            let sddl = format!("D:P(A;;GA;;;{sid})");
+            let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let mut descriptor = ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut descriptor,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(LocalWorldControlError::Unavailable);
+            }
+            Ok(descriptor)
+        }
+    }
+
+    pub(crate) fn current_user_sid_string() -> Result<String, LocalWorldControlError> {
         unsafe {
             let mut token = ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -276,19 +295,7 @@ pub mod windows_pipe {
                 .count();
             let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, length));
             let _ = LocalFree(sid_string.cast());
-            let sddl = format!("D:P(A;;GA;;;{sid})");
-            let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-            let mut descriptor = ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                1,
-                &mut descriptor,
-                ptr::null_mut(),
-            ) == 0
-            {
-                return Err(LocalWorldControlError::Unavailable);
-            }
-            Ok(descriptor)
+            Ok(sid)
         }
     }
 }
