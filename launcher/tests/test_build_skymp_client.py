@@ -13,6 +13,7 @@ import pytest
 from launcher.scripts.build_skymp_client import (
     PINNED_REVISION,
     SOURCE_URL,
+    _remove_temporary_source,
     build_skymp_client_package,
 )
 
@@ -159,6 +160,37 @@ def test_temporary_clone_cleanup_handles_read_only_git_files(tmp_path: Path) -> 
     )
 
     assert (output / "skymp-client.zip").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows permission regression")
+def test_temporary_clone_cleanup_does_not_retry_non_read_only_permission_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    blocked = source / "blocked.idx"
+    blocked.write_bytes(b"locked without a read-only attribute")
+    assert not os.stat(blocked).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+    permission_error = PermissionError("simulated sharing violation")
+    remove_attempts: list[Path] = []
+    chmod_attempts: list[Path] = []
+
+    def deny_remove(target: str) -> None:
+        remove_attempts.append(Path(target))
+        raise permission_error
+
+    def record_chmod(target: str, _mode: int) -> None:
+        chmod_attempts.append(Path(target))
+
+    monkeypatch.setattr(os, "unlink", deny_remove)
+    monkeypatch.setattr(os, "chmod", record_chmod)
+
+    with pytest.raises(PermissionError) as caught:
+        _remove_temporary_source(source)
+
+    assert caught.value is permission_error
+    assert remove_attempts == [blocked]
+    assert chmod_attempts == []
 
 
 @pytest.mark.parametrize(

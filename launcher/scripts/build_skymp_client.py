@@ -47,6 +47,15 @@ def _remove_temporary_source(source: Path) -> None:
         error = error_info[1]
         if os.name != "nt" or not isinstance(error, PermissionError):
             raise error
+        read_only_attribute = getattr(stat, "FILE_ATTRIBUTE_READONLY", None)
+        if read_only_attribute is None:
+            raise error
+        try:
+            file_attributes = os.stat(target, follow_symlinks=False).st_file_attributes
+        except (AttributeError, OSError):
+            raise error
+        if not file_attributes & read_only_attribute:
+            raise error
         os.chmod(target, stat.S_IWRITE)
         function(target)
 
