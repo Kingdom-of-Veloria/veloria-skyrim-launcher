@@ -76,6 +76,7 @@ export interface GameLinkApproval {
 }
 
 export type PrerequisiteGateState =
+  | "checking"
   | "ready"
   | "missing"
   | "incompatible"
