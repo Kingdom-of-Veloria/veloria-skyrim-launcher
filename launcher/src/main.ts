@@ -7,7 +7,13 @@ import {
   type LauncherOperation,
   type LauncherState as LauncherOperationState,
 } from "./launcher-state";
-import { deriveLocalLauncherView } from "./local-view-model";
+import { deriveLocalLauncherView, type ReadinessGateView } from "./local-view-model";
+import {
+  initialLauncherNavigation,
+  reduceLauncherNavigation,
+  type LauncherNavigationEvent,
+} from "./launcher-navigation";
+import { derivePluginPageView } from "./plugin-page-model";
 import type {
   AccountSession,
   GameLinkApproval,
@@ -73,7 +79,6 @@ interface ViewState {
   prerequisites: PrerequisiteSummary | null;
   localStack: LocalStackReadiness | null;
   launchGate: LaunchGateSnapshot | null;
-  selectedGateId: string | null;
   officialActionCompletedId: string | null;
   message: string;
   error: string;
@@ -141,7 +146,6 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     prerequisites: null,
     localStack: null,
     launchGate: null,
-    selectedGateId: null,
     officialActionCompletedId: null,
     message: "Select your Skyrim installation to begin.",
     error: "",
@@ -160,6 +164,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     state.progress = next.operation.kind === "active" ? next.operation.progress : state.progress;
     paint();
   };
+  let navigation = initialLauncherNavigation;
 
   const refreshLaunchGate = async (): Promise<void> => {
     if (!state.session || !state.installation || !state.verification) {
@@ -264,15 +269,22 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       progress: state.progress,
       gameLaunched: state.gameLaunched,
     });
+    const pluginPage = derivePluginPageView({
+      gates: localView.gates,
+      prerequisites: state.prerequisites,
+      hasRepairableManagedFiles: hasRepairable(),
+    });
     const integrityTitle = ready ? "Ready" : hasRepairable()
       ? "Required Repair"
       : integrityValid() ? "Client Not Ready" : "Awaiting Verification";
-    const selectedGate = localView.gates.find((gate) => gate.id === state.selectedGateId);
-    const selectedActionLabel = selectedGate
-      ? state.officialActionCompletedId === selectedGate.componentId
-        ? "Scan Again"
-        : prerequisiteActionLabel(selectedGate.action)
-      : null;
+    const expandedPlugin = pluginPage.groups
+      .flatMap((group) => group.rows)
+      .find((row) => row.id === navigation.expandedPluginId) ?? null;
+    const expandedPluginAction = expandedPlugin?.action
+      && state.officialActionCompletedId === expandedPlugin.componentId
+      && (expandedPlugin.action.kind === "open-official-page" || expandedPlugin.action.kind === "install-skyrim")
+      ? { kind: "scan-again" as const, label: "Scan Again" }
+      : expandedPlugin?.action ?? null;
     const pendingPrerequisite = state.prerequisites?.gates.find(
       (gate) => gate.componentId !== "skyrim-runtime"
         && gate.state !== "ready"
@@ -299,19 +311,23 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         </header>
 
         <main class="command-layout">
-          <section class="realm-readiness glass-panel" data-testid="realm-readiness" aria-labelledby="readiness-title">
+          <section class="realm-readiness glass-panel" data-testid="realm-readiness">
+            <div role="tablist" aria-label="Launcher pages">
+              <button id="launcher-tab-readiness" role="tab" type="button" aria-selected="${navigation.activePage === "readiness"}" aria-controls="launcher-panel-readiness" tabindex="${navigation.activePage === "readiness" ? "0" : "-1"}" data-page="readiness">Readiness</button>
+              <button id="launcher-tab-plugins" role="tab" type="button" aria-selected="${navigation.activePage === "plugins"}" aria-controls="launcher-panel-plugins" tabindex="${navigation.activePage === "plugins" ? "0" : "-1"}" data-page="plugins">Plugins</button>
+            </div>
+            <div id="launcher-panel-readiness" role="tabpanel" aria-labelledby="launcher-tab-readiness" ${navigation.activePage === "readiness" ? "" : "hidden"}>
             <p class="panel-kicker">REALM READINESS</p>
             <h2 id="readiness-title">${localView.playEnabled ? "Your path is ready." : "Your path is nearly ready."}</h2>
             <div class="gate-stack">
               ${localView.gates.map((gate) => `
-                <button class="readiness-gate tone-${gate.tone}" data-testid="readiness-gate" data-gate-id="${gate.id}" type="button" aria-expanded="${state.selectedGateId === gate.id}">
+                <button class="readiness-gate tone-${gate.tone}" data-testid="readiness-gate" data-gate-id="${gate.id}" type="button">
                   <span class="gate-icon" aria-hidden="true">${gate.tone === "ready" ? "✓" : gate.tone === "checking" ? "…" : "!"}</span>
                   <span class="gate-copy"><strong>${escapeHtml(gate.label)}</strong><small>${escapeHtml(gate.summary)}</small>${gate.tone !== "checking" ? "" : `<span class="inline-progress${gate.progressIndeterminate ? " indeterminate" : ""}" role="progressbar" aria-label="${escapeHtml(stageLabel(state.progress!.stage))}" aria-valuemin="0" aria-valuemax="100" ${gate.progressPercent === undefined ? "" : `aria-valuenow="${gate.progressPercent}"`}><i${gate.progressPercent === undefined ? "" : ` style="width:${gate.progressPercent}%"`}></i></span><span data-testid="progress-stage" class="sr-only">${stageLabel(state.progress!.stage)}</span>`}</span>
                   <span class="gate-status" data-status-text>${gate.statusText}</span>
                 </button>
               `).join("")}
             </div>
-            ${selectedGate ? `<div class="remediation-card" role="region" aria-live="polite"><strong>${escapeHtml(selectedGate.label)}</strong><p>${escapeHtml(selectedGate.remediation)}</p>${selectedActionLabel ? `<button class="button secondary" data-action="selected-prerequisite" data-component-id="${escapeHtml(selectedGate.componentId)}" type="button" aria-busy="${state.busy === "prerequisite-action" || state.busy === "scan"}" ${state.busy ? "disabled" : ""}>${selectedActionLabel}</button>` : ""}</div>` : ""}
             <div class="integrity-compat">
               <div data-testid="integrity-summary"><strong class="status-title ${ready ? "ready" : hasRepairable() ? "blocked" : ""}">${integrityTitle}</strong><small>${totalCount ? `${validCount} of ${totalCount} managed components valid` : integrityValid() ? "Signed development manifest verified; required SkyMP assets are not published." : "Signed managed files have not been checked."}</small></div>
               <div data-testid="compatibility-warnings"><strong>${warnings.length ? `${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "No warnings"}</strong><small>${state.verification?.readiness.blockingReasons.length ? escapeHtml(state.verification.readiness.blockingReasons.join(" · ")) : warnings.length ? escapeHtml(warnings.join(" · ")) : "Direct / Vortex Target 1"}</small></div>
@@ -323,6 +339,25 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <button class="button secondary" data-action="scan-prerequisites" type="button" aria-busy="${state.busy === "scan"}" ${!state.installation || state.busy ? "disabled" : ""}>Scan Installed Files</button>
               <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Verify Veloria Files</button>
               <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair Veloria Files</button>
+            </div>
+            </div>
+            <div id="launcher-panel-plugins" role="tabpanel" aria-labelledby="launcher-tab-plugins" ${navigation.activePage === "plugins" ? "" : "hidden"}>
+              <p class="panel-kicker">PLUGIN CATALOG</p>
+              <h2>Required plugins</h2>
+              ${pluginPage.groups.map((group) => `
+                <section aria-labelledby="plugin-group-${group.id}">
+                  <h3 id="plugin-group-${group.id}">${group.label}</h3>
+                  <div class="gate-stack">
+                    ${group.rows.map((row) => `
+                      <button class="readiness-gate" data-plugin-id="${row.id}" type="button" aria-expanded="${expandedPlugin?.id === row.id}">
+                        <span class="gate-copy"><strong>${escapeHtml(row.label)}</strong><small>${escapeHtml(row.summary)}</small></span>
+                        <span class="gate-status">${escapeHtml(row.status)}</span>
+                      </button>
+                      ${expandedPlugin?.id === row.id ? `<div id="plugin-detail-${row.id}" class="plugin-remediation" role="region" aria-live="polite"><strong>${escapeHtml(row.label)}</strong><p>${escapeHtml(row.remediation)}</p>${expandedPluginAction ? `<button class="button secondary" data-action="plugin-action" type="button" ${state.busy ? "disabled" : ""}>${escapeHtml(expandedPluginAction.label)}</button>` : ""}</div>` : ""}
+                    `).join("")}
+                  </div>
+                </section>
+              `).join("")}
             </div>
           </section>
 
@@ -342,9 +377,45 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       </div>
     `;
 
-    root.querySelectorAll<HTMLElement>("[data-gate-id]").forEach((gate) => {
+    const dispatchNavigation = (event: LauncherNavigationEvent): void => {
+      navigation = reduceLauncherNavigation(navigation, event);
+    };
+    root.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((tab) => {
+      tab.addEventListener("click", () => {
+        dispatchNavigation({ type: "page_selected", page: tab.dataset.page as "readiness" | "plugins" });
+        paint();
+      });
+      tab.addEventListener("keydown", (event) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        dispatchNavigation({
+          type: "tab_key_pressed",
+          key: event.key as "ArrowLeft" | "ArrowRight" | "Home" | "End",
+        });
+        paint();
+        root.querySelector<HTMLButtonElement>(`#launcher-tab-${navigation.activePage}`)?.focus();
+      });
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-gate-id]").forEach((gate) => {
       gate.addEventListener("click", () => {
-        state.selectedGateId = state.selectedGateId === gate.dataset.gateId ? null : gate.dataset.gateId ?? null;
+        dispatchNavigation({
+          type: "readiness_plugin_requested",
+          pluginId: gate.dataset.gateId as ReadinessGateView["id"],
+        });
+        paint();
+        const pluginId = navigation.focusPluginId;
+        if (pluginId) {
+          root.querySelector<HTMLButtonElement>(`[data-plugin-id="${pluginId}"]`)?.focus();
+          dispatchNavigation({ type: "plugin_focus_consumed" });
+        }
+      });
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-plugin-id]").forEach((plugin) => {
+      plugin.addEventListener("click", () => {
+        dispatchNavigation({
+          type: "plugin_toggled",
+          pluginId: plugin.dataset.pluginId as ReadinessGateView["id"],
+        });
         paint();
       });
     });
@@ -428,34 +499,28 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.message = "Installed prerequisite files scanned.";
       });
     });
-    root.querySelector('[data-action="selected-prerequisite"]')?.addEventListener("click", () => {
-      if (!selectedGate || !selectedActionLabel) return;
-      if (selectedActionLabel === "Scan Again") {
-        if (!state.installation) return;
-        void run("scan", async () => {
-          const prerequisites = await bridge.scanPrerequisites(
-            state.installation!.installationId,
-            acceptProgress,
-          );
-          state.operationState = reduceLauncherState(state.operationState, {
-            type: "operation_completed",
-            operation: "scan",
-            prerequisites,
-          });
-          state.prerequisites = state.operationState.lastCompletedPrerequisites;
-          state.officialActionCompletedId = null;
-          state.message = "Installed prerequisite files scanned.";
-        });
+    root.querySelector('[data-action="plugin-action"]')?.addEventListener("click", () => {
+      if (!expandedPlugin || !expandedPluginAction) return;
+      const action = expandedPluginAction.kind;
+      if (action === "verify-managed") {
+        (root.querySelector('[data-action="verify"]') as HTMLButtonElement | null)?.click();
         return;
       }
-      if (selectedGate.action === "install-signed-package") {
-        installSignedPackage(selectedGate.componentId);
+      if (action === "repair-managed") {
+        (root.querySelector('[data-action="repair"]') as HTMLButtonElement | null)?.click();
         return;
       }
-      if (selectedGate.action !== "open-official-page" && selectedGate.action !== "install-skyrim") {
+      if (action === "scan-again") {
+        (root.querySelector('[data-action="scan-prerequisites"]') as HTMLButtonElement | null)?.click();
         return;
       }
-      openOfficialPrerequisite(selectedGate.componentId);
+      if (action === "install-signed-package") {
+        installSignedPackage(expandedPlugin.componentId);
+        return;
+      }
+      if (action === "open-official-page" || action === "install-skyrim") {
+        openOfficialPrerequisite(expandedPlugin.componentId);
+      }
     });
     root.querySelector('[data-action="login"]')?.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -602,13 +667,6 @@ function trackedOperation(
   if (busy === "select" || busy === "scan") return "scan";
   if (busy === "verify" || busy === "repair") return busy;
   if (busy === "install-prerequisite") return "install";
-  return null;
-}
-
-function prerequisiteActionLabel(action: import("./types").PrerequisiteAction): string | null {
-  if (action === "open-official-page" || action === "install-skyrim") return "Open Official Page";
-  if (action === "install-signed-package") return "Install Signed Package";
-  if (action === "scan-again") return "Scan Again";
   return null;
 }
 

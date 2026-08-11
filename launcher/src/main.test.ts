@@ -107,6 +107,13 @@ async function click(label: string): Promise<void> {
   });
 }
 
+function tab(label: "Readiness" | "Plugins"): HTMLButtonElement {
+  const result = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    .find((candidate) => candidate.textContent?.trim() === label);
+  if (!result) throw new Error(`Missing tab: ${label}`);
+  return result;
+}
+
 function root(): HTMLElement {
   return document.querySelector("#app")!;
 }
@@ -666,13 +673,25 @@ describe("launcher interface", () => {
     expect(document.querySelector("[tabindex]:not([tabindex='0']):not([tabindex='-1'])")).toBeNull();
   });
 
-  it("expands a failed gate into actionable remediation without exposing a path", () => {
+  it("switches tabs with ArrowRight and keeps account controls mounted", async () => {
+    renderLauncher(fakeBridge(), root());
+    const readiness = tab("Readiness");
+    readiness.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(tab("Plugins").getAttribute("aria-selected")).toBe("true");
+    expect(document.querySelector('[data-testid="account-card"]')).toBeTruthy();
+    expect(document.querySelector('[data-action="play"]')).toBeTruthy();
+  });
+
+  it("opens and focuses the matching plugin when a readiness gate is selected", () => {
     renderLauncher(fakeBridge(), root());
     const openCities = document.querySelector('[data-gate-id="open-cities"]') as HTMLButtonElement;
     openCities.click();
-    expect(document.querySelector(".remediation-card")?.textContent).toContain(
-      "Complete the required launcher checks",
-    );
+
+    const plugin = document.querySelector('[data-plugin-id="open-cities"]') as HTMLButtonElement;
+    expect(tab("Plugins").getAttribute("aria-selected")).toBe("true");
+    expect(plugin.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(plugin);
+    expect(document.querySelector(".remediation-card")).toBeNull();
     expect(document.querySelector('[data-testid="raw-path"]')).toBeNull();
   });
 
