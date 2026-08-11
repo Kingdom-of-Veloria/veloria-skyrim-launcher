@@ -149,7 +149,6 @@ def build_skymp_client_package(
         raise ValueError("skymp_package_output_exists")
     output.parent.mkdir(parents=True, exist_ok=True)
     working = Path(tempfile.mkdtemp(prefix=f".{output.name}.", suffix=".tmp", dir=output.parent))
-    promoted = False
     try:
         source_is_temporary = source_cache is None
         source = working / "source" if source_cache is None else Path(source_cache).resolve()
@@ -194,11 +193,13 @@ def build_skymp_client_package(
             _remove_temporary_source(source)
         shutil.rmtree(staged_files)
         working.replace(output)
-        promoted = True
         return inventory
-    finally:
-        if not promoted:
-            shutil.rmtree(working, ignore_errors=True)
+    except BaseException:
+        try:
+            _remove_temporary_source(working)
+        except Exception:
+            pass
+        raise
 
 
 def main() -> int:

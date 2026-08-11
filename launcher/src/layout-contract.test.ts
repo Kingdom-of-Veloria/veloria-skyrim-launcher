@@ -9,3 +9,16 @@ it("bounds center scrolling without making the desktop shell scroll", async () =
   expect(css).toMatch(/\.center-scroll-region[^}]*overflow-y:\s*auto/s);
   expect(css).toMatch(/body[^}]*overflow:\s*hidden/s);
 });
+
+it("keeps plugin rows within the viewport and their text status visible at narrow widths", async () => {
+  const css = new TextDecoder().decode(await readFile("src/styles.css"));
+
+  expect(css).toMatch(/\.plugin-row\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden/s);
+  expect(css).toMatch(/\.plugin-row-toggle\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/s);
+  expect(css).toMatch(
+    /\.plugin-row-toggle\s*\{[^}]*grid-template-columns:\s*minmax\(0,1fr\)\s+auto\s+\d+(?:\.\d+)?em/s,
+  );
+  expect(css).toMatch(
+    /@media\s*\(max-width:\s*560px\)[^{]*\{[\s\S]*?\.plugin-row-status\s*\{[^}]*display:\s*inline/s,
+  );
+});

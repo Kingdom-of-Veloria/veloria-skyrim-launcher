@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { derivePluginPageView } from "./plugin-page-model";
 
 describe("plugin page model", () => {
-  it("groups attention before verified dependencies without exposing paths", () => {
+  it("groups attention before verified dependencies through its path-free input contract", () => {
     const view = derivePluginPageView({
       gates: [
         { id: "skyrim-platform", componentId: "skyrim-platform", label: "Skyrim Platform 2.9.0", summary: "Missing", remediation: "Install it.", tone: "blocked", statusText: "BLOCKED", action: "open-official-page" },
@@ -21,7 +21,17 @@ describe("plugin page model", () => {
       expectedVersion: "2.9.0",
       action: { kind: "open-official-page", label: "Open Official Page" },
     });
-    expect(JSON.stringify(view)).not.toContain("Data/");
+    expect(Object.keys(view.groups[0]!.rows[0]!)).toEqual([
+      "id",
+      "componentId",
+      "label",
+      "summary",
+      "remediation",
+      "status",
+      "observedVersion",
+      "expectedVersion",
+      "action",
+    ]);
   });
 
   it("keeps verified Veloria files independent from missing SkyMP", () => {

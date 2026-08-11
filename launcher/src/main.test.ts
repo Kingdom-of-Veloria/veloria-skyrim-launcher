@@ -95,13 +95,15 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
 
 async function click(label: string): Promise<void> {
   const button = [...document.querySelectorAll("button")].find(
-    (candidate) => candidate.textContent?.trim() === label,
+    (candidate) => candidate.textContent?.trim() === label
+      || candidate.querySelector(".plugin-row-label")?.textContent?.trim() === label,
   );
   if (!button) throw new Error(`Missing button: ${label}`);
   button.click();
   await vi.waitFor(() => {
     const current = [...document.querySelectorAll("button")].find(
-      (candidate) => candidate.textContent?.trim() === label,
+      (candidate) => candidate.textContent?.trim() === label
+        || candidate.querySelector(".plugin-row-label")?.textContent?.trim() === label,
     );
     expect(current?.getAttribute("aria-busy")).not.toBe("true");
   });
@@ -691,6 +693,72 @@ describe("launcher interface", () => {
     expect(focusable).toContain("identity");
     expect(focusable.indexOf("identity")).toBeLessThan(focusable.indexOf("play"));
     expect(document.querySelector("[tabindex]:not([tabindex='0']):not([tabindex='-1'])")).toBeNull();
+  });
+
+  it("renders dedicated plugin rows with persistent status text and expansion indicators", async () => {
+    renderLauncher(fakeBridge(), root());
+    await click("Plugins");
+
+    const rows = [...document.querySelectorAll<HTMLButtonElement>(".plugin-row-toggle")];
+    expect(rows).toHaveLength(9);
+    expect(document.querySelector(".readiness-gate [data-plugin-id]")).toBeNull();
+    for (const row of rows) {
+      expect(row.querySelector(".plugin-row-status")?.textContent?.trim()).not.toBe("");
+      expect(row.querySelector(".plugin-row-indicator")?.textContent).toBe("\u25b6");
+    }
+
+    await click("Skyrim Platform 2.9.0");
+    const expanded = document.querySelector<HTMLButtonElement>(
+      '[data-plugin-id="skyrim-platform"]',
+    )!;
+    expect(expanded.querySelector(".plugin-row-indicator")?.textContent).toBe("\u25bc");
+  });
+
+  it("restores focus to a selected tab and toggled plugin after repaint", () => {
+    renderLauncher(fakeBridge(), root());
+    const plugins = tab("Plugins");
+    plugins.focus();
+    plugins.click();
+
+    expect(document.activeElement).toBe(tab("Plugins"));
+
+    const plugin = document.querySelector<HTMLButtonElement>(
+      '[data-plugin-id="skyrim-platform"]',
+    )!;
+    plugin.focus();
+    plugin.click();
+
+    expect(document.activeElement).toBe(
+      document.querySelector<HTMLButtonElement>('[data-plugin-id="skyrim-platform"]'),
+    );
+  });
+
+  it("disables plugin actions until Skyrim is selected and explains how to enable them", async () => {
+    const open = vi.fn(async () => undefined);
+    renderLauncher(fakeBridge({ openPrerequisiteAction: open }), root());
+    await openPlugin("Skyrim Platform 2.9.0");
+
+    const disabledAction = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "Open Official Page")!;
+    expect(disabledAction.disabled).toBe(true);
+    expect(disabledAction.getAttribute("aria-describedby")).toBe(
+      "plugin-action-reason-skyrim-platform",
+    );
+    expect(document.querySelector("#plugin-action-reason-skyrim-platform")?.textContent).toBe(
+      "Select Skyrim before this action is available.",
+    );
+    disabledAction.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(open).not.toHaveBeenCalled();
+
+    await click("Readiness");
+    await click("Select Skyrim");
+    await click("Plugins");
+    expect(document.querySelector('[data-plugin-id="skyrim-platform"]')?.getAttribute("aria-expanded"))
+      .toBe("true");
+    const enabledAction = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent?.trim() === "Open Official Page")!;
+    expect(enabledAction.disabled).toBe(false);
+    expect(enabledAction.hasAttribute("aria-describedby")).toBe(false);
   });
 
   it("renders one expanded row and routes only its reviewed action", async () => {

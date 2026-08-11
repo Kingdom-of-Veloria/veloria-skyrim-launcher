@@ -33,6 +33,13 @@ button, input { font: inherit; }
 .gate-copy strong { font-size: .82rem; }
 .gate-copy small { overflow: hidden; color: #a7bdc0; font-size: .68rem; text-overflow: ellipsis; white-space: nowrap; }
 .gate-status { font-size: .58rem; font-weight: 800; letter-spacing: .08em; }
+.plugin-list { display: grid; gap: 8px; min-width: 0; }
+.plugin-row { min-width: 0; overflow: hidden; border: 1px solid transparent; background: rgba(20,44,51,.9); }
+.plugin-row-toggle { width: 100%; min-width: 0; min-height: 58px; display: grid; grid-template-columns: minmax(0,1fr) auto 1em; gap: 9px; align-items: center; padding: 10px 12px; color: #e9f3f3; text-align: left; border: 0; background: transparent; cursor: pointer; }
+.plugin-row:hover, .plugin-row:focus-within { border-color: #d6bd7c; }
+.plugin-row-label { min-width: 0; overflow-wrap: anywhere; font-size: .82rem; font-weight: 700; }
+.plugin-row-status { display: inline; min-width: 0; color: #b9d8d6; font-size: .58rem; font-weight: 800; letter-spacing: .08em; overflow-wrap: anywhere; }
+.plugin-row-indicator { display: inline; color: #e6ca7f; font-size: .72rem; text-align: center; }
 .tone-ready { border-left: 4px solid #62dcb1; }
 .tone-ready .gate-icon, .tone-ready .gate-status { color: #73e5ba; }
 .tone-attention { border-left: 4px solid #e3b45f; background: rgba(74,53,24,.9); }
@@ -48,7 +55,8 @@ button, input { font: inherit; }
 .remediation-card { margin-top: 10px; padding: 12px; border: 1px solid rgba(225,181,94,.42); background: rgba(38,29,14,.9); }
 .remediation-card strong { font-size: .75rem; }
 .remediation-card p { margin: 5px 0 0; color: #dbc99e; font-size: .7rem; line-height: 1.4; }
-.plugin-remediation { min-width: 0; overflow-wrap: anywhere; }
+.plugin-remediation { min-width: 0; padding: 0 12px 12px; overflow-wrap: anywhere; }
+.plugin-action-reason { color: #dbc99e; font-size: .68rem; }
 .plugin-remediation .button { max-width: 100%; white-space: normal; }
 .integrity-compat { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .integrity-compat > div { display: grid; gap: 3px; min-width: 0; padding: 8px; background: rgba(2,12,18,.58); }
@@ -81,6 +89,6 @@ button, input { font: inherit; }
 footer { position: absolute; left: 24px; bottom: 18px; max-width: 470px; color: rgba(214,228,229,.72); font-size: .6rem; text-shadow: 0 2px 8px #000; }
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 900px) { body { overflow: auto; } .launcher-shell { min-height: 100vh; overflow: visible; } .brand-status { position: relative; inset: auto; padding: 24px 24px 0; } .command-layout { min-height: auto; height: auto; grid-template-columns: 1fr; grid-template-areas: "readiness" "rail" "link" "play" "message"; align-content: start; padding: 28px 24px 76px; } .center-workspace { display: block; max-height: none; overflow: visible; } .realm-readiness { height: auto; display: block; } .center-scroll-region { overflow: visible; } .side-rail { grid-template-columns: 1fr 1fr; } footer { left: 24px; right: 24px; } }
-@media (max-width: 560px) { .command-layout { padding-inline: 14px; } .side-rail, .integrity-compat, .verification-actions, .game-link-panel, .game-link-controls { grid-template-columns: 1fr; } .gate-status { display: none; } }
+@media (max-width: 560px) { .command-layout { padding-inline: 14px; } .side-rail, .integrity-compat, .verification-actions, .game-link-panel, .game-link-controls { grid-template-columns: 1fr; } .gate-status { display: none; } .plugin-row-status { display: inline; } }
 @media (forced-colors: active) { .glass-panel, .readiness-gate, .button, .play-control, .compact-login input, .game-link-controls input { border-color: CanvasText; background: Canvas; color: CanvasText; } .status-dot { border: 1px solid CanvasText; } .readiness-gate:focus-visible, [role="tab"]:focus-visible, [data-plugin-id]:focus-visible, .text-button:focus-visible, .button:focus-visible, .play-control:focus-visible { outline: 3px solid Highlight; outline-offset: 2px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; } .wallpaper { transform: none; } }

@@ -436,13 +436,16 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               ${pluginPage.groups.map((group) => `
                 <section aria-labelledby="plugin-group-${group.id}">
                   <h3 id="plugin-group-${group.id}">${group.label}</h3>
-                  <div class="gate-stack">
+                  <div class="plugin-list">
                     ${group.rows.map((row) => `
-                      <div class="readiness-gate">
-                        <button data-plugin-id="${row.id}" type="button" aria-expanded="${expandedPlugin?.id === row.id}" aria-controls="plugin-detail-${row.id}">${escapeHtml(row.label)}</button>
-                        <span class="gate-status">${escapeHtml(row.status)}</span>
+                      <div class="plugin-row">
+                        <button class="plugin-row-toggle" data-plugin-id="${row.id}" type="button" aria-expanded="${expandedPlugin?.id === row.id}" aria-controls="plugin-detail-${row.id}">
+                          <span class="plugin-row-label">${escapeHtml(row.label)}</span>
+                          <span class="plugin-row-status">${escapeHtml(row.status)}</span>
+                          <span class="plugin-row-indicator" aria-hidden="true">${expandedPlugin?.id === row.id ? "&#9660;" : "&#9654;"}</span>
+                        </button>
+                        ${expandedPlugin?.id === row.id ? `<div id="plugin-detail-${row.id}" class="plugin-remediation" data-testid="plugin-details" role="region" aria-live="polite"><p>${escapeHtml(row.summary)}</p><p>${escapeHtml(row.remediation)}</p>${row.observedVersion ? `<p>Installed version: ${escapeHtml(row.observedVersion)}</p>` : ""}${row.expectedVersion ? `<p>Required version: ${escapeHtml(row.expectedVersion)}</p>` : ""}${expandedPluginAction && !state.installation ? `<p class="plugin-action-reason" id="plugin-action-reason-${row.id}">Select Skyrim before this action is available.</p>` : ""}${expandedPluginAction ? `<button class="button secondary" data-action="plugin-action" type="button" ${!state.installation || state.busy ? "disabled" : ""}${!state.installation ? ` aria-describedby="plugin-action-reason-${row.id}"` : ""}>${escapeHtml(expandedPluginAction.label)}</button>` : ""}</div>` : ""}
                       </div>
-                      ${expandedPlugin?.id === row.id ? `<div id="plugin-detail-${row.id}" class="plugin-remediation" data-testid="plugin-details" role="region" aria-live="polite"><p>${escapeHtml(row.summary)}</p><p>${escapeHtml(row.remediation)}</p>${row.observedVersion ? `<p>Installed version: ${escapeHtml(row.observedVersion)}</p>` : ""}${row.expectedVersion ? `<p>Required version: ${escapeHtml(row.expectedVersion)}</p>` : ""}${expandedPluginAction ? `<button class="button secondary" data-action="plugin-action" type="button" ${state.busy ? "disabled" : ""}>${escapeHtml(expandedPluginAction.label)}</button>` : ""}</div>` : ""}
                     `).join("")}
                   </div>
                 </section>
@@ -474,6 +477,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       tab.addEventListener("click", () => {
         dispatchNavigation({ type: "page_selected", page: tab.dataset.page as "readiness" | "plugins" });
         paint();
+        root.querySelector<HTMLButtonElement>(`#launcher-tab-${navigation.activePage}`)?.focus();
       });
       tab.addEventListener("keydown", (event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -502,11 +506,13 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     });
     root.querySelectorAll<HTMLButtonElement>("[data-plugin-id]").forEach((plugin) => {
       plugin.addEventListener("click", () => {
+        const pluginId = plugin.dataset.pluginId as ReadinessGateView["id"];
         dispatchNavigation({
           type: "plugin_toggled",
-          pluginId: plugin.dataset.pluginId as ReadinessGateView["id"],
+          pluginId,
         });
         paint();
+        root.querySelector<HTMLButtonElement>(`[data-plugin-id="${pluginId}"]`)?.focus();
       });
     });
 
@@ -547,7 +553,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       scanInstalledFiles();
     });
     root.querySelector('[data-action="plugin-action"]')?.addEventListener("click", () => {
-      if (!expandedPlugin || !expandedPluginAction) return;
+      if (!state.installation || !expandedPlugin || !expandedPluginAction) return;
       const action = expandedPluginAction.kind;
       if (action === "verify-managed") {
         verifyManagedFiles();

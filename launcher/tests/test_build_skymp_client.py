@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from launcher.scripts import build_skymp_client as skymp_builder
 from launcher.scripts.build_skymp_client import (
     PINNED_REVISION,
     SOURCE_URL,
@@ -160,6 +161,59 @@ def test_temporary_clone_cleanup_handles_read_only_git_files(tmp_path: Path) -> 
     )
 
     assert (output / "skymp-client.zip").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only file cleanup regression")
+def test_failed_build_cleans_read_only_temporary_clone_and_preserves_build_error(
+    tmp_path: Path,
+) -> None:
+    notice = tmp_path / "SkyMP.md"
+    notice.write_text(
+        f"SkyMP GPL-3.0 corresponding source {PINNED_REVISION} "
+        "https://github.com/skyrim-multiplayer/skymp",
+        encoding="utf-8",
+    )
+    output = tmp_path / "package"
+
+    with pytest.raises(ValueError, match="^skymp_output_invalid$"):
+        build_skymp_client_package(
+            skyrim_root=tmp_path / "Skyrim",
+            output_directory=output,
+            notice_path=notice,
+            source_date_epoch=1_723_168_800,
+            runner=FakeRunner(
+                include_outputs=False,
+                include_read_only_git_file=True,
+            ),
+        )
+
+    assert list(tmp_path.glob(".package.*.tmp")) == []
+    assert not output.exists()
+
+
+def test_failed_build_preserves_original_error_when_cleanup_also_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notice = tmp_path / "SkyMP.md"
+    notice.write_text(
+        f"SkyMP GPL-3.0 corresponding source {PINNED_REVISION} "
+        "https://github.com/skyrim-multiplayer/skymp",
+        encoding="utf-8",
+    )
+
+    def fail_cleanup(_working: Path) -> None:
+        raise RuntimeError("simulated cleanup failure")
+
+    monkeypatch.setattr(skymp_builder, "_remove_temporary_source", fail_cleanup)
+
+    with pytest.raises(ValueError, match="^skymp_output_invalid$"):
+        build_skymp_client_package(
+            skyrim_root=tmp_path / "Skyrim",
+            output_directory=tmp_path / "package",
+            notice_path=notice,
+            source_date_epoch=1_723_168_800,
+            runner=FakeRunner(include_outputs=False),
+        )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows permission regression")
