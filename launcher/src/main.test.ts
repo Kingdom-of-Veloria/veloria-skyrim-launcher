@@ -670,6 +670,16 @@ describe("launcher interface", () => {
     expect(document.querySelector('.secondary-dashboard')).toBeNull();
   });
 
+  it("keeps the side rail outside the independently scrolling tab panels", () => {
+    renderLauncher(fakeBridge(), root());
+
+    const workspace = document.querySelector('[data-testid="center-workspace"]')!;
+    const rail = document.querySelector('[data-testid="side-rail"]')!;
+
+    expect(workspace.contains(rail)).toBe(false);
+    expect(document.querySelectorAll(".center-scroll-region")).toHaveLength(2);
+  });
+
   it("uses accessible live status, text statuses, and ordered controls", () => {
     renderLauncher(fakeBridge(), root());
     expect(document.querySelector('[data-testid="server-live-status"]')?.getAttribute("aria-live"))

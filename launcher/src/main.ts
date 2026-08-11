@@ -399,12 +399,13 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         </header>
 
         <main class="command-layout">
+          <div class="center-workspace" data-testid="center-workspace">
           <section class="realm-readiness glass-panel" data-testid="realm-readiness">
             <div role="tablist" aria-label="Launcher pages">
               <button id="launcher-tab-readiness" role="tab" type="button" aria-selected="${navigation.activePage === "readiness"}" aria-controls="launcher-panel-readiness" tabindex="${navigation.activePage === "readiness" ? "0" : "-1"}" data-page="readiness">Readiness</button>
               <button id="launcher-tab-plugins" role="tab" type="button" aria-selected="${navigation.activePage === "plugins"}" aria-controls="launcher-panel-plugins" tabindex="${navigation.activePage === "plugins" ? "0" : "-1"}" data-page="plugins">Plugins</button>
             </div>
-            <div id="launcher-panel-readiness" role="tabpanel" aria-labelledby="launcher-tab-readiness" ${navigation.activePage === "readiness" ? "" : "hidden"}>
+            <div id="launcher-panel-readiness" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-readiness" ${navigation.activePage === "readiness" ? "" : "hidden"}>
             <p class="panel-kicker">REALM READINESS</p>
             <h2 id="readiness-title">${localView.playEnabled ? "Your path is ready." : "Your path is nearly ready."}</h2>
             <div class="gate-stack">
@@ -429,7 +430,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <button class="button secondary" data-action="repair" type="button" aria-busy="${state.busy === "repair"}" ${!hasRepairable() || state.busy ? "disabled" : ""}>Repair Veloria Files</button>
             </div>
             </div>
-            <div id="launcher-panel-plugins" role="tabpanel" aria-labelledby="launcher-tab-plugins" ${navigation.activePage === "plugins" ? "" : "hidden"}>
+            <div id="launcher-panel-plugins" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-plugins" ${navigation.activePage === "plugins" ? "" : "hidden"}>
               <p class="panel-kicker">PLUGIN CATALOG</p>
               <h2>Required plugins</h2>
               ${pluginPage.groups.map((group) => `
@@ -448,8 +449,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               `).join("")}
             </div>
           </section>
+          </div>
 
-          <aside class="side-rail">
+          <aside class="side-rail" data-testid="side-rail">
             <section class="side-card glass-panel" data-testid="account-card">
               <p class="panel-kicker">ACCOUNT</p>
               ${state.session ? `<strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong><small>${accountReady() ? "Paired security" : state.session.whitelisted ? "Approved character required" : "Whitelist required"}</small><button class="text-button" data-action="logout" type="button" aria-busy="${state.busy === "auth"}">Sign out</button>` : `<form class="compact-login" data-action="login"><input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" aria-label="Username or email" required><input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" aria-label="Password" required><label class="remember"><input data-field="remember" type="checkbox" checked> Remember securely</label><button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button></form>`}
