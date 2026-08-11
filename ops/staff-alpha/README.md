@@ -144,3 +144,11 @@ The immersion-lab profile remains disabled throughout the first human test.
 Use **Stop** in the launcher's Local World panel. The legacy rehearsal command remains `docker compose --env-file .staff-alpha\runtime.env -f ops\staff-alpha\compose.yaml stop redis mariadb`.
 
 This stops containers but retains local named volumes and ignored evidence. It never runs `down -v`. Removing volumes or evidence is a separate destructive action and is not performed by this runbook.
+
+### SkyMP supervised boundary
+
+The launcher starts the signed SkyMP server bundle only with the reviewed Node 22.23.2 runtime, the packaged `server-settings.json`, the fixed local server identity, and the protected server-key file. The server listens on loopback port 7777 and loads only `VeloriaBridgeServer.js` as its gamemode. Secrets are inherited through an allow-listed environment and never appear in command arguments or UI messages.
+
+SkyMP is not considered ready merely because port 7777 is open. The Veloria server plugin must first complete its HMAC-authenticated backend channel handshake and publish a short-lived signed readiness receipt. The launcher checks both TCP and that receipt; a foreign listener, stale receipt, altered key version, unavailable backend, or exited server keeps **Play** locked.
+
+On explicit **Stop**, the launcher terminates SkyMP first, removes the readiness receipt, then stops the artifact server, Fastify, Redis, and MariaDB in reverse dependency order. Closing only the launcher window does not request a stop. Reopening the launcher may adopt a surviving world only after every component-specific identity and readiness proof matches.

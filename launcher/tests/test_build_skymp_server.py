@@ -83,9 +83,20 @@ def test_server_bundle_is_pinned_deterministic_and_contains_veloria_plugin(tmp_p
     assert paths == sorted(paths)
     assert "server/dist_back/skymp5-server.js" in paths
     assert "server/VeloriaBridgeServer.js" in paths
+    assert "server/server-settings.json" in paths
     assert "server/licenses/SkyMP.txt" in paths
     assert not any(path.endswith((".map", ".bat")) for path in paths)
     assert result["fileCount"] == len(paths)
+    settings = json.loads((output / "server" / "server-settings.json").read_text(encoding="utf-8"))
+    assert settings == {
+        "dataDir": "./data",
+        "gamemodePath": "./VeloriaBridgeServer.js",
+        "loadOrder": [],
+        "maxPlayers": 8,
+        "name": "Kingdoms of Veloria Local Staff Test",
+        "offlineMode": True,
+        "port": 7777,
+    }
     assert not any(".git" in path or path.endswith(".pem") for path in paths)
 
     second = tmp_path / "server-package-second"

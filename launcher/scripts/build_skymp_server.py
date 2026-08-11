@@ -115,9 +115,27 @@ def build_skymp_server_package(
             shutil.copyfile(path, target)
             os.utime(target, (source_date_epoch, source_date_epoch))
         shutil.copyfile(plugin, destination / "VeloriaBridgeServer.js")
+        (destination / "server-settings.json").write_text(
+            json.dumps(
+                {
+                    "dataDir": "./data",
+                    "gamemodePath": "./VeloriaBridgeServer.js",
+                    "loadOrder": [],
+                    "maxPlayers": 8,
+                    "name": "Kingdoms of Veloria Local Staff Test",
+                    "offlineMode": True,
+                    "port": 7777,
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         (destination / "licenses").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(notice, destination / "licenses" / "SkyMP.txt")
         os.utime(destination / "VeloriaBridgeServer.js", (source_date_epoch, source_date_epoch))
+        os.utime(destination / "server-settings.json", (source_date_epoch, source_date_epoch))
         os.utime(destination / "licenses" / "SkyMP.txt", (source_date_epoch, source_date_epoch))
 
         records: list[dict[str, object]] = []

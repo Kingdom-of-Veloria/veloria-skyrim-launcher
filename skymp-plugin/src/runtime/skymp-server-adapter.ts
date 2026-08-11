@@ -1,5 +1,9 @@
 import type { SkyMpConnectionContext, SkyMpServerPort } from "./server-port.js";
 
+type ConnectionHandler = Parameters<SkyMpServerPort["onConnection"]>[0];
+type DisconnectHandler = Parameters<SkyMpServerPort["onDisconnect"]>[0];
+type MessageHandler = Parameters<SkyMpServerPort["onClientMessage"]>[0];
+
 type ScampEvent = "connect" | "disconnect" | "customPacket";
 
 export interface PinnedScampNative {
@@ -42,7 +46,7 @@ export function createSkyMpServerPort(
     try { void Promise.resolve(operation()).catch(options.onError); } catch (error) { options.onError(error); }
   };
   return Object.freeze({
-    onConnection: (handler) => {
+    onConnection: (handler: ConnectionHandler) => {
       scamp.on("connect", (id) => guard(async () => {
         if (!scamp.isConnected(id)) return;
         const context: SkyMpConnectionContext = Object.freeze({
@@ -54,8 +58,8 @@ export function createSkyMpServerPort(
         await handler(context);
       }));
     },
-    onDisconnect: (handler) => { scamp.on("disconnect", (id) => guard(async () => handler(String(id)))); },
-    onClientMessage: (handler) => {
+    onDisconnect: (handler: DisconnectHandler) => { scamp.on("disconnect", (id) => guard(async () => handler(String(id)))); },
+    onClientMessage: (handler: MessageHandler) => {
       scamp.on("customPacket", (id, content) => guard(async () => {
         if (content.length > 65_536) throw new Error("client_packet_invalid");
         let payload: unknown;
@@ -63,18 +67,18 @@ export function createSkyMpServerPort(
         await handler(String(id), payload);
       }));
     },
-    sendClientMessage: async (connectionId, payload) => {
+    sendClientMessage: async (connectionId: string, payload: unknown) => {
       const id = userId(connectionId);
       if (!scamp.isConnected(id)) throw new Error("connection_unavailable");
       scamp.sendCustomPacket(id, JSON.stringify(payload));
     },
-    disconnect: async (connectionId) => { scamp.kick(userId(connectionId)); },
-    getWorldInstance: async (connectionId) => {
+    disconnect: async (connectionId: string) => { scamp.kick(userId(connectionId)); },
+    getWorldInstance: async (connectionId: string) => {
       const id = userId(connectionId);
       if (!scamp.isConnected(id)) return undefined;
       return String(scamp.getActorCellOrWorld(scamp.getUserActor(id)));
     },
-    isWithinInteractionRange: async (connectionId, targetReference, maxUnits) => {
+    isWithinInteractionRange: async (connectionId: string, targetReference: string, maxUnits: number) => {
       if (!Number.isFinite(maxUnits) || maxUnits < 0) throw new Error("interaction_range_invalid");
       const id = userId(connectionId);
       if (!scamp.isConnected(id)) return false;

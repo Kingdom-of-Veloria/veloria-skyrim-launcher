@@ -39,9 +39,9 @@ export async function buildPackageInMemory({ sourceDateEpoch } = {}) {
     ["@skyrim-platform/skyrim-platform"],
   );
   const serverJavaScript = await bundle(
-    "src/server/index.ts",
+    "src/server/packaged-entry.ts",
     "node",
-    ["@kingdoms-of-veloria/account-api", "@kingdoms-of-veloria/account-api/*", "ws"],
+    [],
   );
   const settings = await readFile(resolve(packageRoot, "packaging/VeloriaBridge-settings.txt"));
   const entries = [

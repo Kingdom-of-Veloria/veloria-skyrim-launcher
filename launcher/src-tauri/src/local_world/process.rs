@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 use thiserror::Error;
 use uuid::Uuid;
@@ -14,6 +18,8 @@ pub enum DirectProcessError {
 
 pub struct OwnedProcess {
     child: Option<Child>,
+    adopted_process: Option<isize>,
+    log_threads: Vec<JoinHandle<()>>,
     pid: u32,
     creation_fingerprint: String,
     ownership_marker: String,
@@ -29,6 +35,8 @@ impl OwnedProcess {
     pub fn for_test(marker: &str) -> Self {
         Self {
             child: None,
+            adopted_process: None,
+            log_threads: Vec::new(),
             pid: 0,
             creation_fingerprint: Uuid::new_v4().to_string(),
             ownership_marker: marker.to_owned(),
@@ -41,10 +49,49 @@ impl OwnedProcess {
 
     pub fn terminate(mut self) -> Result<(), DirectProcessError> {
         if let Some(mut child) = self.child.take() {
-            child.kill().map_err(|_| DirectProcessError::StartFailed)?;
+            if child.try_wait().map_err(|_| DirectProcessError::StartFailed)?.is_none() {
+                child.kill().map_err(|_| DirectProcessError::StartFailed)?;
+            }
             child.wait().map_err(|_| DirectProcessError::StartFailed)?;
         }
+        #[cfg(windows)]
+        if let Some(raw) = self.adopted_process.take() {
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject, INFINITE};
+            let handle = raw as windows_sys::Win32::Foundation::HANDLE;
+            let already_exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+            let terminated = already_exited || unsafe { TerminateProcess(handle, 0) } != 0;
+            if terminated && !already_exited { unsafe { WaitForSingleObject(handle, INFINITE) }; }
+            unsafe { CloseHandle(handle) };
+            if !terminated { return Err(DirectProcessError::StartFailed); }
+        }
+        for thread in self.log_threads.drain(..) {
+            let _ = thread.join();
+        }
         Ok(())
+    }
+
+
+    #[cfg(windows)]
+    pub fn adopt(pid: u32, ownership_marker: String) -> Result<Self, DirectProcessError> {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+        const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+        if pid == 0 { return Err(DirectProcessError::StartFailed); }
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE_ACCESS, 0, pid) };
+        if handle.is_null() { return Err(DirectProcessError::StartFailed); }
+        Ok(Self {
+            child: None,
+            adopted_process: Some(handle as isize),
+            log_threads: Vec::new(),
+            pid,
+            creation_fingerprint: Uuid::new_v4().to_string(),
+            ownership_marker,
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn adopt(_pid: u32, _ownership_marker: String) -> Result<Self, DirectProcessError> {
+        Err(DirectProcessError::StartFailed)
     }
 }
 
@@ -101,9 +148,96 @@ pub fn spawn_detached_in(
     Ok(OwnedProcess {
         pid: child.id(),
         child: Some(child),
+        adopted_process: None,
+        log_threads: Vec::new(),
         creation_fingerprint: Uuid::new_v4().to_string(),
         ownership_marker,
     })
+}
+
+pub fn spawn_detached_in_with_environment_and_logs(
+    executable: &Path,
+    fixed_args: &[String],
+    ownership_marker: String,
+    working_directory: &Path,
+    environment: &BTreeMap<String, String>,
+    log_directory: &Path,
+) -> Result<OwnedProcess, DirectProcessError> {
+    validate_direct_executable(executable)?;
+    if environment.iter().any(|(name, value)| {
+        !name.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            || value.contains(['\r', '\n', '\0'])
+    }) {
+        return Err(DirectProcessError::InvalidExecutable);
+    }
+    fs::create_dir_all(log_directory).map_err(|_| DirectProcessError::StartFailed)?;
+    let mut command = Command::new(executable);
+    command
+        .args(fixed_args)
+        .current_dir(working_directory)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for inherited in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(inherited) {
+            command.env(inherited, value);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(|_| DirectProcessError::StartFailed)?;
+    let stdout = child.stdout.take().ok_or(DirectProcessError::StartFailed)?;
+    let stderr = child.stderr.take().ok_or(DirectProcessError::StartFailed)?;
+    let stdout_path = log_directory.join("skymp.stdout.log");
+    let stderr_path = log_directory.join("skymp.stderr.log");
+    let log_threads = vec![
+        std::thread::spawn(move || copy_sanitized_log(stdout, &stdout_path)),
+        std::thread::spawn(move || copy_sanitized_log(stderr, &stderr_path)),
+    ];
+    Ok(OwnedProcess {
+        pid: child.id(), child: Some(child), log_threads,
+        adopted_process: None,
+        creation_fingerprint: Uuid::new_v4().to_string(), ownership_marker,
+    })
+}
+
+fn copy_sanitized_log(reader: impl std::io::Read, path: &Path) {
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let sanitized = sanitize_log_line(&line);
+        if let Ok(mut file) = open_rotating_log(path, sanitized.len() as u64 + 1) {
+            let _ = writeln!(file, "{sanitized}");
+        }
+    }
+}
+
+fn sanitize_log_line(line: &str) -> String {
+    let lowered = line.to_ascii_lowercase();
+    if ["secret", "password", "credential", "authorization", "token"]
+        .iter().any(|needle| lowered.contains(needle))
+        || line.as_bytes().windows(3).any(|window| window[1] == b':' && (window[2] == b'\\' || window[2] == b'/'))
+    {
+        "[REDACTED]".to_owned()
+    } else {
+        line.chars().take(2_048).collect()
+    }
+}
+
+fn open_rotating_log(path: &Path, incoming: u64) -> Result<File, std::io::Error> {
+    const MAX_BYTES: u64 = 1_048_576;
+    if fs::metadata(path).map(|value| value.len() + incoming > MAX_BYTES).unwrap_or(false) {
+        let rotated = path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        fs::rename(path, rotated)?;
+    }
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
 pub fn run_direct_in(

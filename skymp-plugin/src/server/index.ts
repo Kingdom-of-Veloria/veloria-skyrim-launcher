@@ -1,4 +1,9 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { ReferenceHttpSigner } from "@kingdoms-of-veloria/account-api/reference-skymp-adapter";
 import type { AdmissionBinding, AuthoritativeEventHandler, SkyMpBridgeClient, WorldCellClient } from "@kingdoms-of-veloria/account-api/reference-skymp-adapter";
+import { loadServerConfig, type ServerConfig } from "../config/server-config.js";
 import type { SkyMpServerPort } from "../runtime/server-port.js";
 import { ActionController } from "./action-controller.js";
 import { AdmissionController, type AdmissionChallengeClient } from "./admission-controller.js";
@@ -8,6 +13,175 @@ import type { SafeLogger } from "./safe-log.js";
 import { SessionRegistry } from "./session-registry.js";
 import type { TrustedWorldCellCatalog } from "./world-cell-catalog.js";
 import { WorldCellController } from "./world-cell-controller.js";
+
+interface PackagedServerHandshake {
+  readonly serverId: string;
+  readonly keyVersion: string;
+}
+
+export interface PackagedSkyMpRuntimeDependencies {
+  establishBackendHandshake?(config: ServerConfig): Promise<PackagedServerHandshake>;
+  startRuntime(config: ServerConfig): Promise<VeloriaServerLifecycle>;
+  now?: () => Date;
+}
+
+interface ServerKeyDocument {
+  readonly schemaVersion: 1;
+  readonly servers: readonly [{
+    readonly serverId: string;
+    readonly current: { readonly version: string; readonly secret: string };
+  }];
+}
+
+async function loadLocalServerKey(config: ServerConfig): Promise<ServerKeyDocument["servers"][0]> {
+  let document: unknown;
+  try { document = JSON.parse(await readFile(config.hmacKeyFile, "utf8")) as unknown; }
+  catch { throw new Error("skymp_runtime_config_invalid"); }
+  if (!exactServerKeyDocument(document)) throw new Error("skymp_runtime_config_invalid");
+  const key = document.servers[0];
+  const decoded = Buffer.from(key.current.secret, "base64url");
+  if (key.serverId !== config.serverId || key.current.version !== "local-v1" || decoded.byteLength !== 32) {
+    throw new Error("skymp_runtime_config_invalid");
+  }
+  return key;
+}
+
+export async function establishPackagedBackendHandshake(
+  environment: Readonly<Record<string, string | undefined>>,
+  request: typeof fetch = fetch,
+  runtime: { now?(): Date; nonce?(): string } = {},
+): Promise<PackagedServerHandshake> {
+  const config = loadServerConfig(environment);
+  const key = await loadLocalServerKey(config);
+  const signer = new ReferenceHttpSigner({
+    serverId: config.serverId,
+    keyVersion: key.current.version,
+    secret: Buffer.from(key.current.secret, "base64url"),
+    ...(runtime.now ? { clock: { now: runtime.now } } : {}),
+    ...(runtime.nonce ? { random: { nonce: runtime.nonce } } : {}),
+  });
+  const signed = signer.sign("POST", "/internal/skymp/v1/channels", Buffer.from("{}", "utf8"));
+  let response: Response;
+  try {
+    response = await request(new URL(signed.target, config.apiOrigin), {
+      method: signed.method,
+      headers: signed.headers,
+      body: new Uint8Array(signed.body),
+      signal: AbortSignal.timeout(3_000),
+    });
+  } catch { throw new Error("skymp_backend_handshake_invalid"); }
+  if (response.status !== 201) throw new Error("skymp_backend_handshake_invalid");
+  let body: unknown;
+  try { body = await response.json() as unknown; }
+  catch { throw new Error("skymp_backend_handshake_invalid"); }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("skymp_backend_handshake_invalid");
+  const value = body as Record<string, unknown>;
+  if (Object.keys(value).length !== 3 || typeof value.credential !== "string"
+    || !/^[A-Za-z0-9_-]{43}$/u.test(value.credential)
+    || typeof value.expiresAt !== "string" || Number.isNaN(Date.parse(value.expiresAt))
+    || !Array.isArray(value.scopes) || value.scopes.length !== 2
+    || value.scopes[0] !== "events:read" || value.scopes[1] !== "events:ack") {
+    throw new Error("skymp_backend_handshake_invalid");
+  }
+  return Object.freeze({ serverId: config.serverId, keyVersion: key.current.version });
+}
+
+function exactServerKeyDocument(value: unknown): value is ServerKeyDocument {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const root = value as Record<string, unknown>;
+  if (Object.keys(root).length !== 2 || root.schemaVersion !== 1 || !Array.isArray(root.servers) || root.servers.length !== 1) return false;
+  const server = root.servers[0];
+  if (typeof server !== "object" || server === null || Array.isArray(server)) return false;
+  const record = server as Record<string, unknown>;
+  const current = record.current;
+  return Object.keys(record).length === 2 && typeof record.serverId === "string"
+    && typeof current === "object" && current !== null && !Array.isArray(current)
+    && Object.keys(current).length === 2
+    && typeof (current as Record<string, unknown>).version === "string"
+    && typeof (current as Record<string, unknown>).secret === "string";
+}
+
+async function writeReadinessReceipt(
+  config: ServerConfig,
+  environment: Readonly<Record<string, string | undefined>>,
+  handshake: PackagedServerHandshake,
+  now: Date,
+): Promise<string> {
+  const nonce = environment.SKYMP_LOCAL_INSTANCE_NONCE?.trim();
+  if (!nonce || !/^[A-Za-z0-9_-]{43,128}$/u.test(nonce)) throw new Error("skymp_runtime_config_invalid");
+  const key = await loadLocalServerKey(config);
+  const decoded = Buffer.from(key.current.secret, "base64url");
+  if (handshake.serverId !== config.serverId || handshake.keyVersion !== key.current.version) {
+    throw new Error("skymp_backend_handshake_invalid");
+  }
+  const expiresAtUnix = Math.floor(now.getTime() / 1_000) + 60;
+  const canonical = `veloria:local-skymp-ready:v1\n${config.serverId}\n${key.current.version}\n${nonce}\n7777\n${process.pid}\n${expiresAtUnix}`;
+  const receipt = {
+    schemaVersion: 1,
+    serverId: config.serverId,
+    keyVersion: key.current.version,
+    instanceNonce: nonce,
+    port: 7777,
+    pid: process.pid,
+    expiresAtUnix,
+    mac: createHmac("sha256", decoded).update(canonical).digest("base64url"),
+  } as const;
+  await mkdir(config.stateDirectory, { recursive: true });
+  const destination = path.join(config.stateDirectory, "skymp-readiness.json");
+  const temporary = `${destination}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(receipt)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  await rename(temporary, destination);
+  return destination;
+}
+
+export async function startPackagedSkyMpRuntime(
+  environment: Readonly<Record<string, string | undefined>>,
+  dependencies: PackagedSkyMpRuntimeDependencies,
+): Promise<VeloriaServerLifecycle> {
+  const config = loadServerConfig(environment);
+  if (config.environment !== "local" || config.apiOrigin.href !== "http://127.0.0.1:33080/") {
+    throw new Error("skymp_runtime_config_invalid");
+  }
+  const handshake = dependencies.establishBackendHandshake
+    ? await dependencies.establishBackendHandshake(config)
+    : await establishPackagedBackendHandshake(environment);
+  if (handshake.serverId !== config.serverId || handshake.keyVersion !== "local-v1") {
+    throw new Error("skymp_backend_handshake_invalid");
+  }
+  const runtime = await dependencies.startRuntime(config);
+  let receiptPath: string;
+  try {
+    receiptPath = await writeReadinessReceipt(config, environment, handshake, (dependencies.now ?? (() => new Date()))());
+  } catch (error) {
+    await runtime.stop().catch(() => undefined);
+    throw error;
+  }
+  let stopped = false;
+  let refresh: NodeJS.Timeout | undefined;
+  const scheduleRefresh = (): void => {
+    refresh = setTimeout(async () => {
+      if (stopped) return;
+      try {
+        await writeReadinessReceipt(config, environment, handshake, (dependencies.now ?? (() => new Date()))());
+      } catch {
+        // The old receipt expires quickly, so launcher readiness fails closed.
+      } finally {
+        if (!stopped) scheduleRefresh();
+      }
+    }, 20_000);
+    refresh.unref();
+  };
+  scheduleRefresh();
+  return Object.freeze({
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      if (refresh) clearTimeout(refresh);
+      try { await runtime.stop(); }
+      finally { await rm(receiptPath, { force: true }); }
+    },
+  });
+}
 
 export interface VeloriaServerLifecycleDependencies {
   initialize(): Promise<void>;

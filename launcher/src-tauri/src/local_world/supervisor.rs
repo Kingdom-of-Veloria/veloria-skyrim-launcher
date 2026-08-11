@@ -1,16 +1,317 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
 use tokio::sync::Mutex;
 
 use super::contracts::{
     LocalComponentId, LocalComponentSnapshot, LocalComponentState, LocalWorldContractError,
     LocalWorldRemediationCode, LocalWorldSnapshot, LocalWorldState,
 };
-use super::process::{run_direct_in, spawn_detached_in, OwnedProcess};
+use super::process::{
+    run_direct_in, spawn_detached_in, spawn_detached_in_with_environment_and_logs, OwnedProcess,
+};
+
+const LOCAL_SKYMP_SERVER_ID: &str = "018f0000-0000-7000-8000-000000000001";
+const LOCAL_SKYMP_KEY_VERSION: &str = "local-v1";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SkyMpSettings {
+    port: u16,
+    offline_mode: bool,
+    gamemode_path: String,
+    name: String,
+    max_players: u16,
+    data_dir: String,
+    load_order: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServerKeysDocument {
+    schema_version: u32,
+    servers: Vec<ServerKeyRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServerKeyRecord {
+    server_id: String,
+    current: ServerKeyMaterial,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ServerKeyMaterial {
+    version: String,
+    secret: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SkyMpReadinessReceipt {
+    schema_version: u32,
+    server_id: String,
+    key_version: String,
+    instance_nonce: String,
+    port: u16,
+    pid: u32,
+    expires_at_unix: i64,
+    mac: String,
+}
+
+pub struct SkyMpLaunchContract {
+    node_executable: PathBuf,
+    entrypoint: PathBuf,
+    settings_path: PathBuf,
+    working_directory: PathBuf,
+    key_file: PathBuf,
+    channel_key_file: PathBuf,
+    state_directory: PathBuf,
+    server_id: String,
+    instance_nonce: String,
+    key_version: String,
+    secret: Vec<u8>,
+    port: u16,
+}
+
+impl std::fmt::Debug for SkyMpLaunchContract {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SkyMpLaunchContract([REDACTED])")
+    }
+}
+
+impl SkyMpLaunchContract {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        node_executable: PathBuf,
+        entrypoint: PathBuf,
+        settings_path: PathBuf,
+        working_directory: PathBuf,
+        key_file: PathBuf,
+        state_directory: PathBuf,
+        server_id: String,
+        instance_nonce: String,
+    ) -> Result<Self, LocalWorldError> {
+        let node_name = node_executable.file_name().and_then(|value| value.to_str());
+        let node_parent = node_executable.parent().and_then(Path::file_name).and_then(|value| value.to_str());
+        if node_name != Some("node.exe")
+            || node_parent != Some("node-v22.23.2-win-x64")
+            || entrypoint.file_name().and_then(|value| value.to_str()) != Some("skymp5-server.js")
+            || settings_path.file_name().and_then(|value| value.to_str()) != Some("server-settings.json")
+            || !entrypoint.starts_with(&working_directory)
+            || !settings_path.starts_with(&working_directory)
+            || server_id != LOCAL_SKYMP_SERVER_ID
+            || instance_nonce.len() < 43
+        {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let settings: SkyMpSettings = serde_json::from_slice(
+            &fs::read(&settings_path).map_err(|_| LocalWorldError::AdapterContractInvalid)?,
+        ).map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+        if settings.port != 7777
+            || !settings.offline_mode
+            || settings.gamemode_path != "./VeloriaBridgeServer.js"
+            || settings.name != "Kingdoms of Veloria Local Staff Test"
+            || settings.max_players != 8
+            || settings.data_dir != "./data"
+            || !settings.load_order.is_empty()
+            || !working_directory.join("VeloriaBridgeServer.js").is_file()
+        {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let keys: ServerKeysDocument = serde_json::from_slice(
+            &fs::read(&key_file).map_err(|_| LocalWorldError::AdapterContractInvalid)?,
+        ).map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+        if keys.schema_version != 1 || keys.servers.len() != 1 {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let key = &keys.servers[0];
+        if key.server_id != server_id || key.current.version != LOCAL_SKYMP_KEY_VERSION {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&key.current.secret)
+            .map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+        if secret.len() != 32 {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        let channel_key_file = key_file.parent()
+            .ok_or(LocalWorldError::AdapterContractInvalid)?
+            .join("channel-keys.json");
+        if !channel_key_file.is_file() {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        Ok(Self {
+            node_executable, entrypoint, settings_path, working_directory, key_file,
+            channel_key_file, state_directory, server_id, instance_nonce, key_version: key.current.version.clone(),
+            secret, port: settings.port,
+        })
+    }
+
+    pub fn from_existing(existing: &Self) -> Result<Self, LocalWorldError> {
+        Self::new(
+            existing.node_executable.clone(), existing.entrypoint.clone(), existing.settings_path.clone(),
+            existing.working_directory.clone(), existing.key_file.clone(), existing.state_directory.clone(),
+            existing.server_id.clone(), existing.instance_nonce.clone(),
+        )
+    }
+
+    pub const fn port(&self) -> u16 { self.port }
+    pub fn key_version(&self) -> &str { &self.key_version }
+    pub fn settings_path(&self) -> &Path { &self.settings_path }
+    pub fn key_file(&self) -> &Path { &self.key_file }
+    pub fn readiness_receipt_path(&self) -> PathBuf { self.state_directory.join("skymp-readiness.json") }
+    pub fn fixed_args(&self) -> Vec<String> { vec![self.entrypoint.to_string_lossy().into_owned()] }
+    pub fn environment(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("SKYMP_ENVIRONMENT".to_owned(), "local".to_owned()),
+            ("SKYMP_API_ORIGIN".to_owned(), "http://127.0.0.1:33080".to_owned()),
+            ("SKYMP_SERVER_ID".to_owned(), self.server_id.clone()),
+            ("SKYMP_SERVER_KEYS_FILE".to_owned(), self.key_file.to_string_lossy().into_owned()),
+            ("SKYMP_CHANNEL_KEYS_FILE".to_owned(), self.channel_key_file.to_string_lossy().into_owned()),
+            ("SKYMP_STATE_DIRECTORY".to_owned(), self.state_directory.to_string_lossy().into_owned()),
+            ("SKYMP_SETTINGS_FILE".to_owned(), self.settings_path.to_string_lossy().into_owned()),
+            ("SKYMP_LOCAL_INSTANCE_NONCE".to_owned(), self.instance_nonce.clone()),
+        ])
+    }
+
+}
+
+pub struct SkyMpLocalAdapter {
+    contract: Arc<SkyMpLaunchContract>,
+    log_directory: PathBuf,
+}
+
+impl std::fmt::Debug for SkyMpLocalAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SkyMpLocalAdapter([REDACTED])")
+    }
+}
+
+impl SkyMpLocalAdapter {
+    pub fn new(contract: SkyMpLaunchContract, log_directory: PathBuf) -> Result<Self, LocalWorldError> {
+        if !log_directory.starts_with(&contract.state_directory) {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        Ok(Self { contract: Arc::new(contract), log_directory })
+    }
+
+    async fn strong_probe(&self) -> Result<(), LocalWorldError> {
+        let tcp_available = tokio::net::TcpStream::connect(("127.0.0.1", self.contract.port))
+            .await.is_ok();
+        let bytes = tokio::fs::read(self.contract.readiness_receipt_path())
+            .await.map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+        validate_skymp_readiness_receipt(&self.contract, tcp_available, &bytes)
+    }
+
+    async fn verified_pid(&self) -> Result<u32, LocalWorldError> {
+        let tcp_available = tokio::net::TcpStream::connect(("127.0.0.1", self.contract.port))
+            .await.is_ok();
+        let bytes = tokio::fs::read(self.contract.readiness_receipt_path())
+            .await.map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+        verified_skymp_readiness_pid(&self.contract, tcp_available, &bytes)
+    }
+}
+
+#[async_trait]
+impl LocalComponentAdapter for SkyMpLocalAdapter {
+    fn component_id(&self) -> LocalComponentId { LocalComponentId::Skymp }
+
+    async fn probe(&self) -> ProbeResult {
+        if self.strong_probe().await.is_ok() { ProbeResult::ready() } else { ProbeResult::stopped() }
+    }
+
+    async fn adopt(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let pid = self.verified_pid().await?;
+        OwnedProcess::adopt(pid, "veloria-local-skymp".to_owned())
+            .map_err(|_| LocalWorldError::StartFailed)
+    }
+
+    async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let _ = fs::remove_file(self.contract.readiness_receipt_path());
+        let process = spawn_detached_in_with_environment_and_logs(
+            &self.contract.node_executable,
+            &self.contract.fixed_args(),
+            "veloria-local-skymp".to_owned(),
+            &self.contract.working_directory,
+            &self.contract.environment(),
+            &self.log_directory,
+        ).map_err(|_| LocalWorldError::StartFailed)?;
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if self.strong_probe().await.is_ok() { return; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await;
+        if ready.is_err() {
+            let _ = process.terminate();
+            return Err(LocalWorldError::StartFailed);
+        }
+        Ok(process)
+    }
+
+    async fn stop(&self, process: OwnedProcess) -> Result<(), LocalWorldError> {
+        process.terminate().map_err(|_| LocalWorldError::StopFailed)?;
+        let _ = fs::remove_file(self.contract.readiness_receipt_path());
+        Ok(())
+    }
+}
+
+fn readiness_canonical(server_id: &str, key_version: &str, nonce: &str, port: u16, pid: u32, expires: i64) -> String {
+    format!("veloria:local-skymp-ready:v1\n{server_id}\n{key_version}\n{nonce}\n{port}\n{pid}\n{expires}")
+}
+
+pub fn validate_skymp_readiness_receipt(
+    contract: &SkyMpLaunchContract,
+    tcp_available: bool,
+    bytes: &[u8],
+) -> Result<(), LocalWorldError> {
+    verified_skymp_readiness_pid(contract, tcp_available, bytes).map(|_| ())
+}
+
+fn verified_skymp_readiness_pid(
+    contract: &SkyMpLaunchContract,
+    tcp_available: bool,
+    bytes: &[u8],
+) -> Result<u32, LocalWorldError> {
+    if !tcp_available || bytes.len() > 4_096 {
+        return Err(LocalWorldError::AdapterContractInvalid);
+    }
+    let receipt: SkyMpReadinessReceipt = serde_json::from_slice(bytes)
+        .map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+    let now = Utc::now().timestamp();
+    if receipt.schema_version != 1
+        || receipt.server_id != contract.server_id
+        || receipt.key_version != contract.key_version
+        || receipt.instance_nonce != contract.instance_nonce
+        || receipt.port != contract.port
+        || receipt.pid == 0
+        || receipt.expires_at_unix < now
+        || receipt.expires_at_unix > now + 90
+    {
+        return Err(LocalWorldError::AdapterContractInvalid);
+    }
+    let supplied = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&receipt.mac)
+        .map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+    let canonical = readiness_canonical(
+        &receipt.server_id, &receipt.key_version, &receipt.instance_nonce, receipt.port, receipt.pid, receipt.expires_at_unix,
+    );
+    let mut verifier = Hmac::<Sha256>::new_from_slice(&contract.secret)
+        .map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+    verifier.update(canonical.as_bytes());
+    verifier.verify_slice(&supplied).map_err(|_| LocalWorldError::AdapterContractInvalid)?;
+    Ok(receipt.pid)
+}
 
 pub struct FastifyLocalAdapter {
     node_executable: PathBuf,

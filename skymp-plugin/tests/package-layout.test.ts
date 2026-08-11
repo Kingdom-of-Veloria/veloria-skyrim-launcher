@@ -23,6 +23,13 @@ describe("deterministic staff-alpha package", () => {
     expect(second.sha256).toEqual(first.sha256);
   });
 
+  it("packages the executable SkyMP gamemode bootstrap instead of an exports-only library", async () => {
+    const layout = await buildPackageInMemory({ sourceDateEpoch: 1_723_168_800 });
+    const server = layout.artifacts.find((entry) => entry.path === "server/VeloriaBridgeServer.js");
+    expect(server).toBeDefined();
+    expect(new TextDecoder().decode(server!.contents)).toContain("veloria_packaged_runtime_started");
+  });
+
   it("writes deterministic separated client and server artifacts atomically", async () => {
     const root = await mkdtemp(join(tmpdir(), "veloria-package-"));
     const first = join(root, "nested", "first");
