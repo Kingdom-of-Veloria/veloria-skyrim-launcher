@@ -23,6 +23,15 @@ pub const fn self_updater_enabled() -> bool {
     !cfg!(feature = "local-staff-test")
 }
 
+#[cfg(feature = "local-staff-test")]
+pub fn local_world_control_from_app_data(
+    app_data_dir: &std::path::Path,
+) -> Result<local_world::control::LocalWorldControlClient, local_world::runtime::RuntimeError> {
+    let secrets = local_world::runtime::RuntimeSecretsStore::new(app_data_dir)?.load_or_create()?;
+    local_world::control::LocalWorldControlClient::new(secrets.instance_nonce().to_owned())
+        .map_err(|_| local_world::runtime::RuntimeError::Invalid)
+}
+
 pub fn run() {
     #[cfg(feature = "local-staff-test")]
     let launcher_state = commands::LauncherState::local(
@@ -30,6 +39,17 @@ pub fn run() {
             .expect("the embedded Local Staff Test profile must be valid"),
     )
     .expect("the Local Staff Test services must be constructible");
+    #[cfg(feature = "local-staff-test")]
+    {
+        let app_data = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .expect("the Local Staff Test runtime data directory must be available");
+        let control = local_world_control_from_app_data(&app_data)
+            .expect("the protected Local World control identity must be available");
+        launcher_state
+            .set_local_world_control(control)
+            .expect("the Local World control client must be installable");
+    }
     #[cfg(not(feature = "local-staff-test"))]
     let launcher_state = commands::LauncherState::new(commands::development_trust_policy());
 

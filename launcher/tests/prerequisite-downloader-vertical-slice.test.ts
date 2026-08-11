@@ -32,6 +32,13 @@ const verified: VerificationSummary = {
   readiness: { skseReady: true, skympReady: true, missingComponents: [], blockingReasons: [] },
   warnings: [],
 };
+const localWorld = { operationId: null, state: "stopped" as const, components: [
+  { componentId: "mariadb" as const, label: "MariaDB", state: "stopped" as const, remediationCode: null },
+  { componentId: "redis" as const, label: "Redis", state: "stopped" as const, remediationCode: null },
+  { componentId: "fastify" as const, label: "Fastify Backend", state: "stopped" as const, remediationCode: null },
+  { componentId: "artifact_server" as const, label: "Artifact Server", state: "stopped" as const, remediationCode: null },
+  { componentId: "skymp" as const, label: "SkyMP Server", state: "stopped" as const, remediationCode: null },
+], observedAt: new Date().toISOString(), validUntil: new Date(Date.now() + 60_000).toISOString() };
 
 beforeEach(() => { document.body.innerHTML = '<main id="app"></main>'; });
 
@@ -64,6 +71,8 @@ it("scans offline, installs signed SkyMP, preserves readiness across rejection, 
     repairInstallation,
     openPrerequisiteAction: vi.fn(), launchGame: vi.fn(), approveGameLink: vi.fn(),
     checkLocalStack: vi.fn(async () => ({ backend: "unavailable", skymp: "unavailable", observedAt: "2026-08-10T00:00:00Z", validUntil: "2026-08-10T00:00:15Z" })),
+    getLocalWorld: vi.fn(async () => localWorld), startLocalWorld: vi.fn(async () => localWorld),
+    retryLocalWorld: vi.fn(async () => localWorld), stopLocalWorld: vi.fn(async () => localWorld),
     getLaunchGate: vi.fn(),
   };
   renderLauncher(bridge, document.querySelector("#app")!);

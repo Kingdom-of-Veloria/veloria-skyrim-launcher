@@ -12,7 +12,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { createTauriBridge, renderLauncher, type LauncherBridge } from "./main";
-import type { PrerequisiteSummary, ProgressEvent, VerificationSummary } from "./types";
+import type { LocalWorldSnapshot, PrerequisiteSummary, ProgressEvent, VerificationSummary } from "./types";
 
 const validSummary: VerificationSummary = {
   operationId: "operation-1",
@@ -90,7 +90,32 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
       verificationFresh: true,
       blockingCodes: [],
     })),
+    getLocalWorld: vi.fn(async () => readyLocalWorld()),
+    startLocalWorld: vi.fn(async () => readyLocalWorld()),
+    retryLocalWorld: vi.fn(async () => readyLocalWorld()),
+    stopLocalWorld: vi.fn(async () => stoppedLocalWorld()),
     ...overrides,
+  };
+}
+
+function readyLocalWorld() {
+  return {
+    operationId: null, state: "ready" as const,
+    components: [
+      { componentId: "mariadb" as const, label: "MariaDB", state: "ready" as const, remediationCode: null },
+      { componentId: "redis" as const, label: "Redis", state: "ready" as const, remediationCode: null },
+      { componentId: "fastify" as const, label: "Fastify Backend", state: "ready" as const, remediationCode: null },
+      { componentId: "artifact_server" as const, label: "Artifact Server", state: "ready" as const, remediationCode: null },
+      { componentId: "skymp" as const, label: "SkyMP Server", state: "ready" as const, remediationCode: null },
+    ],
+    observedAt: new Date().toISOString(), validUntil: new Date(Date.now() + 15_000).toISOString(),
+  };
+}
+
+function stoppedLocalWorld() {
+  return {
+    ...readyLocalWorld(), state: "stopped" as const,
+    components: readyLocalWorld().components.map((component) => ({ ...component, state: "stopped" as const })),
   };
 }
 
@@ -357,10 +382,98 @@ describe("launcher interface", () => {
     expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("uses closed no-argument native Local World commands", async () => {
+    invokeMock.mockResolvedValue(stoppedLocalWorld());
+    const bridge = createTauriBridge();
+    await bridge.getLocalWorld();
+    await bridge.startLocalWorld();
+    await bridge.retryLocalWorld();
+    await bridge.stopLocalWorld();
+    expect(invokeMock.mock.calls).toEqual([
+      ["get_local_world"], ["start_local_world"], ["retry_local_world"], ["stop_local_world"],
+    ]);
+  });
+
+  it("starts, retries, and explicitly confirms Stop without stopping on dispose", async () => {
+    const startLocalWorld = vi.fn(async () => readyLocalWorld());
+    const stopLocalWorld = vi.fn(async () => stoppedLocalWorld());
+    const view = renderLauncher(fakeBridge({
+      getLocalWorld: vi.fn(async () => stoppedLocalWorld()), startLocalWorld, stopLocalWorld,
+    }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Stopped"));
+    await click("Start");
+    expect(startLocalWorld).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="local-world-components"]')?.textContent)
+      .toContain("SkyMP ServerReady"));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    await click("Stop");
+    expect(stopLocalWorld).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    await click("Stop");
+    expect(stopLocalWorld).toHaveBeenCalledOnce();
+    view.dispose();
+    expect(stopLocalWorld).toHaveBeenCalledOnce();
+    confirm.mockRestore();
+  });
+
+  it("relocks Play when the absolute Local World snapshot is stale", async () => {
+    const stale = { ...readyLocalWorld(), validUntil: new Date(Date.now() - 1).toISOString() };
+    renderLauncher(fakeBridge({ getLocalWorld: vi.fn(async () => stale) }), root());
+    await selectAndScan();
+    await click("Install / Verify Veloria Files");
+    expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("relocks Play when a previously ready Local World snapshot expires", async () => {
+    const expiring = { ...readyLocalWorld(), validUntil: new Date(Date.now() + 1_000).toISOString() };
+    renderLauncher(fakeBridge({ getLocalWorld: vi.fn(async () => expiring) }), root());
+    await selectAndScan();
+    await click("Install / Verify Veloria Files");
+    await vi.waitFor(() => expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled)
+      .toBe(false));
+
+    await vi.waitFor(() => expect((document.querySelector('[data-action="play"]') as HTMLButtonElement).disabled)
+      .toBe(true), { timeout: 2_000 });
+  });
+
+  it("refreshes the absolute Local World snapshot when the launcher regains focus", async () => {
+    const getLocalWorld = vi.fn()
+      .mockResolvedValueOnce(stoppedLocalWorld())
+      .mockResolvedValueOnce(readyLocalWorld());
+    const view = renderLauncher(fakeBridge({ getLocalWorld }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Stopped"));
+
+    window.dispatchEvent(new Event("focus"));
+
+    await vi.waitFor(() => expect(getLocalWorld).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="local-world-components"]')?.textContent)
+      .toContain("SkyMP ServerReady"));
+    view.dispose();
+    window.dispatchEvent(new Event("focus"));
+    expect(getLocalWorld).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries from a Fastify failure and preserves the other component statuses", async () => {
+    const failed: LocalWorldSnapshot = readyLocalWorld();
+    failed.state = "needs_attention";
+    failed.components = failed.components.map((component) => component.componentId === "fastify"
+      ? { ...component, state: "needs_attention" as const, remediationCode: "backend_unavailable" as const }
+      : component);
+    const retryLocalWorld = vi.fn(async () => readyLocalWorld());
+    renderLauncher(fakeBridge({ getLocalWorld: vi.fn(async () => failed), retryLocalWorld }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Fastify BackendNeeds Attention"));
+    expect(document.body.textContent).toContain("MariaDBReady");
+
+    await click("Retry");
+
+    expect(retryLocalWorld).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Fastify BackendReady"));
+  });
+
   it("waits for the local backend before restoring a remembered account", async () => {
-    let resolveStack!: (value: Awaited<ReturnType<LauncherBridge["checkLocalStack"]>>) => void;
-    const checkLocalStack = vi.fn(() => new Promise<Awaited<ReturnType<LauncherBridge["checkLocalStack"]>>>(
-      (resolve) => { resolveStack = resolve; },
+    let resolveWorld!: (value: Awaited<ReturnType<LauncherBridge["getLocalWorld"]>>) => void;
+    const getLocalWorld = vi.fn(() => new Promise<Awaited<ReturnType<LauncherBridge["getLocalWorld"]>>>(
+      (resolve) => { resolveWorld = resolve; },
     ));
     const restoreSession = vi.fn(async () => ({
       sessionId: "session-1",
@@ -370,15 +483,10 @@ describe("launcher interface", () => {
       approvedCharacter: true,
       refreshExpiresAt: "2099-09-02T12:00:00Z",
     }));
-    renderLauncher(fakeBridge({ checkLocalStack, restoreSession }), root());
+    renderLauncher(fakeBridge({ getLocalWorld, restoreSession }), root());
 
     expect(restoreSession).not.toHaveBeenCalled();
-    resolveStack({
-      backend: "online",
-      skymp: "unavailable",
-      observedAt: "2026-08-11T16:00:00Z",
-      validUntil: "2026-08-11T16:00:15Z",
-    });
+    resolveWorld(readyLocalWorld());
 
     await vi.waitFor(() => expect(restoreSession).toHaveBeenCalledTimes(1));
     expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("StaffAlice");

@@ -14,6 +14,8 @@ use veloria_launcher_lib::prerequisites::{
 use veloria_launcher_lib::readiness::{evaluate_launch_gate, LaunchGateInput};
 use veloria_launcher_lib::repair::{repair_asset_from_stream, RepairRequest};
 use veloria_launcher_lib::verifier::{verify_managed_assets, IntegrityStatus};
+#[cfg(feature = "local-staff-test")]
+use veloria_launcher_lib::local_world_control_from_app_data;
 
 struct Versions;
 impl VersionMetadataReader for Versions {
@@ -227,4 +229,23 @@ fn walk_bytes(root: &Path) -> Vec<u8> {
         }
     }
     bytes
+}
+
+#[cfg(feature = "local-staff-test")]
+#[test]
+fn launcher_reuses_the_protected_local_world_control_identity_after_reopen() {
+    let temp = TempDir::new().unwrap();
+    let first = local_world_control_from_app_data(temp.path()).unwrap();
+    let second = local_world_control_from_app_data(temp.path()).unwrap();
+
+    assert_eq!(format!("{first:?}"), "LocalWorldControlClient([REDACTED])");
+    assert_eq!(format!("{second:?}"), "LocalWorldControlClient([REDACTED])");
+    assert_eq!(
+        walk_bytes(temp.path())
+            .windows(b"instanceNonce".len())
+            .filter(|window| *window == b"instanceNonce")
+            .count(),
+        1,
+        "reopening must reuse one protected runtime identity instead of creating duplicates",
+    );
 }

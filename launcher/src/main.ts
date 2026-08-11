@@ -66,6 +66,10 @@ export interface LauncherBridge {
     installationId: string,
     verificationId: string,
   ): Promise<LaunchGateSnapshot>;
+  getLocalWorld(): Promise<LocalWorldSnapshot>;
+  startLocalWorld(): Promise<LocalWorldSnapshot>;
+  retryLocalWorld(): Promise<LocalWorldSnapshot>;
+  stopLocalWorld(): Promise<LocalWorldSnapshot>;
 }
 
 interface LauncherView {
@@ -78,7 +82,7 @@ interface ViewState {
   verification: VerificationSummary | null;
   progress: ProgressEvent | null;
   operationState: LauncherOperationState;
-  busy: "auth" | "select" | "scan" | "verify" | "repair" | "prerequisite-action" | "install-prerequisite" | "launch" | "approve" | null;
+  busy: "auth" | "select" | "scan" | "verify" | "repair" | "prerequisite-action" | "install-prerequisite" | "local-world" | "launch" | "approve" | null;
   gameLaunched: boolean;
   prerequisites: PrerequisiteSummary | null;
   localStack: LocalStackReadiness | null;
@@ -135,6 +139,10 @@ export function createTauriBridge(): LauncherBridge {
       installationId,
       verificationId,
     }),
+    getLocalWorld: () => invoke("get_local_world"),
+    startLocalWorld: () => invoke("start_local_world"),
+    retryLocalWorld: () => invoke("retry_local_world"),
+    stopLocalWorld: () => invoke("stop_local_world"),
   };
 }
 
@@ -171,6 +179,73 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     paint();
   };
   const sessionBootstrap = new SessionBootstrap();
+  let localWorldPoll: ReturnType<typeof setInterval> | null = null;
+  let localWorldExpiry: ReturnType<typeof setTimeout> | null = null;
+
+  const applyLocalWorld = (snapshot: LocalWorldSnapshot): void => {
+    if (localWorldExpiry !== null) clearTimeout(localWorldExpiry);
+    localWorldExpiry = null;
+    state.localWorld = snapshot;
+    const view = buildLocalWorldView(snapshot, Date.now());
+    const component = (id: "fastify" | "skymp") => view.components.find((entry) => entry.componentId === id);
+    const service = (id: "fastify" | "skymp") => {
+      const value = component(id);
+      return value?.tone === "ready" ? "online" as const
+        : value?.tone === "attention" || value?.tone === "working" ? "not_ready" as const
+          : "unavailable" as const;
+    };
+    state.localStack = {
+      backend: service("fastify"),
+      skymp: service("skymp"),
+      observedAt: snapshot.observedAt,
+      validUntil: snapshot.validUntil,
+    };
+    const validUntil = Date.parse(snapshot.validUntil);
+    if (Number.isFinite(validUntil)) {
+      const delay = Math.min(Math.max(validUntil - Date.now() + 1, 0), 2_147_000_000);
+      localWorldExpiry = setTimeout(() => {
+        localWorldExpiry = null;
+        if (disposed) return;
+        state.localStack = {
+          backend: "unavailable",
+          skymp: "unavailable",
+          observedAt: snapshot.observedAt,
+          validUntil: snapshot.validUntil,
+        };
+        paint();
+      }, delay);
+    }
+  };
+
+  const stopLocalWorldPolling = (): void => {
+    if (localWorldPoll !== null) clearInterval(localWorldPoll);
+    localWorldPoll = null;
+  };
+
+  const startLocalWorldPolling = (): void => {
+    stopLocalWorldPolling();
+    let polling = false;
+    localWorldPoll = setInterval(() => {
+      if (disposed || polling) return;
+      polling = true;
+      void bridge.getLocalWorld().then((snapshot) => {
+        if (!disposed) { applyLocalWorld(snapshot); paint(); }
+      }).catch(() => undefined).finally(() => { polling = false; });
+    }, 500);
+  };
+
+  const refreshLocalWorld = (): void => {
+    if (disposed) return;
+    void bridge.getLocalWorld().then((snapshot) => {
+      if (!disposed) {
+        applyLocalWorld(snapshot);
+        paint();
+        void restoreRememberedSessionIfReady().catch(() => undefined);
+      }
+    }).catch(() => undefined);
+  };
+
+  const handleWindowFocus = (): void => refreshLocalWorld();
 
   const restoreRememberedSessionIfReady = async (): Promise<void> => {
     if (disposed || state.session) return;
@@ -404,8 +479,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         && state.verification?.readiness.skympReady === true,
       veloriaFilesReady: state.launchGate.veloriaFilesReady && integrityValid(),
     } : null;
+    const localWorldView = buildLocalWorldView(state.localWorld, Date.now());
     const localView = deriveLocalLauncherView({
-      launchGate,
+      launchGate: launchGate ? { ...launchGate, localStackReady: launchGate.localStackReady && localWorldView.ready } : null,
       prerequisites: state.prerequisites,
       localStack: state.localStack,
       account: state.session,
@@ -414,7 +490,6 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       verificationValid: verificationState.valid,
       verificationFresh: verificationState.fresh,
     });
-    const localWorldView = buildLocalWorldView(state.localWorld, Date.now());
     const pluginPage = derivePluginPageView({
       gates: localView.gates,
       prerequisites: state.prerequisites,
@@ -626,6 +701,27 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     root.querySelector('[data-action="scan-prerequisites"]')?.addEventListener("click", () => {
       scanInstalledFiles();
     });
+    const runLocalWorld = (intent: "start" | "retry" | "stop"): void => {
+      if (intent === "stop" && !window.confirm("Stop the Local World and disconnect active local players?")) return;
+      void run("local-world", async () => {
+        startLocalWorldPolling();
+        try {
+          const snapshot = intent === "start" ? await bridge.startLocalWorld()
+            : intent === "retry" ? await bridge.retryLocalWorld()
+              : await bridge.stopLocalWorld();
+          if (disposed) return;
+          applyLocalWorld(snapshot);
+          await refreshLaunchGate();
+          await restoreRememberedSessionIfReady();
+          state.message = intent === "stop" ? "Local World stopped." : "Local World status updated.";
+        } finally {
+          stopLocalWorldPolling();
+        }
+      });
+    };
+    root.querySelector('[data-action="start-local-world"]')?.addEventListener("click", () => runLocalWorld("start"));
+    root.querySelector('[data-action="retry-local-world"]')?.addEventListener("click", () => runLocalWorld("retry"));
+    root.querySelector('[data-action="stop-local-world"]')?.addEventListener("click", () => runLocalWorld("stop"));
     root.querySelector('[data-action="plugin-action"]')?.addEventListener("click", () => {
       if (!state.installation || !expandedPlugin || !expandedPluginAction) return;
       const action = expandedPluginAction.kind;
@@ -675,6 +771,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       if (!clientReady() || !state.session || !state.installation || !state.verification) return;
       void run("launch", async () => {
         state.localStack = await bridge.checkLocalStack();
+        applyLocalWorld(await bridge.getLocalWorld());
         await refreshLaunchGate();
         if (!state.launchGate || state.launchGate.blockingCodes.length > 0) {
           throw new Error("Readiness changed. Complete the highlighted checks before playing.");
@@ -704,16 +801,25 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
   };
 
   paint();
-  void bridge.checkLocalStack().then((stack) => {
+  window.addEventListener("focus", handleWindowFocus);
+  void bridge.getLocalWorld().then((snapshot) => {
     if (!disposed) {
-      state.localStack = stack;
+      applyLocalWorld(snapshot);
       paint();
       void restoreRememberedSessionIfReady().catch(() => undefined);
     }
-  }).catch(() => undefined);
+  }).catch(() => {
+    void bridge.checkLocalStack().then((stack) => {
+      if (!disposed) { state.localStack = stack; paint(); void restoreRememberedSessionIfReady().catch(() => undefined); }
+    }).catch(() => undefined);
+  });
   return {
     dispose: () => {
       disposed = true;
+      stopLocalWorldPolling();
+      if (localWorldExpiry !== null) clearTimeout(localWorldExpiry);
+      localWorldExpiry = null;
+      window.removeEventListener("focus", handleWindowFocus);
       root.replaceChildren();
     },
   };
