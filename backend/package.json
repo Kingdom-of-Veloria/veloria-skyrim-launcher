@@ -10,6 +10,8 @@
     }
   },
   "scripts": {
+    "start:local-staff": "node dist/local-staff/server.js",
+    "provision:local-staff": "node scripts/provision-local-bridge.mjs",
     "build": "tsc -p tsconfig.json",
     "db:migrate": "pnpm run build && node scripts/run-migrations.mjs",
     "dev": "tsx watch src/server.ts",

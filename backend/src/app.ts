@@ -123,7 +123,7 @@ declare module "fastify" {
 }
 
 export interface BuildAppOptions {
-  mode: "development" | "production" | "test";
+  mode: "development" | "production" | "test" | "local_staff_test";
   readiness?: BridgeReadiness;
   dependencies?: Partial<BridgeDependencies>;
   skyMpAuthentication?: {
@@ -372,17 +372,33 @@ export function createAuthoritativeSnapshotProvider(dependencies: {
 }
 
 export async function buildApp(options: BuildAppOptions): Promise<FastifyInstance> {
+  if (options.mode === "local_staff_test") throw new Error("bridge_dependencies_required");
+  return buildAppWithRuntime(options, false);
+}
+
+/** Dedicated local-authority composition; the normal builder cannot select this runtime. */
+export async function buildLocalStaffApp(
+  options: Omit<BuildAppOptions, "mode">,
+): Promise<FastifyInstance> {
+  return buildAppWithRuntime({ ...options, mode: "local_staff_test" }, true);
+}
+
+async function buildAppWithRuntime(options: BuildAppOptions, localStaffRuntime: boolean): Promise<FastifyInstance> {
+  const authoritativeRuntime = options.mode === "production" || localStaffRuntime;
+  const authorityEnvironment: "development" | "production" | "test" =
+    localStaffRuntime || options.mode === "local_staff_test" ? "development" : options.mode;
+  const routeMode: "development" | "production" | "test" = authorityEnvironment;
   if (options.skyMpAuthentication && options.mode !== "test") {
     throw new Error("bridge_dependencies_required");
   }
-  if (options.mode === "production" && !options.authoritativeSkyMpAuthentication) {
+  if (authoritativeRuntime && !options.authoritativeSkyMpAuthentication) {
     throw new Error("bridge_dependencies_required");
   }
-  if (options.mode === "production" && (!options.authoritativeBridgeOperations
+  if (authoritativeRuntime && (!options.authoritativeBridgeOperations
     || options.authoritativeBridgeOperations.databasePool !== options.authoritativeSkyMpAuthentication?.databasePool)) {
     throw new Error("bridge_dependencies_required");
   }
-  if (options.mode === "production" && options.dependencies?.redis) {
+  if (authoritativeRuntime && options.dependencies?.redis) {
     throw new Error("bridge_dependencies_required");
   }
   if (options.skyMpAdmission && options.mode !== "test") {
@@ -410,11 +426,11 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     !options.skyMpAuthentication && !options.authoritativeSkyMpAuthentication
   ) throw new Error("bridge_dependencies_required");
   if (
-    options.mode === "production" && options.authoritativeAccountLinkAdmission &&
+    authoritativeRuntime && options.authoritativeAccountLinkAdmission &&
     options.authoritativeAccountLinkAdmission.databasePool !== options.authoritativeSkyMpAuthentication?.databasePool
   ) throw new Error("bridge_dependencies_required");
   if (
-    options.mode === "production" && options.authoritativeAccountLinkAdmission &&
+    authoritativeRuntime && options.authoritativeAccountLinkAdmission &&
     (!options.webAuth || !options.launcherAuth)
   ) throw new Error("bridge_dependencies_required");
   if (
@@ -424,7 +440,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     throw new Error("bridge_dependencies_required");
   }
   if (
-    options.mode === "production" &&
+    authoritativeRuntime &&
     (!options.authoritativeSkyMpAdmission ||
       options.authoritativeSkyMpAdmission.databasePool !== options.authoritativeSkyMpAuthentication?.databasePool)
   ) {
@@ -432,14 +448,16 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   }
 
   let productionRedis: IoredisStore | undefined;
-  if (options.mode === "production") {
+  if (authoritativeRuntime) {
     const redisUrl = options.authoritativeSkyMpAuthentication?.redisUrl;
     try {
       if (!redisUrl) {
         throw new Error("bridge_dependencies_required");
       }
       const parsed = new URL(redisUrl);
-      if (parsed.protocol !== "rediss:" || !parsed.hostname) {
+      if (localStaffRuntime
+        ? parsed.protocol !== "redis:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "36379"
+        : parsed.protocol !== "rediss:" || !parsed.hostname) {
         throw new Error("bridge_dependencies_required");
       }
       productionRedis = new IoredisStore(
@@ -475,7 +493,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         random: dependencies.random,
         ticketDigestKey: options.authoritativeSkyMpAdmission.ticketDigestKey,
         audience: options.authoritativeSkyMpAdmission.audience,
-        environment: options.mode,
+        environment: authorityEnvironment,
       });
     } catch {
       await productionRedis?.close().catch(() => {});
@@ -490,7 +508,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         random: dependencies.random,
         ticketDigestKey: options.authoritativeAccountLinkAdmission.ticketDigestKey,
         audience: options.authoritativeAccountLinkAdmission.audience,
-        environment: options.mode,
+        environment: authorityEnvironment,
         lifetimeSeconds: options.authoritativeAccountLinkAdmission.lifetimeSeconds,
       });
       launcherAccessAuthorizer = new MySqlLauncherAccessAuthorizer({
@@ -503,7 +521,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       throw new Error("bridge_dependencies_required");
     }
   }
-  if (options.mode === "production") {
+  if (authoritativeRuntime) {
     const pool = options.authoritativeSkyMpAuthentication?.databasePool;
     const channelKeysFile = options.authoritativeSkyMpAuthentication?.channelKeysFile;
     if (!pool || !productionRedis || !channelKeysFile) throw new Error("bridge_dependencies_required");
@@ -511,7 +529,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       redis: productionRedis,
       pool,
       telemetry: bridgeMetrics,
-      environment: options.mode,
+      environment: authorityEnvironment,
       intervalMs: 5_000,
     });
     productionWorkers.push(bridgeHealthProbe);
@@ -547,13 +565,13 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     productionLiveChannels = liveChannels;
     const channelKeys = new FileChannelKeyProvider(options.authoritativeSkyMpAuthentication.channelKeysFile);
     const quarantine = new PoisonEventQuarantine(new MySqlQuarantineRepository(pool, channelKeys), {
-      telemetry: bridgeMetrics, environment: options.mode,
+      telemetry: bridgeMetrics, environment: authorityEnvironment,
     });
     skyMpEventChannels = {
       issue: credentialService,
       credentials: credentialService,
       acknowledgements,
-      replay: new ReplayService(new MySqlReplayRepository(pool), { telemetry: bridgeMetrics, environment: options.mode }),
+      replay: new ReplayService(new MySqlReplayRepository(pool), { telemetry: bridgeMetrics, environment: authorityEnvironment }),
       registry: new ActiveChannelRegistry(1),
       liveChannels,
       snapshots: createAuthoritativeSnapshotProvider({
@@ -564,7 +582,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       }),
       quarantine,
     };
-    if (options.mode === "production") {
+    if (authoritativeRuntime) {
       const ownerId = dependencies.random.uuidV7();
       const cycle = new MySqlOutboxDispatchCycle({
         pool,
@@ -596,16 +614,16 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       random: dependencies.random,
     })
     : undefined;
-  if (options.mode === "production" && options.accountApi && !options.webAuth) {
+  if (authoritativeRuntime && options.accountApi && !options.webAuth) {
     throw new Error("web_auth_dependencies_required");
   }
-  if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.launcherAuth) {
+  if (authoritativeRuntime && (options.accountApi || options.webAuth) && !options.launcherAuth) {
     throw new Error("launcher_auth_dependencies_required");
   }
-  if (options.mode === "production" && options.launcherAuth && !options.gameTickets) {
+  if (authoritativeRuntime && options.launcherAuth && !options.gameTickets) {
     throw new Error("game_ticket_dependencies_required");
   }
-  if (options.mode === "production" && (options.accountApi || options.webAuth) && !options.recoveryApi) {
+  if (authoritativeRuntime && (options.accountApi || options.webAuth) && !options.recoveryApi) {
     throw new Error("recovery_dependencies_required");
   }
   let webSessionService: WebSessionService | undefined;
@@ -663,7 +681,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         ticketDigestKey: options.gameTickets.ticketDigestKey,
         auditSourceDigestKey: options.gameTickets.auditSourceDigestKey,
         audience: options.gameTickets.audience,
-        environment: options.mode,
+        environment: authorityEnvironment,
         lifetimeSeconds: options.gameTickets.lifetimeSeconds,
       });
     } catch {
@@ -707,7 +725,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
   app.decorate("bridgeDependencies", dependencies);
   app.decorate("passwordService", passwordService);
   app.decorate("bridgeMetrics", bridgeMetrics);
-  const productionLifecycle = options.mode === "production" && options.authoritativeSkyMpAuthentication
+  const productionLifecycle = authoritativeRuntime && options.authoritativeSkyMpAuthentication
     ? {
         workers: productionWorkers,
         sockets: activeSockets,
@@ -758,7 +776,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
     let allowedOrigins: ReadonlySet<string> | undefined;
     if (options.webAuth) {
       allowedOrigins = await registerWebSecurity(app, {
-        mode: options.mode,
+        mode: routeMode,
         websiteOrigins: options.webAuth.websiteOrigins,
       });
     }
@@ -778,7 +796,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         servers: new MySqlSkyMpServerMetadataProvider(databasePool),
         redis: dependencies.redis,
         clock: dependencies.clock,
-        expectedEnvironment: options.mode === "production" ? "production" : "development",
+        expectedEnvironment: authorityEnvironment === "production" ? "production" : "development",
         telemetry: bridgeMetrics,
       });
       if (!lifecycle) app.addHook("onClose", async () => { await databasePool.end(); });
@@ -796,7 +814,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
         random: dependencies.random,
       });
       const intervalMs = accountApi.outboxDispatchIntervalMs
-        ?? (options.mode === "production" ? 5_000 : undefined);
+      ?? (authoritativeRuntime ? 5_000 : undefined);
       if (intervalMs !== undefined) {
         if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 60_000) {
           throw new Error("account_dependencies_required");
@@ -840,18 +858,18 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       }
     }
     if (skyMpAdmission) {
-      await registerSkyMpAdmissionRoutes(app, skyMpAdmission, { telemetry: bridgeMetrics, environment: options.mode });
+      await registerSkyMpAdmissionRoutes(app, skyMpAdmission, { telemetry: bridgeMetrics, environment: authorityEnvironment });
     }
     if (skyMpActions) {
-      await registerSkyMpActionRoutes(app, skyMpActions, { telemetry: bridgeMetrics, environment: options.mode });
+      await registerSkyMpActionRoutes(app, skyMpActions, { telemetry: bridgeMetrics, environment: authorityEnvironment });
     }
     if (skyMpWorldCells) {
       await registerSkyMpWorldCellRoutes(app, skyMpWorldCells);
     }
     if (skyMpEventChannels) {
-      await registerSkyMpChannelRoute(app, skyMpEventChannels.issue, options.mode);
+      await registerSkyMpChannelRoute(app, skyMpEventChannels.issue, routeMode);
       await registerBridgeEventRoutes(app, {
-        mode: options.mode,
+        mode: routeMode,
         clock: dependencies.clock,
         credentials: skyMpEventChannels.credentials,
         acknowledgements: skyMpEventChannels.acknowledgements,
@@ -875,7 +893,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       : undefined);
     if (bridgeOperations) {
       await registerBridgeOperationsRoutes(app, {
-        mode: options.mode,
+        mode: routeMode,
         operations: bridgeOperations,
         clock: dependencies.clock,
         random: dependencies.random,
@@ -887,7 +905,7 @@ export async function buildApp(options: BuildAppOptions): Promise<FastifyInstanc
       await registerAccountEmailRoutes(app, { service: recoveryService, allowedOrigins });
       const recoveryApi = options.recoveryApi!;
       const intervalMs = recoveryApi.requestDispatchIntervalMs
-        ?? (options.mode === "production" ? 5_000 : undefined);
+      ?? (authoritativeRuntime ? 5_000 : undefined);
       if (intervalMs !== undefined) {
         if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000 || intervalMs > 60_000) {
           throw new Error("recovery_dependencies_required");

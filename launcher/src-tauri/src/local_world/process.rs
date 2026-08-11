@@ -68,6 +68,15 @@ pub fn spawn_detached(
     fixed_args: &[String],
     ownership_marker: String,
 ) -> Result<OwnedProcess, DirectProcessError> {
+    spawn_detached_in(executable, fixed_args, ownership_marker, None)
+}
+
+pub fn spawn_detached_in(
+    executable: &Path,
+    fixed_args: &[String],
+    ownership_marker: String,
+    working_directory: Option<&Path>,
+) -> Result<OwnedProcess, DirectProcessError> {
     validate_direct_executable(executable)?;
     let mut command = Command::new(executable);
     command
@@ -75,6 +84,9 @@ pub fn spawn_detached(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(directory) = working_directory {
+        command.current_dir(directory);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -92,6 +104,26 @@ pub fn spawn_detached(
         creation_fingerprint: Uuid::new_v4().to_string(),
         ownership_marker,
     })
+}
+
+pub fn run_direct_in(
+    executable: &Path,
+    fixed_args: &[String],
+    working_directory: &Path,
+) -> Result<(), DirectProcessError> {
+    validate_direct_executable(executable)?;
+    let status = Command::new(executable)
+        .args(fixed_args)
+        .current_dir(working_directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|_| DirectProcessError::StartFailed)?;
+    if !status.success() {
+        return Err(DirectProcessError::StartFailed);
+    }
+    Ok(())
 }
 
 impl Drop for OwnedProcess {

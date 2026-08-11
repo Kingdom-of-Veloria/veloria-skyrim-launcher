@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,107 @@ use super::contracts::{
     LocalComponentId, LocalComponentSnapshot, LocalComponentState, LocalWorldContractError,
     LocalWorldRemediationCode, LocalWorldSnapshot, LocalWorldState,
 };
-use super::process::OwnedProcess;
+use super::process::{run_direct_in, spawn_detached_in, OwnedProcess};
+
+pub struct FastifyLocalAdapter {
+    node_executable: PathBuf,
+    server_entrypoint: PathBuf,
+    provision_entrypoint: PathBuf,
+    working_directory: PathBuf,
+    instance_nonce: String,
+    client: reqwest::Client,
+}
+
+impl std::fmt::Debug for FastifyLocalAdapter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FastifyLocalAdapter([REDACTED])")
+    }
+}
+
+impl FastifyLocalAdapter {
+    pub fn new(
+        node_executable: PathBuf,
+        server_entrypoint: PathBuf,
+        provision_entrypoint: PathBuf,
+        working_directory: PathBuf,
+        instance_nonce: String,
+    ) -> Result<Self, LocalWorldError> {
+        let node_name = node_executable.file_name().and_then(|value| value.to_str());
+        let node_parent = node_executable
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str());
+        if node_name != Some("node.exe")
+            || node_parent != Some("node-v22.23.2-win-x64")
+            || server_entrypoint
+                .file_name()
+                .and_then(|value| value.to_str())
+                != Some("server.js")
+            || provision_entrypoint
+                .file_name()
+                .and_then(|value| value.to_str())
+                != Some("provision-local-bridge.mjs")
+            || !server_entrypoint.starts_with(&working_directory)
+            || !provision_entrypoint.starts_with(&working_directory)
+            || instance_nonce.len() < 43
+        {
+            return Err(LocalWorldError::AdapterContractInvalid);
+        }
+        Ok(Self {
+            node_executable,
+            server_entrypoint,
+            provision_entrypoint,
+            working_directory,
+            instance_nonce,
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(1))
+                .timeout(Duration::from_secs(2))
+                .build()
+                .map_err(|_| LocalWorldError::AdapterContractInvalid)?,
+        })
+    }
+}
+
+#[async_trait]
+impl LocalComponentAdapter for FastifyLocalAdapter {
+    fn component_id(&self) -> LocalComponentId {
+        LocalComponentId::Fastify
+    }
+
+    async fn probe(&self) -> ProbeResult {
+        let response = self
+            .client
+            .get("http://127.0.0.1:33080/readyz")
+            .header("x-veloria-local-instance", &self.instance_nonce)
+            .send()
+            .await;
+        if matches!(response, Ok(value) if value.status() == reqwest::StatusCode::OK) {
+            ProbeResult::ready()
+        } else {
+            ProbeResult::stopped()
+        }
+    }
+
+    async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
+        run_direct_in(
+            &self.node_executable,
+            &[self.provision_entrypoint.to_string_lossy().into_owned()],
+            &self.working_directory,
+        )
+        .map_err(|_| LocalWorldError::StartFailed)?;
+        spawn_detached_in(
+            &self.node_executable,
+            &[self.server_entrypoint.to_string_lossy().into_owned()],
+            "veloria-local-fastify".to_owned(),
+            Some(&self.working_directory),
+        )
+        .map_err(|_| LocalWorldError::StartFailed)
+    }
+
+    async fn stop(&self, process: OwnedProcess) -> Result<(), LocalWorldError> {
+        process.terminate().map_err(|_| LocalWorldError::StopFailed)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LocalWorldError {

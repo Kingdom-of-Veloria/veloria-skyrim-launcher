@@ -8,7 +8,7 @@ use veloria_launcher_lib::local_world::contracts::{
 };
 use veloria_launcher_lib::local_world::process::OwnedProcess;
 use veloria_launcher_lib::local_world::supervisor::{
-    LocalComponentAdapter, LocalWorldError, LocalWorldSupervisor, ProbeResult,
+    FastifyLocalAdapter, LocalComponentAdapter, LocalWorldError, LocalWorldSupervisor, ProbeResult,
 };
 
 struct FakeAdapter {
@@ -192,6 +192,36 @@ fn detached_host_entrypoint_accepts_no_cli_or_environment_configuration() {
     assert!(!source.contains("std::env::var"));
     assert!(!source.contains("powershell"));
     assert!(!source.contains("cmd.exe"));
+}
+
+#[test]
+fn fastify_adapter_accepts_only_the_pinned_node_and_fixed_packaged_entrypoint() {
+    let nonce = "abcdefghijklmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUV0123456789_-".to_owned();
+    let root = std::path::PathBuf::from(r"C:\Veloria\backend");
+    assert!(FastifyLocalAdapter::new(
+        std::path::PathBuf::from(r"C:\Veloria\node-v22.23.2-win-x64\node.exe"),
+        root.join(r"dist\local-staff\server.js"),
+        root.join(r"scripts\provision-local-bridge.mjs"),
+        root.clone(),
+        nonce.clone(),
+    )
+    .is_ok());
+    assert!(FastifyLocalAdapter::new(
+        std::path::PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+        root.join(r"dist\local-staff\server.js"),
+        root.join(r"scripts\provision-local-bridge.mjs"),
+        root.clone(),
+        nonce.clone(),
+    )
+    .is_err());
+    assert!(FastifyLocalAdapter::new(
+        std::path::PathBuf::from(r"C:\Veloria\node-v22.23.2-win-x64\node.exe"),
+        std::path::PathBuf::from(r"C:\Temp\server.js"),
+        root.join(r"scripts\provision-local-bridge.mjs"),
+        root,
+        nonce,
+    )
+    .is_err());
 }
 
 #[tokio::test]
