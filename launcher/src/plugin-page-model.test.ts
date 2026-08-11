@@ -88,4 +88,46 @@ describe("plugin page model", () => {
       label: "Install Signed Package",
     });
   });
+
+  it("omits path, token, and hash shaped version metadata from the plugin view", () => {
+    const rawVersions = [
+      "C:\\Games\\Skyrim\\SkyrimSE.exe",
+      "veloria_token_ABCDEF0123456789",
+      "d2a4f5b6c7d8e9f00112233445566778899aabbccddeeff0011223344556677",
+    ];
+
+    for (const rawVersion of rawVersions) {
+      const view = derivePluginPageView({
+        gates: [{ id: "skyrim-platform", componentId: "skyrim-platform", label: "Skyrim Platform 2.9.0", summary: "Missing", remediation: "Install it.", tone: "blocked", statusText: "BLOCKED", action: "open-official-page" }],
+        prerequisites: { gates: [{ componentId: "skyrim-platform", state: "incompatible", observedVersion: rawVersion, expectedVersion: rawVersion, summary: "Missing", remediation: "Install it.", action: "open-official-page" }] },
+        hasRepairableManagedFiles: false,
+      });
+
+      const row = view.groups[0]?.rows[0];
+      expect(row?.observedVersion).toBeNull();
+      expect(row?.expectedVersion).toBeNull();
+      expect(JSON.stringify(view)).not.toContain(rawVersion);
+    }
+  });
+
+  it("preserves supported Skyrim, SKSE, and SkyMP version forms", () => {
+    const supportedVersions = [
+      ["1.6.1170.0", "1.6.1170"],
+      ["2.2.6", "2.2.6"],
+      ["2.9.0 AE", "2.9.0 AE"],
+      ["1.6.x", "1.6.x"],
+    ];
+
+    for (const [observedVersion, expectedVersion] of supportedVersions) {
+      const view = derivePluginPageView({
+        gates: [{ id: "skyrim-platform", componentId: "skyrim-platform", label: "Skyrim Platform 2.9.0", summary: "Missing", remediation: "Install it.", tone: "blocked", statusText: "BLOCKED", action: "open-official-page" }],
+        prerequisites: { gates: [{ componentId: "skyrim-platform", state: "incompatible", observedVersion, expectedVersion, summary: "Missing", remediation: "Install it.", action: "open-official-page" }] },
+        hasRepairableManagedFiles: false,
+      });
+
+      const row = view.groups[0]?.rows[0];
+      expect(row?.observedVersion).toBe(observedVersion);
+      expect(row?.expectedVersion).toBe(expectedVersion);
+    }
+  });
 });

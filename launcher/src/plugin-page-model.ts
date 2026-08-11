@@ -43,6 +43,7 @@ const dependencies: readonly ReadinessGateView["id"][] = [
 ];
 
 const signedPackageComponentIds = new Set(["skymp-client", "skymp-settings"]);
+const displayVersionPattern = /^(?:\d+\.)+(?:\d+|x)(?:\s+(?:AE|SE|VR))?$/;
 const reviewedCatalogActions = new Map<string, PrerequisiteAction>([
   ["skyrim-runtime", "install-skyrim"],
   ["skse", "open-official-page"],
@@ -91,12 +92,17 @@ function toRow(
     summary: prerequisite?.summary ?? gate.summary,
     remediation: prerequisite?.remediation ?? gate.remediation,
     status: prerequisite ? statusForState(prerequisite.state) : statusForGate(gate),
-    observedVersion: prerequisite?.observedVersion ?? null,
-    expectedVersion: prerequisite?.expectedVersion ?? null,
+    observedVersion: displayVersion(prerequisite?.observedVersion),
+    expectedVersion: displayVersion(prerequisite?.expectedVersion),
     action: isManaged
       ? managedAction(hasRepairableManagedFiles)
       : actionForPrerequisite(gate.componentId, prerequisite?.action ?? gate.action),
   };
+}
+
+function displayVersion(value: string | null | undefined): string | null {
+  const version = value?.trim();
+  return version && displayVersionPattern.test(version) ? version : null;
 }
 
 function statusForState(state: PrerequisiteGate["state"]): PluginStatus {
