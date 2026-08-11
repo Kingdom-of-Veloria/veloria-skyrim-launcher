@@ -13,6 +13,25 @@ struct FixedVersions {
     skse: Option<&'static str>,
 }
 
+struct WrongPlatformVersion;
+
+impl VersionMetadataReader for WrongPlatformVersion {
+    fn product_version(&self, executable: &Path) -> Option<String> {
+        match executable.file_name().and_then(|name| name.to_str()) {
+            Some(name) if name.eq_ignore_ascii_case("SkyrimSE.exe") => {
+                Some(SKYRIM_VERSION.to_owned())
+            }
+            Some(name) if name.eq_ignore_ascii_case("skse64_loader.exe") => {
+                Some(SKSE_VERSION.to_owned())
+            }
+            Some(name) if name.eq_ignore_ascii_case("SkyrimPlatform.dll") => {
+                Some("2.8.0".to_owned())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl VersionMetadataReader for FixedVersions {
     fn product_version(&self, executable: &Path) -> Option<String> {
         match executable.file_name().and_then(|name| name.to_str()) {
@@ -21,6 +40,9 @@ impl VersionMetadataReader for FixedVersions {
             }
             Some(name) if name.eq_ignore_ascii_case("skse64_loader.exe") => {
                 self.skse.map(str::to_owned)
+            }
+            Some(name) if name.eq_ignore_ascii_case("SkyrimPlatform.dll") => {
+                Some("2.9.0".to_owned())
             }
             _ => None,
         }
@@ -36,6 +58,9 @@ fn versions() -> FixedVersions {
 
 fn write_layout(root: &Path, plugins: &Path, plugin_lines: &str) {
     fs::create_dir_all(root.join("Data/Platform/Plugins")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Distribution")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Modules")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/UI")).unwrap();
     fs::create_dir_all(root.join("Data/SKSE/Plugins")).unwrap();
     fs::write(root.join("SkyrimSE.exe"), b"skyrim-runtime").unwrap();
     fs::write(root.join("skse64_loader.exe"), b"skse-runtime").unwrap();
@@ -50,10 +75,16 @@ fn write_layout(root: &Path, plugins: &Path, plugin_lines: &str) {
     )
     .unwrap();
     fs::write(
-        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        root.join("Data/SKSE/Plugins/SkyrimPlatform.dll"),
         b"skyrim-platform",
     )
     .unwrap();
+    fs::write(
+        root.join("Data/Platform/Modules/skyrimPlatform.ts"),
+        b"skyrim-platform-module",
+    )
+    .unwrap();
+    fs::write(root.join("Data/Platform/UI/index.html"), b"platform-ui").unwrap();
     fs::write(
         root.join("Data/Platform/Plugins/skymp5-client.js"),
         b"third-party-skymp-client",
@@ -90,7 +121,9 @@ fn file_snapshot(
         root.join("skse64_loader.exe"),
         root.join("Data/SKSE/Plugins/versionlib-1-6-1170-0.bin"),
         root.join("Data/SKSE/Plugins/EngineFixes.dll"),
-        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        root.join("Data/SKSE/Plugins/SkyrimPlatform.dll"),
+        root.join("Data/Platform/Modules/skyrimPlatform.ts"),
+        root.join("Data/Platform/UI/index.html"),
         root.join("Data/Platform/Plugins/skymp5-client.js"),
         root.join("Data/Platform/Plugins/skymp5-client-settings.txt"),
         root.join("Data/Open Cities Skyrim.esp"),
@@ -138,6 +171,42 @@ fn ready_direct_layout_is_inspected_without_mutation_or_path_disclosure() {
     let public_json = serde_json::to_string(&summary).unwrap();
     assert!(!public_json.contains(&game.path().display().to_string()));
     assert!(!public_json.contains(&profile.path().display().to_string()));
+}
+
+#[test]
+fn nexus_skyrim_platform_2_9_layout_is_detected() {
+    let game = tempdir().unwrap();
+    let plugins = game.path().join("plugins.txt");
+    write_layout(
+        game.path(),
+        &plugins,
+        "*Open Cities Skyrim.esp\n*KingdomsOfVeloria-OpenCities.esp\n",
+    );
+    let summary = inspect_prerequisites_with(&input(game.path(), &plugins), &versions());
+
+    assert_eq!(summary.gate("skyrim-platform").state, GateState::Ready);
+}
+
+#[test]
+fn wrong_or_incomplete_skyrim_platform_install_fails_closed() {
+    let game = tempdir().unwrap();
+    let plugins = game.path().join("plugins.txt");
+    write_layout(
+        game.path(),
+        &plugins,
+        "*Open Cities Skyrim.esp\n*KingdomsOfVeloria-OpenCities.esp\n",
+    );
+
+    let wrong_version =
+        inspect_prerequisites_with(&input(game.path(), &plugins), &WrongPlatformVersion);
+    assert_eq!(
+        wrong_version.gate("skyrim-platform").state,
+        GateState::Incompatible
+    );
+
+    fs::remove_file(game.path().join("Data/Platform/UI/index.html")).unwrap();
+    let incomplete = inspect_prerequisites_with(&input(game.path(), &plugins), &versions());
+    assert_eq!(incomplete.gate("skyrim-platform").state, GateState::Missing);
 }
 
 #[test]
@@ -214,7 +283,7 @@ fn each_supporting_runtime_has_an_independent_gate() {
         ),
         ("Data/SKSE/Plugins/EngineFixes.dll", "sse-engine-fixes"),
         (
-            "Data/SKSE/Plugins/SkyrimPlatformImpl.dll",
+            "Data/SKSE/Plugins/SkyrimPlatform.dll",
             "skyrim-platform",
         ),
         (

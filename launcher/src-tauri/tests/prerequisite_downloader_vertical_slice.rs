@@ -21,6 +21,7 @@ impl VersionMetadataReader for Versions {
         match executable.file_name()?.to_str()? {
             "SkyrimSE.exe" => Some("1.6.1170".to_owned()),
             "skse64_loader.exe" => Some("2.2.6".to_owned()),
+            "SkyrimPlatform.dll" => Some("2.9.0".to_owned()),
             _ => None,
         }
     }
@@ -70,6 +71,9 @@ fn bundle(bytes: &[u8], files: &BTreeMap<&str, &[u8]>) -> PrerequisiteBundle {
 
 fn layout(root: &Path, plugins: &Path) {
     fs::create_dir_all(root.join("Data/SKSE/Plugins")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Distribution")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Modules")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/UI")).unwrap();
     fs::write(root.join("SkyrimSE.exe"), b"runtime").unwrap();
     fs::write(root.join("skse64_loader.exe"), b"skse").unwrap();
     fs::write(
@@ -79,10 +83,16 @@ fn layout(root: &Path, plugins: &Path) {
     .unwrap();
     fs::write(root.join("Data/SKSE/Plugins/EngineFixes.dll"), b"fixes").unwrap();
     fs::write(
-        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        root.join("Data/SKSE/Plugins/SkyrimPlatform.dll"),
         b"platform",
     )
     .unwrap();
+    fs::write(
+        root.join("Data/Platform/Modules/skyrimPlatform.ts"),
+        b"platform-module",
+    )
+    .unwrap();
+    fs::write(root.join("Data/Platform/UI/index.html"), b"platform-ui").unwrap();
     fs::write(root.join("Data/Open Cities Skyrim.esp"), b"open-cities").unwrap();
     fs::write(
         plugins,

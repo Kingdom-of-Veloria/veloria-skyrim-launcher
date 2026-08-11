@@ -15,6 +15,7 @@ impl VersionMetadataReader for ApprovedVersions {
         match executable.file_name().and_then(|name| name.to_str()) {
             Some("SkyrimSE.exe") => Some("1.6.1170".to_owned()),
             Some("skse64_loader.exe") => Some("2.2.6".to_owned()),
+            Some("SkyrimPlatform.dll") => Some("2.9.0".to_owned()),
             _ => None,
         }
     }
@@ -52,6 +53,9 @@ fn prerequisites(open_cities_enabled: bool) -> PrerequisiteSummary {
     let game = tempdir().unwrap();
     let plugins = game.path().join("plugins.txt");
     fs::create_dir_all(game.path().join("Data/Platform/Plugins")).unwrap();
+    fs::create_dir_all(game.path().join("Data/Platform/Distribution")).unwrap();
+    fs::create_dir_all(game.path().join("Data/Platform/Modules")).unwrap();
+    fs::create_dir_all(game.path().join("Data/Platform/UI")).unwrap();
     fs::create_dir_all(game.path().join("Data/SKSE/Plugins")).unwrap();
     for (path, contents) in [
         ("SkyrimSE.exe", b"runtime".as_slice()),
@@ -65,7 +69,7 @@ fn prerequisites(open_cities_enabled: bool) -> PrerequisiteSummary {
             b"engine-fixes".as_slice(),
         ),
         (
-            "Data/SKSE/Plugins/SkyrimPlatformImpl.dll",
+            "Data/SKSE/Plugins/SkyrimPlatform.dll",
             b"skyrim-platform".as_slice(),
         ),
         (
@@ -80,6 +84,16 @@ fn prerequisites(open_cities_enabled: bool) -> PrerequisiteSummary {
     ] {
         fs::write(game.path().join(path), contents).unwrap();
     }
+    fs::write(
+        game.path().join("Data/Platform/Modules/skyrimPlatform.ts"),
+        b"platform-module",
+    )
+    .unwrap();
+    fs::write(
+        game.path().join("Data/Platform/UI/index.html"),
+        b"platform-ui",
+    )
+    .unwrap();
     fs::write(
         &plugins,
         if open_cities_enabled {

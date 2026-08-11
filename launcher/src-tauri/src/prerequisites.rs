@@ -8,7 +8,10 @@ const SKYRIM_EXECUTABLE: &str = "SkyrimSE.exe";
 const SKSE_LOADER: &str = "skse64_loader.exe";
 const ADDRESS_LIBRARY: &str = "Data/SKSE/Plugins/versionlib-1-6-1170-0.bin";
 const SSE_ENGINE_FIXES: &str = "Data/SKSE/Plugins/EngineFixes.dll";
-const SKYRIM_PLATFORM: &str = "Data/SKSE/Plugins/SkyrimPlatformImpl.dll";
+const SKYRIM_PLATFORM: &str = "Data/SKSE/Plugins/SkyrimPlatform.dll";
+const SKYRIM_PLATFORM_DISTRIBUTION: &str = "Data/Platform/Distribution";
+const SKYRIM_PLATFORM_MODULE: &str = "Data/Platform/Modules/skyrimPlatform.ts";
+const SKYRIM_PLATFORM_UI: &str = "Data/Platform/UI/index.html";
 const SKYMP_CLIENT: &str = "Data/Platform/Plugins/skymp5-client.js";
 const SKYMP_SETTINGS: &str = "Data/Platform/Plugins/skymp5-client-settings.txt";
 const OPEN_CITIES_PLUGIN: &str = "Open Cities Skyrim.esp";
@@ -147,7 +150,21 @@ pub fn inspect_prerequisites_incremental<E>(
     for (component_id, relative_path, expected) in [
         ("address-library", ADDRESS_LIBRARY, "1.6.x"),
         ("sse-engine-fixes", SSE_ENGINE_FIXES, "approved"),
-        ("skyrim-platform", SKYRIM_PLATFORM, "2.9.0 AE"),
+    ] {
+        push_gate(
+            &mut gates,
+            presence_gate(&root, component_id, relative_path, expected),
+            &mut on_gate,
+        )?;
+    }
+
+    push_gate(
+        &mut gates,
+        skyrim_platform_gate(&root, versions),
+        &mut on_gate,
+    )?;
+
+    for (component_id, relative_path, expected) in [
         ("skymp-client", SKYMP_CLIENT, "Veloria signed"),
         ("skymp-settings", SKYMP_SETTINGS, "Veloria signed"),
     ] {
@@ -223,6 +240,37 @@ fn presence_gate(
         },
         present.then(|| "installed".to_owned()),
         Some(expected),
+    )
+}
+
+fn skyrim_platform_gate(
+    root: &Path,
+    versions: &dyn VersionMetadataReader,
+) -> PrerequisiteGate {
+    let Some(dll) = safe_file(root, SKYRIM_PLATFORM) else {
+        return gate(
+            "skyrim-platform",
+            GateState::Missing,
+            None,
+            Some("2.9.0 AE"),
+        );
+    };
+    let complete_layout = safe_dir(root, SKYRIM_PLATFORM_DISTRIBUTION).is_some()
+        && safe_file(root, SKYRIM_PLATFORM_MODULE).is_some()
+        && safe_file(root, SKYRIM_PLATFORM_UI).is_some();
+    let observed = versions.product_version(&dll);
+    let state = if observed.as_deref() != Some("2.9.0") {
+        GateState::Incompatible
+    } else if !complete_layout {
+        GateState::Missing
+    } else {
+        GateState::Ready
+    };
+    gate(
+        "skyrim-platform",
+        state,
+        observed,
+        Some("2.9.0 AE"),
     )
 }
 
@@ -309,6 +357,12 @@ fn safe_file(root: &Path, relative_path: &str) -> Option<std::path::PathBuf> {
     let path = resolve_managed_path(root, relative_path).ok()?;
     let metadata = fs::metadata(&path).ok()?;
     metadata.is_file().then_some(path)
+}
+
+fn safe_dir(root: &Path, relative_path: &str) -> Option<std::path::PathBuf> {
+    let path = resolve_managed_path(root, relative_path).ok()?;
+    let metadata = fs::metadata(&path).ok()?;
+    metadata.is_dir().then_some(path)
 }
 
 fn inspect_open_cities(root: &Path, plugin_list: &Path) -> GateState {

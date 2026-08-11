@@ -34,8 +34,8 @@ if ($config.bundle.active -ne $true) {
 if ($targets -notcontains 'nsis') {
     Add-Failure 'The only approved installer target must include NSIS.'
 }
-if ($config.version -ne '0.2.0') {
-    Add-Failure 'The unified test installer version must be 0.2.0.'
+if ($config.version -ne '0.0.30') {
+    Add-Failure 'The unified test installer version must be 0.0.30.'
 }
 if ($config.identifier -ne 'com.kingdomsofveloria.launcher') {
     Add-Failure 'The application identifier changed unexpectedly.'

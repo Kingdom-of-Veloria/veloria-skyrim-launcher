@@ -21,6 +21,8 @@ impl VersionMetadataReader for Versions {
         path.file_name().and_then(|name| name.to_str()).map(|name| {
             if name.eq_ignore_ascii_case("SkyrimSE.exe") {
                 "1.6.1170"
+            } else if name.eq_ignore_ascii_case("SkyrimPlatform.dll") {
+                "2.9.0"
             } else {
                 "2.2.6"
             }
@@ -69,6 +71,9 @@ async fn direct_install_repairs_only_veloria_then_launches_and_pairs_without_dis
     let temp = TempDir::new().unwrap();
     let root = temp.path();
     std::fs::create_dir_all(root.join("Data/Platform/Plugins")).unwrap();
+    std::fs::create_dir_all(root.join("Data/Platform/Distribution")).unwrap();
+    std::fs::create_dir_all(root.join("Data/Platform/Modules")).unwrap();
+    std::fs::create_dir_all(root.join("Data/Platform/UI")).unwrap();
     std::fs::create_dir_all(root.join("Data/SKSE/Plugins")).unwrap();
     std::fs::create_dir_all(root.join("Data/Veloria")).unwrap();
     std::fs::write(root.join("SkyrimSE.exe"), b"skyrim-third-party").unwrap();
@@ -84,10 +89,16 @@ async fn direct_install_repairs_only_veloria_then_launches_and_pairs_without_dis
     )
     .unwrap();
     std::fs::write(
-        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        root.join("Data/SKSE/Plugins/SkyrimPlatform.dll"),
         b"skyrim-platform-third-party",
     )
     .unwrap();
+    std::fs::write(
+        root.join("Data/Platform/Modules/skyrimPlatform.ts"),
+        b"platform-module",
+    )
+    .unwrap();
+    std::fs::write(root.join("Data/Platform/UI/index.html"), b"platform-ui").unwrap();
     std::fs::write(
         root.join("Data/Platform/Plugins/skymp5-client.js"),
         b"skymp-third-party",

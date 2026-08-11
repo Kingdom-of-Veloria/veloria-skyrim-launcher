@@ -14,6 +14,7 @@ impl VersionMetadataReader for FixedVersions {
         match executable.file_name().and_then(|name| name.to_str()) {
             Some("SkyrimSE.exe") => Some("1.6.1170".to_owned()),
             Some("skse64_loader.exe") => Some("2.2.6".to_owned()),
+            Some("SkyrimPlatform.dll") => Some("2.9.0".to_owned()),
             _ => None,
         }
     }
@@ -21,6 +22,9 @@ impl VersionMetadataReader for FixedVersions {
 
 fn write_layout(root: &Path, plugins: &Path, include_skymp_client: bool) {
     fs::create_dir_all(root.join("Data/Platform/Plugins")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Distribution")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/Modules")).unwrap();
+    fs::create_dir_all(root.join("Data/Platform/UI")).unwrap();
     fs::create_dir_all(root.join("Data/SKSE/Plugins")).unwrap();
     fs::write(root.join("SkyrimSE.exe"), b"skyrim").unwrap();
     fs::write(root.join("skse64_loader.exe"), b"skse").unwrap();
@@ -31,10 +35,16 @@ fn write_layout(root: &Path, plugins: &Path, include_skymp_client: bool) {
     .unwrap();
     fs::write(root.join("Data/SKSE/Plugins/EngineFixes.dll"), b"fixes").unwrap();
     fs::write(
-        root.join("Data/SKSE/Plugins/SkyrimPlatformImpl.dll"),
+        root.join("Data/SKSE/Plugins/SkyrimPlatform.dll"),
         b"platform",
     )
     .unwrap();
+    fs::write(
+        root.join("Data/Platform/Modules/skyrimPlatform.ts"),
+        b"platform-module",
+    )
+    .unwrap();
+    fs::write(root.join("Data/Platform/UI/index.html"), b"platform-ui").unwrap();
     if include_skymp_client {
         fs::write(
             root.join("Data/Platform/Plugins/skymp5-client.js"),
