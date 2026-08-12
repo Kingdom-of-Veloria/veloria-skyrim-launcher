@@ -110,12 +110,21 @@ def build_backend_runtime(
         _copy_tree(deployed / "node_modules", bundle / "node_modules", source_date_epoch)
         _copy_tree(backend / "src" / "db" / "migrations", bundle / "src" / "db" / "migrations", source_date_epoch)
         (bundle / "scripts").mkdir(parents=True)
-        for script_name in ("run-migrations.mjs", "provision-local-bridge.mjs"):
+        for script_name in (
+            "run-migrations.mjs", "seed-local-canary.mjs",
+            "provision-local-bridge.mjs", "provision-local-staff.mjs",
+        ):
             script = backend / "scripts" / script_name
             if script.is_symlink() or not script.is_file():
                 raise ValueError("backend_runtime_invalid")
             shutil.copyfile(script, bundle / "scripts" / script_name)
             os.utime(bundle / "scripts" / script_name, (source_date_epoch, source_date_epoch))
+        local_staff = backend.parent / "ops" / "staff-alpha" / "sql" / "local-canary.sql"
+        if local_staff.is_symlink() or not local_staff.is_file():
+            raise ValueError("backend_runtime_invalid")
+        (bundle / "src" / "local-staff").mkdir(parents=True)
+        shutil.copyfile(local_staff, bundle / "src" / "local-staff" / "local-canary.sql")
+        os.utime(bundle / "src" / "local-staff" / "local-canary.sql", (source_date_epoch, source_date_epoch))
         shutil.copyfile(deployed / "package.json", bundle / "package.json")
         os.utime(bundle / "package.json", (source_date_epoch, source_date_epoch))
         shutil.rmtree(deployed)

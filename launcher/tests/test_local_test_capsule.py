@@ -111,7 +111,7 @@ def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_
     public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(profile["verifyingKey"]))
     assert verify_detached(manifest_bytes, signature, public_key)
     assert result["assetCount"] == 2
-    assert manifest["minimum_launcher_version"] == "0.0.34"
+    assert manifest["minimum_launcher_version"] == "0.0.35"
     assert profile["label"] == "LOCAL STAFF TEST"
     assert profile["apiOrigin"] == "http://127.0.0.1:33080/"
     assert profile["websocketOrigin"] == "ws://127.0.0.1:33080/"
@@ -241,27 +241,25 @@ def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_install
     assert "--compose" in wrapper
     assert "tauri-local-resources.json" in wrapper
     assert "local-release/" in wrapper
-    assert "--bin local-world-host" in wrapper
-    assert "local-world-host-x86_64-pc-windows-msvc.exe" in wrapper
-    assert "Remove-Item -LiteralPath $sidecarStaged -Force" in wrapper
+    assert "--bin local-world-host" not in wrapper
+    assert "local-world-host-x86_64-pc-windows-msvc.exe" not in wrapper
+    assert "Remove-Item -LiteralPath $sidecarStaged -Force" not in wrapper
     assert "local-world-runtime-inventory.json" in wrapper
     assert "runtimeInventorySha256" in wrapper
     assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in wrapper
-    assert "externalBin = @('binaries/local-world-host')" in wrapper
+    assert "externalBin = @('binaries/local-world-host')" not in wrapper
     assert "& $node $pnpm --version" in wrapper
     assert "& $node $pnpm tauri build" in wrapper
-    assert wrapper.index("$env:VELORIA_LOCAL_TEST_PROFILE_PATH = $profile") < wrapper.index(
-        "cargo build --release --features local-staff-test --bin local-world-host"
-    )
+    assert "$env:VELORIA_LOCAL_TEST_PROFILE_PATH = $profile" in wrapper
     assert wrapper.index("$env:PYTHONPATH = $repositoryRoot") < wrapper.index("build_skymp_server.py")
     build_rs = (root / "launcher" / "src-tauri" / "build.rs").read_text(encoding="utf-8")
-    assert "VELORIA_LOCAL_WORLD_HOST_SHA256" in build_rs
-    assert "local-world-host-x86_64-pc-windows-msvc.exe" in build_rs
+    assert "VELORIA_LOCAL_WORLD_HOST_SHA256" not in build_rs
+    assert "local-world-host-x86_64-pc-windows-msvc.exe" not in build_rs
     audit = (root / "launcher" / "scripts" / "Test-LocalLauncherRelease.ps1").read_text(
         encoding="utf-8"
     )
     assert "prerequisiteBundleCount" in audit
-    assert "Kingdoms of Veloria Launcher_0.0.34_x64-setup.exe" in audit
+    assert "Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe" in audit
     assert "runtimeInventorySha256" in audit
     assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in audit
 
@@ -312,7 +310,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
-        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.34_x64-setup.exe\" echo new\n",
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     python = tools / "python.cmd"
@@ -341,7 +339,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
-        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.34_x64-setup.exe\" echo new\n",
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     (fixture / "launcher" / "src-tauri" / "target" / "release").mkdir(parents=True)
@@ -391,7 +389,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
     )
     expected_installer = fixture.joinpath(
         "launcher", "src-tauri", "target", "release", "bundle", "nsis",
-        "Kingdoms of Veloria Launcher_0.0.34_x64-setup.exe",
+        "Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe",
     )
     assert evidence["installerSha256"] == hashlib.sha256(expected_installer.read_bytes()).hexdigest()
     assert "--source-cache" in (scripts / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")

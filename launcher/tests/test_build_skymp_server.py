@@ -110,6 +110,15 @@ def test_server_bundle_is_pinned_deterministic_and_contains_veloria_plugin(tmp_p
     assert (output / "runtime-inventory.json").read_bytes() == (second / "runtime-inventory.json").read_bytes()
 
 
+def test_veloria_server_plugin_is_commonjs_for_the_pinned_skymp_loader() -> None:
+    source = (Path(__file__).resolve().parents[2] / "skymp-plugin" / "packaging" / "build-package.mjs").read_text(encoding="utf-8")
+    assert '"src/server/packaged-entry.ts",\n    "node",\n    [],\n    "cjs"' in source
+    assert 'define: { "import.meta.url": "import_meta_url" }' in source
+    entry = (Path(__file__).resolve().parents[2] / "skymp-plugin" / "src" / "server" / "packaged-entry.ts").read_text(encoding="utf-8")
+    assert "process.stdout.write" not in entry
+    assert "process.stderr.write" not in entry
+
+
 @pytest.mark.parametrize(
     "runner",
     [FakeRunner(include_output=False), FakeRunner(revision="0" * 40)],

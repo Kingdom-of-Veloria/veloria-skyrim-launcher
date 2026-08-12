@@ -1,4 +1,5 @@
 import path from "node:path";
+import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { buildApp, buildLocalStaffApp as buildLocalAuthorityApp } from "../../../src/app.js";
 import { buildLocalStaffApp } from "../../../src/local-staff/bootstrap.js";
@@ -10,7 +11,7 @@ function config() {
   return loadLocalStaffConfig({
     VELORIA_LOCAL_MODE: "local_staff_test",
     VELORIA_LOCAL_API_ORIGIN: "http://127.0.0.1:33080",
-    VELORIA_LOCAL_DATABASE_URL: "mysql://veloria:secret@127.0.0.1:33306/veloria_staff_alpha",
+    VELORIA_LOCAL_DATABASE_URL: "mysql://veloria:secret@127.0.0.1:3306/veloria_staff_alpha",
     VELORIA_LOCAL_REDIS_URL: "redis://127.0.0.1:36379",
     VELORIA_LOCAL_STATE_ROOT: root,
     VELORIA_LOCAL_SERVER_ID: LOCAL_STAFF_SERVER_ID,
@@ -73,6 +74,33 @@ describe("local staff authoritative bootstrap", () => {
     expect(captured?.launcherAuth).toBeDefined();
     expect(captured?.gameTickets?.audience).toBe(LOCAL_STAFF_AUDIENCE);
     expect(captured).not.toHaveProperty("mode");
+  });
+
+  it("registers the local readiness guard before Fastify finalizes its routes", async () => {
+    const pool = { end: vi.fn(async () => undefined) } as never;
+    let captured: Parameters<Parameters<typeof buildLocalStaffApp>[1]["build"]>[0] | undefined;
+    await buildLocalStaffApp(config(), {
+      createPool: () => pool,
+      build: async (options) => {
+        captured = options;
+        return { close: vi.fn(async () => undefined) } as never;
+      },
+    });
+
+    const app = Fastify({ logger: false });
+    app.get("/readyz", async () => ({ status: "ready" }));
+    await captured?.registerRoutes?.(app);
+    await app.ready();
+    try {
+      expect((await app.inject({ method: "GET", url: "/readyz" })).statusCode).toBe(404);
+      expect((await app.inject({
+        method: "GET",
+        url: "/readyz",
+        headers: { "x-veloria-local-instance": config().instanceNonce },
+      })).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
   });
 
   it("closes the pool and returns one sanitized error if composition fails", async () => {

@@ -1,5 +1,66 @@
 use tempfile::tempdir;
-use veloria_launcher_lib::local_world::host::InstalledHostLayout;
+use veloria_launcher_lib::local_world::control::LocalWorldControlError;
+use veloria_launcher_lib::local_world::host::{
+    prepare_skymp_runtime, should_retry_control_server, InstalledHostLayout,
+};
+
+#[test]
+fn control_server_survives_a_disconnected_launcher_client() {
+    assert!(should_retry_control_server(
+        LocalWorldControlError::Unavailable,
+        false,
+    ));
+    assert!(!should_retry_control_server(
+        LocalWorldControlError::Unavailable,
+        true,
+    ));
+    assert!(!should_retry_control_server(
+        LocalWorldControlError::Invalid,
+        false,
+    ));
+    assert!(!should_retry_control_server(
+        LocalWorldControlError::Unauthorized,
+        false,
+    ));
+}
+
+#[test]
+fn prepares_a_private_skymp_runtime_bound_to_the_selected_skyrim_data() {
+    let install = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let game = tempdir().unwrap();
+    let source = install.path().join("skymp");
+    std::fs::create_dir_all(source.join("dist_back")).unwrap();
+    std::fs::create_dir_all(game.path().join("Data")).unwrap();
+    for (relative, bytes) in [
+        ("dist_back/skymp5-server.js", b"server".as_slice()),
+        ("VeloriaBridgeServer.js", b"bridge".as_slice()),
+        ("scam_native.node", b"native".as_slice()),
+    ] {
+        let destination = source.join(relative);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::write(destination, bytes).unwrap();
+    }
+    for master in ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"] {
+        std::fs::write(game.path().join("Data").join(master), b"master").unwrap();
+    }
+
+    let prepared = prepare_skymp_runtime(&source, state.path(), &game.path().join("Data")).unwrap();
+    assert!(prepared.entrypoint().is_file());
+    assert_eq!(prepared.working_directory(), state.path().join("skymp-runtime"));
+    let settings: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(prepared.settings_path()).unwrap(),
+    ).unwrap();
+    assert_eq!(
+        settings["dataDir"],
+        std::fs::canonicalize(game.path().join("Data")).unwrap().to_string_lossy().as_ref(),
+    );
+    assert_eq!(settings["port"], 7777);
+    assert_eq!(settings["offlineMode"], true);
+
+    std::fs::remove_file(game.path().join("Data/Skyrim.esm")).unwrap();
+    assert!(prepare_skymp_runtime(&source, state.path(), &game.path().join("Data")).is_err());
+}
 
 #[test]
 fn installed_host_resolves_only_fixed_packaged_runtime_paths() {
@@ -10,14 +71,18 @@ fn installed_host_resolves_only_fixed_packaged_runtime_paths() {
     std::fs::create_dir_all(runtime.join("backend/dist/local-staff")).unwrap();
     std::fs::create_dir_all(runtime.join("backend/scripts")).unwrap();
     std::fs::create_dir_all(runtime.join("backend/src/db/migrations")).unwrap();
+    std::fs::create_dir_all(runtime.join("backend/src/local-staff")).unwrap();
     std::fs::create_dir_all(runtime.join("skymp/dist_back")).unwrap();
     std::fs::create_dir_all(runtime.join("node-v22.23.2-win-x64")).unwrap();
     std::fs::create_dir_all(&release).unwrap();
     for path in [
         runtime.join("backend/dist/local-staff/server.js"),
         runtime.join("backend/scripts/run-migrations.mjs"),
+        runtime.join("backend/scripts/seed-local-canary.mjs"),
         runtime.join("backend/scripts/provision-local-bridge.mjs"),
-        runtime.join("backend/src/db/migrations/001_accounts.sql"),
+        runtime.join("backend/scripts/provision-local-staff.mjs"),
+        runtime.join("backend/src/local-staff/local-canary.sql"),
+        runtime.join("backend/src/db/migrations/001_unified_accounts.sql"),
         runtime.join("skymp/dist_back/skymp5-server.js"),
         runtime.join("skymp/VeloriaBridgeServer.js"),
         runtime.join("skymp/server-settings.json"),

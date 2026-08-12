@@ -17,15 +17,28 @@ fn write_fixture(root: &std::path::Path) -> SkyMpLaunchContract {
     let node_root = root.join("node-v22.23.2-win-x64");
     let server_root = root.join("skymp-server");
     let state_root = root.join("state");
+    let skyrim_data = root.join("Skyrim Special Edition").join("Data");
     fs::create_dir_all(&node_root).unwrap();
     fs::create_dir_all(&server_root).unwrap();
     fs::create_dir_all(&state_root).unwrap();
+    fs::create_dir_all(&skyrim_data).unwrap();
+    for master in ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"] {
+        fs::write(skyrim_data.join(master), b"master").unwrap();
+    }
     fs::write(node_root.join("node.exe"), b"node").unwrap();
     fs::write(server_root.join("skymp5-server.js"), b"server").unwrap();
     fs::write(server_root.join("VeloriaBridgeServer.js"), b"plugin").unwrap();
     fs::write(
         server_root.join("server-settings.json"),
-        br#"{"port":7777,"offlineMode":true,"gamemodePath":"./VeloriaBridgeServer.js","name":"Kingdoms of Veloria Local Staff Test","maxPlayers":8,"dataDir":"./data","loadOrder":[]}"#,
+        serde_json::to_vec(&serde_json::json!({
+            "port": 7777,
+            "offlineMode": true,
+            "gamemodePath": "./VeloriaBridgeServer.js",
+            "name": "Kingdoms of Veloria Local Staff Test",
+            "maxPlayers": 8,
+            "dataDir": skyrim_data,
+            "loadOrder": []
+        })).unwrap(),
     )
     .unwrap();
     fs::write(

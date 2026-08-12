@@ -56,6 +56,16 @@ def _backend(root: Path) -> Path:
     (backend / "scripts" / "provision-local-bridge.mjs").write_text(
         "export const bridge = true;\n", encoding="utf-8"
     )
+    (backend / "scripts" / "seed-local-canary.mjs").write_text(
+        "export const seed = true;\n", encoding="utf-8"
+    )
+    (backend / "scripts" / "provision-local-staff.mjs").write_text(
+        "export const staff = true;\n", encoding="utf-8"
+    )
+    (root / "ops" / "staff-alpha" / "sql").mkdir(parents=True)
+    (root / "ops" / "staff-alpha" / "sql" / "local-canary.sql").write_text(
+        "INSERT INTO accounts VALUES ('StaffAlice'), ('StaffBob');\n", encoding="utf-8"
+    )
     (backend / "src" / "db" / "migrations").mkdir(parents=True)
     (backend / "src" / "db" / "migrations" / "001_accounts.sql").write_text(
         "SELECT 1;\n", encoding="utf-8"
@@ -84,6 +94,9 @@ def test_backend_bundle_is_deterministic_production_only_and_closed(tmp_path: Pa
     assert "backend/dist/local-staff/server.js" in paths
     assert "backend/scripts/run-migrations.mjs" in paths
     assert "backend/scripts/provision-local-bridge.mjs" in paths
+    assert "backend/scripts/seed-local-canary.mjs" in paths
+    assert "backend/scripts/provision-local-staff.mjs" in paths
+    assert "backend/src/local-staff/local-canary.sql" in paths
     assert "backend/src/db/migrations/001_accounts.sql" in paths
     assert "backend/node_modules/fastify/package.json" in paths
     assert not any("vitest" in value or ".git" in value or value.endswith(".pem") for value in paths)

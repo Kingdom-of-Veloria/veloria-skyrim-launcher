@@ -73,7 +73,7 @@ export function loadLocalStaffConfig(env: NodeJS.ProcessEnv): LocalStaffConfig {
   const apiOrigin = required(env, "VELORIA_LOCAL_API_ORIGIN");
   if (apiOrigin !== "http://127.0.0.1:33080") fail();
   const databaseUrl = required(env, "VELORIA_LOCAL_DATABASE_URL");
-  if (!exactUrl(databaseUrl, "mysql:", "33306", "/veloria_staff_alpha")) fail();
+  if (!exactUrl(databaseUrl, "mysql:", "3306", "/veloria_staff_alpha")) fail();
   const redisUrl = required(env, "VELORIA_LOCAL_REDIS_URL");
   if (redisUrl !== "redis://127.0.0.1:36379") fail();
   const stateRoot = required(env, "VELORIA_LOCAL_STATE_ROOT");

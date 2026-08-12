@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Pool } from "mysql2/promise";
 import { buildLocalStaffApp as buildAuthoritativeLocalApp } from "../app.js";
@@ -22,6 +23,13 @@ const productionDependencies: LocalStaffBootstrapDependencies = {
   }),
   build: buildAuthoritativeLocalApp,
 };
+
+function sameSecret(left: string | undefined, right: string): boolean {
+  if (!left) return false;
+  const supplied = createHash("sha256").update(left, "utf8").digest();
+  const expected = createHash("sha256").update(right, "utf8").digest();
+  return timingSafeEqual(supplied, expected);
+}
 
 export async function buildLocalStaffApp(
   config: LocalStaffConfig,
@@ -64,6 +72,14 @@ export async function buildLocalStaffApp(
       authoritativeBridgeOperations: {
         databasePool: pool,
         operatorKeysFile: config.keyFiles.operator,
+      },
+      registerRoutes: async (app) => {
+        app.addHook("onRequest", async (request, reply) => {
+          if (request.url.split("?", 1)[0] === "/readyz"
+            && !sameSecret(request.headers["x-veloria-local-instance"] as string | undefined, config.instanceNonce)) {
+            await reply.code(404).send({ error: "not_found" });
+          }
+        });
       },
     });
   } catch {

@@ -133,13 +133,16 @@ function uuidV7(): string {
 }
 
 async function boot(): Promise<void> {
+  console.log("veloria_boot_stage:config");
   const environment = process.env;
   const config = loadServerConfig(environment);
   const native = globalThis.mp;
   if (!native) throw new Error("skymp_runtime_unavailable");
+  console.log("veloria_boot_stage:keys");
   const key = await serverKey(config.hmacKeyFile, config.serverId);
   const channelKeyFile = environment.SKYMP_CHANNEL_KEYS_FILE?.trim();
   if (!channelKeyFile || !path.isAbsolute(channelKeyFile)) throw new Error("skymp_runtime_config_invalid");
+  console.log("veloria_boot_stage:adapter");
   const transport = httpTransport(config.apiOrigin);
   const signer = new ReferenceHttpSigner({ serverId: config.serverId, keyVersion: key.version, secret: key.secret });
   const stateDirectory = config.stateDirectory;
@@ -161,6 +164,7 @@ async function boot(): Promise<void> {
     applyObjectState: async () => undefined,
   });
   const port = createSkyMpServerPort(native, { onError: () => undefined });
+  console.log("veloria_boot_stage:runtime");
   const lifecycle = await startPackagedSkyMpRuntime(environment, {
     startRuntime: async () => await startInitializedVeloriaRuntime({
       port,
@@ -168,7 +172,7 @@ async function boot(): Promise<void> {
       challenges: new SignedAdmissionChallengeClient({ signer, http: transport }),
       worldCellClient: worldCells,
       worldCellCatalog: new TrustedWorldCellCatalog([]),
-      logger: createSafeLogger((line) => process.stdout.write(`${line}\n`)),
+      logger: createSafeLogger((line) => console.log(line)),
       maxInteractionUnits: config.maxInteractionUnits,
       reconnectTimeoutMs: config.reconnectTimeoutMs,
       validateRuntime: async () => { if (globalThis.mp !== native) throw new Error("skymp_runtime_unavailable"); },
@@ -185,13 +189,17 @@ async function boot(): Promise<void> {
       onError: () => undefined,
     }),
   });
-  process.stdout.write("veloria_packaged_runtime_started\n");
+  console.log("veloria_packaged_runtime_started");
   const stop = async () => { await lifecycle.stop(); };
   process.once("SIGINT", () => { void stop().finally(() => process.exit(0)); });
   process.once("SIGTERM", () => { void stop().finally(() => process.exit(0)); });
 }
 
-void boot().catch(() => {
-  process.stderr.write("veloria_runtime_failed\n");
+void boot().catch((error: unknown) => {
+  const code = typeof error === "object" && error !== null && "code" in error
+    && typeof error.code === "string" && /^[A-Z0-9_]{1,64}$/u.test(error.code)
+    ? error.code
+    : "CONTROLLED_FAILURE";
+  console.error(`veloria_runtime_failed:${code}`);
   process.exitCode = 1;
 });

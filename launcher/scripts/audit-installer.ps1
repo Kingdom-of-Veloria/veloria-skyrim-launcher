@@ -35,12 +35,12 @@ if ($config.bundle.active -ne $true) {
 if ($targets -notcontains 'nsis') {
     Add-Failure 'The only approved installer target must include NSIS.'
 }
-if ($config.version -ne '0.0.34') {
-    Add-Failure 'The unified test installer version must be 0.0.34.'
+if ($config.version -ne '0.0.35') {
+    Add-Failure 'The unified test installer version must be 0.0.35.'
 }
 $releaseWrapper = Get-Content -Raw -LiteralPath (Join-Path $launcherRoot 'scripts\New-LocalTestRelease.ps1')
-if ($releaseWrapper.IndexOf("externalBin = @('binaries/local-world-host')", [StringComparison]::Ordinal) -lt 0) {
-    Add-Failure 'The Local World host sidecar is not declared by the release configuration.'
+if ($releaseWrapper.IndexOf("externalBin = @('binaries/local-world-host')", [StringComparison]::Ordinal) -ge 0) {
+    Add-Failure 'The obsolete Local World host sidecar must not be packaged.'
 }
 if ($config.identifier -ne 'com.kingdomsofveloria.launcher') {
     Add-Failure 'The application identifier changed unexpectedly.'

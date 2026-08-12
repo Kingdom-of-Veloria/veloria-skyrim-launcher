@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod auth;
+pub mod bundled_release;
 pub mod commands;
 pub mod credentials;
 pub mod launch;
@@ -53,19 +54,6 @@ pub fn run() {
             .expect("the embedded Local Staff Test profile must be valid"),
     )
     .expect("the Local Staff Test services must be constructible");
-    #[cfg(feature = "local-staff-test")]
-    {
-        let app_data = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .expect("the Local Staff Test runtime data directory must be available");
-        let executable = std::env::current_exe()
-            .expect("the installed launcher path must be available");
-        let control = local_world_control_from_installed_paths(&app_data, &executable)
-            .expect("the protected Local World control identity must be available");
-        launcher_state
-            .set_local_world_control(control)
-            .expect("the Local World control client must be installable");
-    }
     #[cfg(not(feature = "local-staff-test"))]
     let launcher_state = commands::LauncherState::new(commands::development_trust_policy());
 
@@ -89,6 +77,7 @@ pub fn run() {
             commands::get_account_readiness,
             commands::approve_game_link,
             commands::select_game_directory,
+            commands::restore_game_directory,
             commands::inspect_prerequisites,
             commands::scan_prerequisites,
             prerequisite_actions::open_prerequisite_action,
@@ -97,6 +86,7 @@ pub fn run() {
             commands::start_local_world,
             commands::retry_local_world,
             commands::stop_local_world,
+            commands::provision_local_staff,
             commands::get_launch_gate,
             commands::verify_installation,
             commands::repair_installation,
@@ -116,6 +106,7 @@ pub fn run() {
             commands::get_account_readiness,
             commands::approve_game_link,
             commands::select_game_directory,
+            commands::restore_game_directory,
             commands::inspect_prerequisites,
             commands::scan_prerequisites,
             prerequisite_actions::open_prerequisite_action,

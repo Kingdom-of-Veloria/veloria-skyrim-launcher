@@ -1,8 +1,4 @@
-use std::{
-    io::{Read, Write},
-    net::TcpListener,
-    thread,
-};
+use std::net::TcpListener;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{TimeZone, Utc};
@@ -40,8 +36,12 @@ fn profile(port: u16, signing_key: &SigningKey) -> LocalTestProfile {
     LocalTestProfile::parse(&serde_json::to_vec(&value).unwrap(), now()).unwrap()
 }
 
-fn registered_state(port: u16, signing_key: &SigningKey) -> (LauncherState, Uuid) {
-    let state = LauncherState::local(profile(port, signing_key)).unwrap();
+fn registered_state(
+    port: u16,
+    signing_key: &SigningKey,
+    release_root: &std::path::Path,
+) -> (LauncherState, Uuid) {
+    let state = LauncherState::local_with_release_root(profile(port, signing_key), release_root).unwrap();
     let game = tempdir().unwrap();
     std::fs::write(game.path().join("SkyrimSE.exe"), b"game").unwrap();
     let retained = game.keep();
@@ -65,7 +65,8 @@ async fn unavailable_manifest_service_emits_preparing_then_failed_with_a_safe_co
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let (state, installation_id) = registered_state(port, &SigningKey::from_bytes(&[3; 32]));
+    let release = tempdir().unwrap();
+    let (state, installation_id) = registered_state(port, &SigningKey::from_bytes(&[3; 32]), release.path());
     let mut events = Vec::new();
 
     let error = verify_installation_with_progress(&state, installation_id, |event| {
@@ -80,23 +81,15 @@ async fn unavailable_manifest_service_emits_preparing_then_failed_with_a_safe_co
 }
 
 #[tokio::test]
-async fn invalid_manifest_signature_emits_failed_before_returning_manifest_rejected() {
+async fn invalid_bundled_manifest_signature_emits_failed_before_returning_manifest_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let fixture = thread::spawn(move || {
-        for body in [b"{}".as_slice(), &[0_u8; 64]] {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 2048];
-            let _ = stream.read(&mut request).unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            stream.write_all(body).unwrap();
-        }
-    });
-    let (state, installation_id) = registered_state(port, &SigningKey::from_bytes(&[5; 32]));
+    drop(listener);
+    let release = tempdir().unwrap();
+    std::fs::create_dir_all(release.path().join("local-release")).unwrap();
+    std::fs::write(release.path().join("local-release/manifest-v2.json"), b"{}").unwrap();
+    std::fs::write(release.path().join("local-release/manifest-v2.sig"), [0_u8; 64]).unwrap();
+    let (state, installation_id) = registered_state(port, &SigningKey::from_bytes(&[5; 32]), release.path());
     let mut events = Vec::new();
 
     let error = verify_installation_with_progress(&state, installation_id, |event| {
@@ -106,7 +99,6 @@ async fn invalid_manifest_signature_emits_failed_before_returning_manifest_rejec
     .await
     .unwrap_err();
 
-    fixture.join().unwrap();
     assert_eq!(error.code(), CommandErrorCode::ManifestRejected);
     assert_terminal_failure(&events);
 }

@@ -1,25 +1,4 @@
-use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
-
-const LOCAL_WORLD_HOST_NAME: &str = "local-world-host-x86_64-pc-windows-msvc.exe";
-
-fn verify_local_world_host() {
-    println!("cargo:rerun-if-env-changed=VELORIA_LOCAL_WORLD_HOST_SHA256");
-    let expected = env::var("VELORIA_LOCAL_WORLD_HOST_SHA256")
-        .expect("local-staff-test requires VELORIA_LOCAL_WORLD_HOST_SHA256");
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        panic!("VELORIA_LOCAL_WORLD_HOST_SHA256 must be a SHA-256 digest");
-    }
-    let path = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest dir"))
-        .join("binaries")
-        .join(LOCAL_WORLD_HOST_NAME);
-    let bytes = fs::read(&path).expect("the Local World host sidecar must be staged before packaging");
-    let observed = format!("{:x}", Sha256::digest(bytes));
-    if observed != expected.to_ascii_lowercase() {
-        panic!("the staged Local World host digest does not match the signed runtime inventory");
-    }
-    println!("cargo:rerun-if-changed={}", path.display());
-}
 
 fn embed_local_test_profile() {
     println!("cargo:rerun-if-env-changed=VELORIA_LOCAL_TEST_PROFILE_PATH");
@@ -48,9 +27,6 @@ fn embed_local_test_profile() {
 fn main() {
     if env::var_os("CARGO_FEATURE_LOCAL_STAFF_TEST").is_some() {
         embed_local_test_profile();
-        if env::var_os("VELORIA_PACKAGE_LOCAL_WORLD").is_some() {
-            verify_local_world_host();
-        }
     }
     tauri_build::build()
 }

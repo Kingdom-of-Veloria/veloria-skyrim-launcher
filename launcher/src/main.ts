@@ -35,6 +35,7 @@ export interface LauncherBridge {
   login(identity: string, password: string, remember: boolean): Promise<AccountSession>;
   logout(sessionId: string): Promise<void>;
   selectGameDirectory(): Promise<SelectedInstallation | null>;
+  restoreGameDirectory?(): Promise<SelectedInstallation | null>;
   verifyInstallation(
     installationId: string,
     onProgress: (event: ProgressEvent) => void,
@@ -70,6 +71,7 @@ export interface LauncherBridge {
   startLocalWorld(): Promise<LocalWorldSnapshot>;
   retryLocalWorld(): Promise<LocalWorldSnapshot>;
   stopLocalWorld(): Promise<LocalWorldSnapshot>;
+  provisionLocalStaff(alicePassword: string, bobPassword: string): Promise<{ accounts: [string, string] }>;
 }
 
 interface LauncherView {
@@ -99,6 +101,7 @@ export function createTauriBridge(): LauncherBridge {
     login: (identity, password, remember) => invoke("login", { identity, password, remember }),
     logout: (sessionId) => invoke("logout", { sessionId }),
     selectGameDirectory: () => invoke("select_game_directory"),
+    restoreGameDirectory: () => invoke("restore_game_directory"),
     verifyInstallation: async (installationId, onProgress) => {
       const progress = new Channel<ProgressEvent>();
       progress.onmessage = onProgress;
@@ -143,6 +146,7 @@ export function createTauriBridge(): LauncherBridge {
     startLocalWorld: () => invoke("start_local_world"),
     retryLocalWorld: () => invoke("retry_local_world"),
     stopLocalWorld: () => invoke("stop_local_world"),
+    provisionLocalStaff: (alicePassword, bobPassword) => invoke("provision_local_staff", { alicePassword, bobPassword }),
   };
 }
 
@@ -589,7 +593,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           <aside class="side-rail" data-testid="side-rail">
             <section class="side-card glass-panel" data-testid="account-card">
               <p class="panel-kicker">ACCOUNT</p>
-              ${state.session ? `<strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong><small>${accountReady() ? "Paired security" : state.session.whitelisted ? "Approved character required" : "Whitelist required"}</small><button class="text-button" data-action="logout" type="button" aria-busy="${state.busy === "auth"}">Sign out</button>` : `<form class="compact-login" data-action="login"><input data-field="identity" autocomplete="username" maxlength="320" placeholder="Username or email" aria-label="Username or email" required><input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" aria-label="Password" required><label class="remember"><input data-field="remember" type="checkbox" checked> Remember securely</label><button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button></form>`}
+              ${state.session ? `<strong>${escapeHtml(state.session.username)} · ${escapeHtml(titleCase(state.session.role))}</strong><small>${accountReady() ? "Paired security" : state.session.whitelisted ? "Approved character required" : "Whitelist required"}</small><button class="text-button" data-action="logout" type="button" aria-busy="${state.busy === "auth"}">Sign out</button>` : `<form class="compact-login" data-action="login"><input data-field="identity" autocomplete="username" maxlength="320" placeholder="StaffAlice or StaffBob" aria-label="Username or email" required><input data-field="password" type="password" autocomplete="current-password" maxlength="1024" placeholder="Password" aria-label="Password" required><label class="remember"><input data-field="remember" type="checkbox" checked> Remember securely</label><button class="button primary" type="submit" aria-busy="${state.busy === "auth"}">Sign in</button></form><details class="staff-setup"><summary>First-time test account setup</summary><form class="compact-login" data-action="provision-staff"><input data-field="alice-password" type="password" autocomplete="new-password" maxlength="1024" placeholder="Choose StaffAlice password" aria-label="Choose StaffAlice password" required><input data-field="bob-password" type="password" autocomplete="new-password" maxlength="1024" placeholder="Choose StaffBob password" aria-label="Choose StaffBob password" required><button class="button" type="submit" ${state.localStack?.backend === "online" ? "" : "disabled"}>Create test accounts</button></form></details>`}
             </section>
             <section class="side-card glass-panel" data-testid="local-world-card">
               <details class="local-world-details" open>
@@ -703,6 +707,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     });
     const runLocalWorld = (intent: "start" | "retry" | "stop"): void => {
       if (intent === "stop" && !window.confirm("Stop the Local World and disconnect active local players?")) return;
+      let reachedReady = false;
       void run("local-world", async () => {
         startLocalWorldPolling();
         try {
@@ -711,11 +716,20 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               : await bridge.stopLocalWorld();
           if (disposed) return;
           applyLocalWorld(snapshot);
+          reachedReady = snapshot.state === "ready";
           await refreshLaunchGate();
           await restoreRememberedSessionIfReady();
           state.message = intent === "stop" ? "Local World stopped." : "Local World status updated.";
         } finally {
           stopLocalWorldPolling();
+        }
+      }).then(() => {
+        if (
+          intent !== "stop"
+          && reachedReady
+          && state.installation
+        ) {
+          installOrVerifyManagedFiles();
         }
       });
     };
@@ -785,6 +799,19 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         state.message = "Skyrim started. Enter its link code here to approve this game session.";
       });
     });
+    root.querySelector('[data-action="provision-staff"]')?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const aliceInput = root.querySelector('[data-field="alice-password"]') as HTMLInputElement;
+      const bobInput = root.querySelector('[data-field="bob-password"]') as HTMLInputElement;
+      const alicePassword = aliceInput.value;
+      const bobPassword = bobInput.value;
+      aliceInput.value = "";
+      bobInput.value = "";
+      void run("auth", async () => {
+        await bridge.provisionLocalStaff(alicePassword, bobPassword);
+        state.message = "StaffAlice and StaffBob are ready. Sign in with the password you chose.";
+      });
+    });
     root.querySelector('[data-action="approve-game-link"]')?.addEventListener("submit", (event) => {
       event.preventDefault();
       if (!state.session) return;
@@ -802,6 +829,23 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
   paint();
   window.addEventListener("focus", handleWindowFocus);
+  if (bridge.restoreGameDirectory) {
+    void bridge.restoreGameDirectory().then(async (selected) => {
+      if (disposed || !selected) return;
+      state.installation = selected;
+      state.message = "Saved Skyrim installation restored. Checking installed files.";
+      paint();
+      const prerequisites = await bridge.scanPrerequisites(
+        selected.installationId,
+        () => undefined,
+      );
+      if (disposed) return;
+      state.prerequisites = prerequisites;
+      state.localStack = await bridge.checkLocalStack();
+      paint();
+      await autoVerifyAfterScan(selected.installationId);
+    }).catch(() => undefined);
+  }
   void bridge.getLocalWorld().then((snapshot) => {
     if (!disposed) {
       applyLocalWorld(snapshot);

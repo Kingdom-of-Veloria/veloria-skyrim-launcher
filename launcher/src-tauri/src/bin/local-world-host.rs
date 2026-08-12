@@ -1,7 +1,8 @@
 #[cfg(feature = "local-staff-test")]
 #[tokio::main]
 async fn main() {
-    if veloria_launcher_lib::local_world::host::run_installed().await.is_err() {
+    if let Err(error) = veloria_launcher_lib::local_world::host::run_installed().await {
+        eprintln!("local_world_host_failed:{error}");
         std::process::exit(78)
     }
 }

@@ -114,6 +114,35 @@ pub fn validate_direct_executable(executable: impl AsRef<Path>) -> Result<(), Di
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn expected_process_is_running(pid: u32, expected_executable: &Path) -> bool {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    if pid == 0 { return false; }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS, 0, pid) };
+    if handle.is_null() { return false; }
+    let running = unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0;
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let queried = running && unsafe {
+        QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length)
+    } != 0;
+    unsafe { CloseHandle(handle) };
+    if !queried { return false; }
+    let actual = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+    let Ok(actual) = std::fs::canonicalize(actual) else { return false; };
+    let Ok(expected) = std::fs::canonicalize(expected_executable) else { return false; };
+    actual == expected
+}
+
+#[cfg(not(windows))]
+pub fn expected_process_is_running(_pid: u32, _expected_executable: &Path) -> bool { false }
+
 pub fn spawn_detached(
     executable: &Path,
     fixed_args: &[String],

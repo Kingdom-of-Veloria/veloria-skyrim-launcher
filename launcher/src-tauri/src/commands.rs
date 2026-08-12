@@ -1,5 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
+#[cfg(feature = "local-staff-test")]
+use std::io::Write;
 use std::path::PathBuf;
+#[cfg(feature = "local-staff-test")]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,7 +12,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use futures_util::StreamExt;
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -17,6 +21,7 @@ use zeroize::Zeroize;
 
 use crate::admission::{validate_user_code, AdmissionClient, GameLinkApproval};
 use crate::auth::{AuthClient, AuthErrorCode, ParsedLogin, PublicAccount};
+use crate::bundled_release::BundledReleaseSource;
 use crate::credentials::{CredentialVault, MemoryCredentialVault, WindowsCredentialVault};
 use crate::launch::{
     launch_after_gate, launch_verified_skse, remove_legacy_handoff, DirectGameProcessLauncher,
@@ -26,7 +31,7 @@ use crate::local_stack::{LocalStackClient, LocalStackReadiness, ServiceState};
 #[cfg(feature = "local-staff-test")]
 use crate::local_world::contracts::{LocalWorldIntent, LocalWorldSnapshot};
 #[cfg(feature = "local-staff-test")]
-use crate::local_world::control::LocalWorldControlClient;
+use crate::local_world::supervisor::LocalWorldSupervisor;
 use crate::manifest::{verify_and_parse_manifest, TrustPolicy, VerifiedManifest};
 use crate::package_install::{bundle_for_component, install_package_from_stream};
 use crate::prerequisites::{
@@ -64,6 +69,7 @@ pub enum CommandErrorCode {
     LaunchFailed,
     OfficialInstallUnavailable,
     PrerequisiteInstallFailed,
+    LocalStaffProvisioningFailed,
 }
 
 #[derive(Debug, thiserror::Error, Serialize)]
@@ -89,6 +95,13 @@ pub struct SelectedInstallation {
     pub installation_id: String,
     pub skyrim_runtime: Option<String>,
     pub skse_runtime: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedInstallation {
+    schema_version: u32,
+    game_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -181,9 +194,8 @@ struct SessionRecord {
 #[derive(Clone)]
 struct LocalRuntime {
     profile_expires_at: DateTime<Utc>,
-    manifest_url: url::Url,
     stack: LocalStackClient,
-    manifest_client: reqwest::Client,
+    bundled_release: BundledReleaseSource,
 }
 
 pub struct LauncherState {
@@ -202,7 +214,7 @@ pub struct LauncherState {
     current_release_id: Mutex<Option<String>>,
     awaiting_game_link: AtomicBool,
     #[cfg(feature = "local-staff-test")]
-    local_world_control: Mutex<Option<LocalWorldControlClient>>,
+    local_world_supervisor: Mutex<Option<Arc<LocalWorldSupervisor>>>,
 }
 
 impl std::fmt::Debug for LauncherState {
@@ -223,19 +235,25 @@ impl LauncherState {
     }
 
     pub fn local(profile: LocalTestProfile) -> Result<Self, CommandError> {
+        let executable = std::env::current_exe().map_err(|_| state_unavailable())?;
+        let install_root = executable.parent().ok_or_else(state_unavailable)?;
+        Self::local_with_release_root(profile, install_root)
+    }
+
+    #[doc(hidden)]
+    pub fn local_with_release_root(
+        profile: LocalTestProfile,
+        install_root: &std::path::Path,
+    ) -> Result<Self, CommandError> {
         let origin = profile.api_origin().clone();
         let auth =
             AuthClient::for_validated_origin(origin.clone()).map_err(|_| state_unavailable())?;
         let admission =
             AdmissionClient::for_validated_origin(origin).map_err(|_| state_unavailable())?;
         let stack = LocalStackClient::from_profile(&profile).map_err(|_| state_unavailable())?;
-        let manifest_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| state_unavailable())?;
         let trust = local_trust_policy(&profile)?;
+        let bundled_release = BundledReleaseSource::from_install_root(install_root)
+            .map_err(|_| state_unavailable())?;
         Ok(Self::with_services(
             trust,
             auth,
@@ -243,9 +261,8 @@ impl LauncherState {
             Arc::new(WindowsCredentialVault),
             Some(LocalRuntime {
                 profile_expires_at: profile.expires_at(),
-                manifest_url: profile.manifest_url().clone(),
                 stack,
-                manifest_client,
+                bundled_release,
             }),
         ))
     }
@@ -273,14 +290,39 @@ impl LauncherState {
             current_release_id: Mutex::new(None),
             awaiting_game_link: AtomicBool::new(false),
             #[cfg(feature = "local-staff-test")]
-            local_world_control: Mutex::new(None),
+            local_world_supervisor: Mutex::new(None),
         }
     }
 
     #[cfg(feature = "local-staff-test")]
-    pub fn set_local_world_control(&self, client: LocalWorldControlClient) -> Result<(), CommandError> {
-        *self.local_world_control.lock().map_err(|_| state_unavailable())? = Some(client);
+    pub fn set_local_world_supervisor(
+        &self,
+        supervisor: Arc<LocalWorldSupervisor>,
+    ) -> Result<(), CommandError> {
+        *self
+            .local_world_supervisor
+            .lock()
+            .map_err(|_| state_unavailable())? = Some(supervisor);
         Ok(())
+    }
+
+    #[cfg(feature = "local-staff-test")]
+    fn configure_local_world_for_installation(
+        &self,
+        game_root: &std::path::Path,
+    ) -> Result<(), CommandError> {
+        let executable = std::env::current_exe().map_err(|_| state_unavailable())?;
+        let install_root = executable.parent().ok_or_else(state_unavailable)?;
+        let app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or_else(state_unavailable)?;
+        let supervisor = crate::local_world::host::build_installed_supervisor(
+            install_root,
+            &app_data,
+            &game_root.join("Data"),
+        )
+        .map_err(|_| state_unavailable())?;
+        self.set_local_world_supervisor(supervisor)
     }
 
     pub fn for_test() -> Self {
@@ -792,12 +834,82 @@ pub fn select_game_directory(
         .installations
         .lock()
         .map_err(|_| state_unavailable())?
-        .insert(installation_id, InstallationRecord { path: canonical });
+        .insert(installation_id, InstallationRecord { path: canonical.clone() });
+    #[cfg(feature = "local-staff-test")]
+    state.configure_local_world_for_installation(&canonical)?;
+    let selected_path = state.installation_path(installation_id)?;
+    persist_selected_installation(&selected_path)?;
     Ok(Some(SelectedInstallation {
         installation_id: installation_id.to_string(),
         skyrim_runtime: None,
         skse_runtime: None,
     }))
+}
+
+#[tauri::command]
+pub fn restore_game_directory(
+    state: State<'_, LauncherState>,
+) -> Result<Option<SelectedInstallation>, CommandError> {
+    let Some(path) = load_selected_installation()? else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(path).map_err(|_| {
+        CommandError::safe(
+            CommandErrorCode::InstallationInvalid,
+            "The saved Skyrim installation is unavailable.",
+        )
+    })?;
+    if !canonical.is_dir() || !canonical.join("SkyrimSE.exe").is_file() {
+        return Ok(None);
+    }
+    let installation_id = Uuid::new_v4();
+    state
+        .installations
+        .lock()
+        .map_err(|_| state_unavailable())?
+        .insert(installation_id, InstallationRecord { path: canonical.clone() });
+    #[cfg(feature = "local-staff-test")]
+    state.configure_local_world_for_installation(&canonical)?;
+    Ok(Some(SelectedInstallation {
+        installation_id: installation_id.to_string(),
+        skyrim_runtime: None,
+        skse_runtime: None,
+    }))
+}
+
+fn local_state_path() -> Result<PathBuf, CommandError> {
+    let root = std::env::var_os("LOCALAPPDATA").ok_or_else(state_unavailable)?;
+    Ok(PathBuf::from(root)
+        .join("Kingdoms of Veloria Launcher")
+        .join("local-state.json"))
+}
+
+fn persist_selected_installation(path: &std::path::Path) -> Result<(), CommandError> {
+    let destination = local_state_path()?;
+    let parent = destination.parent().ok_or_else(state_unavailable)?;
+    std::fs::create_dir_all(parent).map_err(|_| state_unavailable())?;
+    let payload = serde_json::to_vec(&SavedInstallation {
+        schema_version: 1,
+        game_root: path.to_owned(),
+    })
+    .map_err(|_| state_unavailable())?;
+    let temporary = parent.join(format!(".local-state-{}.tmp", Uuid::new_v4()));
+    std::fs::write(&temporary, payload).map_err(|_| state_unavailable())?;
+    crate::repair::atomic_replace(&temporary, &destination).map_err(|_| state_unavailable())
+}
+
+fn load_selected_installation() -> Result<Option<PathBuf>, CommandError> {
+    let source = local_state_path()?;
+    if !source.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(source).map_err(|_| state_unavailable())?;
+    let saved: SavedInstallation =
+        serde_json::from_slice(&bytes).map_err(|_| state_unavailable())?;
+    if saved.schema_version != 1 {
+        return Err(state_unavailable());
+    }
+    Ok(Some(saved.game_root))
 }
 
 #[tauri::command]
@@ -914,13 +1026,19 @@ async fn local_world_request(
     state: &LauncherState,
     intent: LocalWorldIntent,
 ) -> Result<LocalWorldSnapshot, CommandError> {
-    let client = state
-        .local_world_control
+    let supervisor = state
+        .local_world_supervisor
         .lock()
         .map_err(|_| state_unavailable())?
         .clone()
         .ok_or_else(state_unavailable)?;
-    client.request(intent).await.map_err(|_| state_unavailable())
+    let snapshot = match intent {
+        LocalWorldIntent::Snapshot => supervisor.snapshot().await,
+        LocalWorldIntent::Start => supervisor.start().await,
+        LocalWorldIntent::Retry => supervisor.retry().await,
+        LocalWorldIntent::Stop => supervisor.stop().await,
+    };
+    snapshot.map_err(|_| state_unavailable())
 }
 
 #[cfg(feature = "local-staff-test")]
@@ -945,6 +1063,87 @@ pub async fn retry_local_world(state: State<'_, LauncherState>) -> Result<LocalW
 #[tauri::command]
 pub async fn stop_local_world(state: State<'_, LauncherState>) -> Result<LocalWorldSnapshot, CommandError> {
     local_world_request(&state, LocalWorldIntent::Stop).await
+}
+
+#[cfg(feature = "local-staff-test")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalStaffProvisioningResult {
+    accounts: [&'static str; 2],
+}
+
+#[cfg(feature = "local-staff-test")]
+fn provision_local_staff_process(
+    mut alice_password: String,
+    mut bob_password: String,
+) -> Result<LocalStaffProvisioningResult, CommandError> {
+    let result = (|| {
+        if alice_password.len() > 1024 || bob_password.len() > 1024 {
+            return Err(CommandError::safe(CommandErrorCode::InputInvalid, "The test passwords are invalid."));
+        }
+        let executable = std::env::current_exe().map_err(|_| state_unavailable())?;
+        let install_root = executable.parent().ok_or_else(state_unavailable)?;
+        let node = install_root.join("local-world-runtime/node-v22.23.2-win-x64/node.exe");
+        let backend = install_root.join("local-world-runtime/backend");
+        let entrypoint = backend.join("scripts/provision-local-staff.mjs");
+        if !node.is_file() || !entrypoint.is_file() {
+            return Err(state_unavailable());
+        }
+        let app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(state_unavailable)?;
+        let secrets = crate::local_world::runtime::RuntimeSecretsStore::new(&app_data)
+            .and_then(|store| store.load_or_create())
+            .map_err(|_| state_unavailable())?;
+        let database_url = format!(
+            "mysql://veloria_staff:{}@127.0.0.1:3306/veloria_staff_alpha",
+            secrets.database_password(),
+        );
+        let records = [
+            serde_json::json!({"characterName":"StaffAlice","password":&alice_password}),
+            serde_json::json!({"characterName":"StaffBob","password":&bob_password}),
+        ];
+        let mut command = Command::new(node);
+        command.arg(entrypoint)
+            .current_dir(backend)
+            .env_clear()
+            .env("DATABASE_URL", database_url)
+            .env("NODE_ENV", "development")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for inherited in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(inherited) {
+                command.env(inherited, value);
+            }
+        }
+        let mut child = command.spawn().map_err(|_| state_unavailable())?;
+        {
+            let input = child.stdin.as_mut().ok_or_else(state_unavailable)?;
+            for record in records {
+                serde_json::to_writer(&mut *input, &record).map_err(|_| state_unavailable())?;
+                input.write_all(b"\n").map_err(|_| state_unavailable())?;
+            }
+        }
+        let status = child.wait().map_err(|_| state_unavailable())?;
+        if !status.success() {
+            return Err(CommandError::safe(
+                CommandErrorCode::LocalStaffProvisioningFailed,
+                "The local test accounts could not be created. They may already be configured.",
+            ));
+        }
+        Ok(LocalStaffProvisioningResult { accounts: ["StaffAlice", "StaffBob"] })
+    })();
+    alice_password.zeroize();
+    bob_password.zeroize();
+    result
+}
+
+#[cfg(feature = "local-staff-test")]
+#[tauri::command]
+pub fn provision_local_staff(
+    alice_password: String,
+    bob_password: String,
+) -> Result<LocalStaffProvisioningResult, CommandError> {
+    provision_local_staff_process(alice_password, bob_password)
 }
 
 #[tauri::command]
@@ -1070,7 +1269,11 @@ pub async fn repair_installation(
         allowed_ports: state.trust.allowed_download_ports.clone(),
         allow_loopback_http: state.trust.allow_loopback_http,
     };
-    let client = build_download_client(&download_policy).map_err(|_| repair_failed())?;
+    let client = if state.local_runtime.is_none() {
+        Some(build_download_client(&download_policy).map_err(|_| repair_failed())?)
+    } else {
+        None
+    };
     let repairable: Vec<_> = stored
         .report
         .components
@@ -1095,9 +1298,22 @@ pub async fn repair_installation(
             expected_size: asset.size,
             expected_sha256: asset.sha256.clone(),
         };
-        repair_asset(&client, &download_policy, request, &asset.download_url)
+        if let Some(runtime) = state.local_runtime.as_ref() {
+            runtime
+                .bundled_release
+                .install_asset(&installation, asset)
+                .await
+                .map_err(|_| repair_failed())?;
+        } else {
+            repair_asset(
+                client.as_ref().ok_or_else(repair_failed)?,
+                &download_policy,
+                request,
+                &asset.download_url,
+            )
             .await
             .map_err(|_| repair_failed())?;
+        }
         send_progress(
             &progress,
             sequencer.next(ProgressStage::Promoting, index as u64 + 1, total),
@@ -1320,20 +1536,14 @@ async fn load_manifest_payload(state: &LauncherState) -> Result<(Vec<u8>, Vec<u8
             include_bytes!("../../public/manifest-v2.sig").to_vec(),
         ));
     };
-    let signature_url = runtime
-        .manifest_url
-        .join("manifest-v2.sig")
+    let manifest = runtime
+        .bundled_release
+        .read_manifest()
         .map_err(|_| manifest_rejected())?;
-    let manifest = fetch_bounded(
-        &runtime.manifest_client,
-        runtime.manifest_url.clone(),
-        512 * 1024,
-    )
-    .await?;
-    let signature = fetch_bounded(&runtime.manifest_client, signature_url, 64).await?;
-    if signature.len() != 64 {
-        return Err(manifest_rejected());
-    }
+    let signature = runtime
+        .bundled_release
+        .read_signature()
+        .map_err(|_| manifest_rejected())?;
     Ok((manifest, signature))
 }
 
@@ -1364,36 +1574,6 @@ fn evaluate_readiness(
             report,
         ))
     }
-}
-
-async fn fetch_bounded(
-    client: &reqwest::Client,
-    url: url::Url,
-    maximum: usize,
-) -> Result<Vec<u8>, CommandError> {
-    let response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/octet-stream")
-        .send()
-        .await
-        .map_err(|_| manifest_rejected())?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > maximum as u64)
-    {
-        return Err(manifest_rejected());
-    }
-    let mut payload = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| manifest_rejected())?;
-        if payload.len().saturating_add(chunk.len()) > maximum {
-            return Err(manifest_rejected());
-        }
-        payload.extend_from_slice(&chunk);
-    }
-    Ok(payload)
 }
 
 fn store_verification(

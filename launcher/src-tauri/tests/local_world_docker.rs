@@ -3,8 +3,17 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use veloria_launcher_lib::local_world::docker::{
-    DockerCommandOutput, DockerCommandRunner, DockerProbeState, DockerStack,
+    is_supported_docker_product_version, DockerCommandOutput, DockerCommandRunner,
+    DockerProbeState, DockerStack,
 };
+
+#[test]
+fn accepts_the_verified_docker_29_7_maintenance_line_only() {
+    assert!(is_supported_docker_product_version("29.7.2"));
+    assert!(is_supported_docker_product_version("29.7.9"));
+    assert!(!is_supported_docker_product_version("29.8.0"));
+    assert!(!is_supported_docker_product_version("129.7.2"));
+}
 
 #[derive(Default)]
 struct FakeRunner {

@@ -147,10 +147,10 @@ describe("local staff credential provisioning", () => {
 
   it("rejects non-loopback or wrong-database URLs and a pool connected to another database", async () => {
     expect(() => validateLocalStaffDatabaseUrl(
-      "mysql://staff:secret@localhost:33306/veloria_staff_alpha",
+      "mysql://staff:secret@localhost:3306/veloria_staff_alpha",
     )).toThrow("local_staff_database_invalid");
     expect(() => validateLocalStaffDatabaseUrl(
-      "mysql://staff:secret@127.0.0.1:33306/not_veloria",
+      "mysql://staff:secret@127.0.0.1:3306/not_veloria",
     )).toThrow("local_staff_database_invalid");
 
     await expect(provisionLocalStaff(database.pool, [

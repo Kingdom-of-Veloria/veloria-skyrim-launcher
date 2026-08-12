@@ -56,8 +56,6 @@ $prerequisitePackage = Join-Path $workingBase 'local-skymp-package'
 $veloriaServerPackage = Join-Path $workingBase 'local-veloria-server-package'
 $backendRuntime = Join-Path $workingBase 'local-backend-runtime'
 $skympServerRuntime = Join-Path $workingBase 'local-skymp-server-runtime'
-$sidecarDirectory = Join-Path $repositoryRoot 'launcher\src-tauri\binaries'
-$sidecarStaged = Join-Path $sidecarDirectory 'local-world-host-x86_64-pc-windows-msvc.exe'
 $runtimeRoot = Join-Path $releaseRoot 'local-world-runtime'
 if (Test-Path -LiteralPath $releaseRoot) { throw 'local_release_output_exists' }
 if (Test-Path -LiteralPath $clientPackage) { throw 'local_client_package_exists' }
@@ -107,14 +105,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'local_capsule_failed' }
     $profile = Join-Path $releaseRoot 'local-test-profile.json'
     $env:VELORIA_LOCAL_TEST_PROFILE_PATH = $profile
-    Push-Location (Join-Path $repositoryRoot 'launcher\src-tauri')
-    try {
-        & cargo build --release --features local-staff-test --bin local-world-host
-        if ($LASTEXITCODE -ne 0) { throw 'local_world_host_build_failed' }
-    } finally { Pop-Location }
-    New-Item -ItemType Directory -Force -Path $sidecarDirectory | Out-Null
-    Copy-Item -LiteralPath (Join-Path $repositoryRoot 'launcher\src-tauri\target\release\local-world-host.exe') -Destination $sidecarStaged
-    $sidecarSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sidecarStaged).Hash.ToLowerInvariant()
     New-Item -ItemType Directory -Path $runtimeRoot | Out-Null
     Copy-Item -LiteralPath (Join-Path $backendRuntime 'backend') -Destination (Join-Path $runtimeRoot 'backend') -Recurse
     Copy-Item -LiteralPath (Join-Path $skympServerRuntime 'server') -Destination (Join-Path $runtimeRoot 'skymp') -Recurse
@@ -153,20 +143,17 @@ try {
     $localResourceConfig = Join-Path $releaseRoot 'tauri-local-resources.json'
     [IO.File]::WriteAllText(
         $localResourceConfig,
-        (@{ bundle = @{ resources = $resourceMap; externalBin = @('binaries/local-world-host') } } | ConvertTo-Json -Depth 6 -Compress),
+        (@{ bundle = @{ resources = $resourceMap } } | ConvertTo-Json -Depth 6 -Compress),
         [Text.UTF8Encoding]::new($false)
     )
     Push-Location (Join-Path $repositoryRoot 'launcher')
     try {
-        $env:VELORIA_PACKAGE_LOCAL_WORLD = '1'
-        $env:VELORIA_LOCAL_WORLD_HOST_SHA256 = $sidecarSha256
         & $node $pnpm tauri build --config $localResourceConfig --bundles nsis --features local-staff-test
         if ($LASTEXITCODE -ne 0) { throw 'local_launcher_build_failed' }
         & powershell -NoProfile -ExecutionPolicy Bypass -File '.\scripts\audit-installer.ps1' -LocalReleaseRoot $releaseRoot
         if ($LASTEXITCODE -ne 0) { throw 'local_installer_audit_failed' }
     } finally {
         $env:VELORIA_PACKAGE_LOCAL_WORLD = $null
-        $env:VELORIA_LOCAL_WORLD_HOST_SHA256 = $null
         Pop-Location
     }
     if (Get-ChildItem -LiteralPath $releaseRoot -Recurse -Filter '*.pem') {
@@ -176,7 +163,7 @@ try {
         (Get-FileHash -Algorithm SHA256 -LiteralPath $productionManifest).Hash -ne $manifestBefore -or
         (Get-FileHash -Algorithm SHA256 -LiteralPath $productionSignature).Hash -ne $signatureBefore
     ) { throw 'production_launcher_trust_changed' }
-    $installerPath = Join-Path $repositoryRoot 'launcher\src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.34_x64-setup.exe'
+    $installerPath = Join-Path $repositoryRoot 'launcher\src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe'
     $installer = Get-Item -LiteralPath $installerPath -ErrorAction SilentlyContinue
     if ($null -eq $installer) { throw 'local_installer_missing' }
     $evidence = @{
@@ -195,8 +182,5 @@ try {
         [Text.UTF8Encoding]::new($false)
     )
 } finally {
-    if (Test-Path -LiteralPath $sidecarStaged -PathType Leaf) {
-        Remove-Item -LiteralPath $sidecarStaged -Force
-    }
     $env:VELORIA_LOCAL_TEST_PROFILE_PATH = $null
 }

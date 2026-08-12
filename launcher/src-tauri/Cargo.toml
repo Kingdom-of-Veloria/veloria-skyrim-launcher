@@ -1,6 +1,6 @@
 [package]
 name = "veloria-launcher"
-version = "0.0.34"
+version = "0.0.35"
 default-run = "veloria-launcher"
 description = "Kingdoms of Veloria launcher integrity foundation"
 edition = "2021"
@@ -45,7 +45,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [build-dependencies]
 tauri-build = "2"
-sha2 = "0.10"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }

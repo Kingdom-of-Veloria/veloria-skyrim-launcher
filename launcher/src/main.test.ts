@@ -94,6 +94,7 @@ function fakeBridge(overrides: Partial<LauncherBridge> = {}): LauncherBridge {
     startLocalWorld: vi.fn(async () => readyLocalWorld()),
     retryLocalWorld: vi.fn(async () => readyLocalWorld()),
     stopLocalWorld: vi.fn(async () => stoppedLocalWorld()),
+    provisionLocalStaff: vi.fn(async () => ({ accounts: ["StaffAlice", "StaffBob"] as [string, string] })),
     ...overrides,
   };
 }
@@ -470,6 +471,34 @@ describe("launcher interface", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("Fastify BackendReady"));
   });
 
+  it("automatically verifies installed Veloria files after the Local World becomes ready", async () => {
+    const verifyInstallation = vi.fn()
+      .mockRejectedValueOnce(new Error("Local artifact server is offline."))
+      .mockResolvedValue(validSummary);
+    renderLauncher(fakeBridge({
+      restoreSession: vi.fn(async () => null),
+      getLocalWorld: vi.fn(async () => stoppedLocalWorld()),
+      startLocalWorld: vi.fn(async () => readyLocalWorld()),
+      scanPrerequisites: vi.fn(async () => ({
+        gates: [],
+        managedFilesPresent: true,
+      })),
+      verifyInstallation,
+    }), root());
+    await click("Select Skyrim");
+    await vi.waitFor(() => expect(verifyInstallation).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Local artifact server is offline."));
+    await vi.waitFor(() => expect(
+      [...document.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "Start")?.disabled,
+    ).toBe(false));
+
+    await click("Start");
+
+    await vi.waitFor(() => expect(verifyInstallation).toHaveBeenCalledTimes(2));
+    expect(verifyInstallation).toHaveBeenLastCalledWith("installation-1", expect.any(Function));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("All required managed files passed verification"));
+  });
+
   it("waits for the local backend before restoring a remembered account", async () => {
     let resolveWorld!: (value: Awaited<ReturnType<LauncherBridge["getLocalWorld"]>>) => void;
     const getLocalWorld = vi.fn(() => new Promise<Awaited<ReturnType<LauncherBridge["getLocalWorld"]>>>(
@@ -492,6 +521,26 @@ describe("launcher interface", () => {
     expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("StaffAlice");
     expect(document.querySelector('[data-testid="account-card"]')?.textContent).toContain("Sign out");
     expect(document.querySelector('[data-field="password"]')).toBeNull();
+  });
+
+  it("creates the two local staff accounts without persisting either password in the UI", async () => {
+    const provisionLocalStaff = vi.fn(async () => ({ accounts: ["StaffAlice", "StaffBob"] as [string, string] }));
+    renderLauncher(fakeBridge({ restoreSession: vi.fn(async () => null), provisionLocalStaff }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("First-time test account setup"));
+    const alice = document.querySelector('[data-field="alice-password"]') as HTMLInputElement;
+    const bob = document.querySelector('[data-field="bob-password"]') as HTMLInputElement;
+    alice.value = "Local Alice test password 2026!";
+    bob.value = "Local Bob test password 2026!";
+    (document.querySelector('[data-action="provision-staff"]') as HTMLFormElement)
+      .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => expect(provisionLocalStaff).toHaveBeenCalledWith(
+      "Local Alice test password 2026!",
+      "Local Bob test password 2026!",
+    ));
+    expect(alice.value).toBe("");
+    expect(bob.value).toBe("");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("StaffAlice and StaffBob are ready"));
   });
 
   it("does not fail a successful selection when remembered-session restore is unavailable", async () => {

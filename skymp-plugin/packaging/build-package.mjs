@@ -10,13 +10,13 @@ function digest(contents) {
   return createHash("sha256").update(contents).digest("hex");
 }
 
-async function bundle(entryPoint, platform, external) {
+async function bundle(entryPoint, platform, external, format = "esm") {
   const result = await build({
     entryPoints: [resolve(packageRoot, entryPoint)],
     bundle: true,
     write: false,
     platform,
-    format: "esm",
+    format,
     target: "es2024",
     external,
     sourcemap: false,
@@ -24,6 +24,10 @@ async function bundle(entryPoint, platform, external) {
     charset: "utf8",
     treeShaking: true,
     logLevel: "silent",
+    ...(format === "cjs" ? {
+      define: { "import.meta.url": "import_meta_url" },
+      banner: { js: 'const import_meta_url = require("node:url").pathToFileURL(__filename).href;' },
+    } : {}),
   });
   if (result.outputFiles.length !== 1) throw new Error("package_bundle_invalid");
   return result.outputFiles[0].contents;
@@ -42,6 +46,7 @@ export async function buildPackageInMemory({ sourceDateEpoch } = {}) {
     "src/server/packaged-entry.ts",
     "node",
     [],
+    "cjs",
   );
   const settings = await readFile(resolve(packageRoot, "packaging/VeloriaBridge-settings.txt"));
   const entries = [

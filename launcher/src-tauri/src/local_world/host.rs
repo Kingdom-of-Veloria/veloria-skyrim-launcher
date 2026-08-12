@@ -10,7 +10,87 @@ use super::contracts::{LocalComponentId, LocalWorldIntent, LocalWorldSnapshot};
 use super::docker::{DirectDockerCommandRunner, DockerComponentAdapter, DockerStack};
 use super::runtime::{RuntimeLayout, RuntimeSecretsStore};
 use super::supervisor::{FastifyLocalAdapter, InstalledSkyMpAdapter, LocalComponentAdapter, LocalWorldSupervisor};
+use super::xampp::{XamppLayout, XamppMariaDbAdapter};
 use crate::local_profile::LocalTestProfile;
+
+#[derive(Debug, Clone)]
+pub struct PreparedSkyMpRuntime {
+    working_directory: PathBuf,
+    entrypoint: PathBuf,
+    settings_path: PathBuf,
+}
+
+impl PreparedSkyMpRuntime {
+    pub fn working_directory(&self) -> PathBuf { self.working_directory.clone() }
+    pub fn entrypoint(&self) -> PathBuf { self.entrypoint.clone() }
+    pub fn settings_path(&self) -> PathBuf { self.settings_path.clone() }
+}
+
+fn copy_runtime_tree(source: &Path, destination: &Path) -> Result<(), LocalWorldControlError> {
+    std::fs::create_dir_all(destination).map_err(|_| LocalWorldControlError::Unavailable)?;
+    for entry in std::fs::read_dir(source).map_err(|_| LocalWorldControlError::Unavailable)? {
+        let entry = entry.map_err(|_| LocalWorldControlError::Unavailable)?;
+        let kind = entry.file_type().map_err(|_| LocalWorldControlError::Unavailable)?;
+        let target = destination.join(entry.file_name());
+        if kind.is_symlink() {
+            return Err(LocalWorldControlError::Invalid);
+        }
+        if kind.is_dir() {
+            copy_runtime_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).map_err(|_| LocalWorldControlError::Unavailable)?;
+        } else {
+            return Err(LocalWorldControlError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub fn prepare_skymp_runtime(
+    signed_source: &Path,
+    state_root: &Path,
+    skyrim_data: &Path,
+) -> Result<PreparedSkyMpRuntime, LocalWorldControlError> {
+    let source = std::fs::canonicalize(signed_source).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let data = std::fs::canonicalize(skyrim_data).map_err(|_| LocalWorldControlError::Unavailable)?;
+    if !source.is_dir() || !data.is_dir() {
+        return Err(LocalWorldControlError::Invalid);
+    }
+    for master in ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"] {
+        if !data.join(master).is_file() {
+            return Err(LocalWorldControlError::Invalid);
+        }
+    }
+
+    std::fs::create_dir_all(state_root).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let destination = state_root.join("skymp-runtime");
+    let temporary = state_root.join(format!(".skymp-runtime-{}.tmp", uuid::Uuid::new_v4()));
+    copy_runtime_tree(&source, &temporary)?;
+    let settings = serde_json::json!({
+        "port": 7777,
+        "maxPlayers": 8,
+        "name": "Kingdoms of Veloria Local Staff Test",
+        "gamemodePath": "./VeloriaBridgeServer.js",
+        "loadOrder": [],
+        "dataDir": data.to_string_lossy(),
+        "offlineMode": true
+    });
+    std::fs::write(
+        temporary.join("server-settings.json"),
+        serde_json::to_vec(&settings).map_err(|_| LocalWorldControlError::Invalid)?,
+    ).map_err(|_| LocalWorldControlError::Unavailable)?;
+    if destination.exists() {
+        std::fs::remove_dir_all(&destination).map_err(|_| LocalWorldControlError::Unavailable)?;
+    }
+    std::fs::rename(&temporary, &destination).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let entrypoint = destination.join("dist_back/skymp5-server.js");
+    let settings_path = destination.join("server-settings.json");
+    if !entrypoint.is_file() || !destination.join("VeloriaBridgeServer.js").is_file() {
+        return Err(LocalWorldControlError::Invalid);
+    }
+    Ok(PreparedSkyMpRuntime { working_directory: destination, entrypoint, settings_path })
+}
 
 #[derive(Debug, Clone)]
 pub struct InstalledHostLayout {
@@ -26,8 +106,11 @@ impl InstalledHostLayout {
         let required = [
             runtime_root.join("backend/dist/local-staff/server.js"),
             runtime_root.join("backend/scripts/run-migrations.mjs"),
+            runtime_root.join("backend/scripts/seed-local-canary.mjs"),
             runtime_root.join("backend/scripts/provision-local-bridge.mjs"),
-            runtime_root.join("backend/src/db/migrations/001_accounts.sql"),
+            runtime_root.join("backend/scripts/provision-local-staff.mjs"),
+            runtime_root.join("backend/src/local-staff/local-canary.sql"),
+            runtime_root.join("backend/src/db/migrations/001_unified_accounts.sql"),
             runtime_root.join("skymp/dist_back/skymp5-server.js"),
             runtime_root.join("skymp/VeloriaBridgeServer.js"),
             runtime_root.join("skymp/server-settings.json"),
@@ -76,12 +159,44 @@ pub async fn run_installed() -> Result<(), LocalWorldControlError> {
     let executable = std::env::current_exe().map_err(|_| LocalWorldControlError::Unavailable)?;
     let install_root = executable.parent().ok_or(LocalWorldControlError::Unavailable)?;
     let app_data = current_user_local_app_data()?;
-    let installed = InstalledHostLayout::from_roots(install_root, &app_data)?;
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(app_data.join("Kingdoms of Veloria Launcher/local-state.json"))
+            .map_err(|_| LocalWorldControlError::Unavailable)?,
+    )
+    .map_err(|_| LocalWorldControlError::Invalid)?;
+    let game_root = saved
+        .get("gameRoot")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(LocalWorldControlError::Invalid)?;
+    let supervisor = build_installed_supervisor(
+        install_root,
+        &app_data,
+        &Path::new(game_root).join("Data"),
+    )?;
+    let secrets = RuntimeSecretsStore::new(&app_data)
+        .map_err(|_| LocalWorldControlError::Unavailable)?
+        .load_or_create()
+        .map_err(|_| LocalWorldControlError::Invalid)?;
+    serve(supervisor, Arc::new(secrets.instance_nonce().to_owned())).await
+}
+
+pub fn build_installed_supervisor(
+    install_root: &Path,
+    app_data: &Path,
+    skyrim_data: &Path,
+) -> Result<Arc<LocalWorldSupervisor>, LocalWorldControlError> {
+    let installed = InstalledHostLayout::from_roots(install_root, &app_data).map_err(|error| {
+        eprintln!("local_world_installed_layout_unavailable");
+        error
+    })?;
     let runtime = RuntimeLayout::from_signed_inventory(&installed.runtime_root, &app_data)
         .map_err(|_| LocalWorldControlError::Invalid)?;
     let profile = LocalTestProfile::embedded(chrono::Utc::now())
         .map_err(|_| LocalWorldControlError::Invalid)?;
-    let secrets_store = RuntimeSecretsStore::new(&app_data).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let secrets_store = RuntimeSecretsStore::new(&app_data).map_err(|_| {
+        eprintln!("local_world_secret_store_unavailable");
+        LocalWorldControlError::Unavailable
+    })?;
     let secrets = secrets_store.load_or_create().map_err(|_| LocalWorldControlError::Invalid)?;
     let environment_file = secrets_store.write_environment(&secrets).map_err(|_| LocalWorldControlError::Invalid)?;
     let state_root = runtime.state_root().to_owned();
@@ -94,10 +209,13 @@ pub async fn run_installed() -> Result<(), LocalWorldControlError> {
         PathBuf::from(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"),
         runtime.compose_path().to_owned(), environment_file, secrets.instance_id(),
         Arc::new(DirectDockerCommandRunner),
-    ).map_err(|_| LocalWorldControlError::Unavailable)?);
+    ).map_err(|_| {
+        eprintln!("local_world_docker_contract_unavailable");
+        LocalWorldControlError::Unavailable
+    })?);
 
     let database_url = format!(
-        "mysql://veloria_staff:{}@127.0.0.1:33306/veloria_staff_alpha",
+        "mysql://veloria_staff:{}@127.0.0.1:3306/veloria_staff_alpha",
         secrets.database_password(),
     );
     let server_keys = secret_root.join("server-keys.json");
@@ -120,29 +238,35 @@ pub async fn run_installed() -> Result<(), LocalWorldControlError> {
     let node = installed.runtime_root.join("node-v22.23.2-win-x64/node.exe");
     let backend = installed.runtime_root.join("backend");
     let skymp = installed.runtime_root.join("skymp");
+    let prepared_skymp = prepare_skymp_runtime(&skymp, &state_root, skyrim_data)?;
     let artifact_resources = resources_from_routes(&installed.release_root, profile.artifact_routes())
         .map_err(|_| LocalWorldControlError::Invalid)?;
     let adapters: Vec<Arc<dyn LocalComponentAdapter>> = vec![
-        Arc::new(DockerComponentAdapter::new(docker.clone(), LocalComponentId::MariaDb)
-            .map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(XamppMariaDbAdapter::new(
+            XamppLayout::from_root(Path::new(r"C:\xampp")).map_err(|_| {
+                eprintln!("local_world_xampp_unavailable");
+                LocalWorldControlError::Unavailable
+            })?,
+            secrets.database_password().to_owned(),
+        ).map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(DockerComponentAdapter::new(docker, LocalComponentId::Redis)
             .map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(FastifyLocalAdapter::new_installed(
             node.clone(), installed.backend_entrypoint(), backend.join("scripts/run-migrations.mjs"),
+            backend.join("scripts/seed-local-canary.mjs"),
             backend.join("scripts/provision-local-bridge.mjs"), backend.clone(),
             secrets.instance_nonce().to_owned(), backend_environment, log_root.clone(),
         ).map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(ArtifactServerAdapter::new(artifact_resources, secrets.instance_nonce().to_owned())
             .map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(InstalledSkyMpAdapter::new(
-            node, installed.skymp_entrypoint(), skymp.join("server-settings.json"), skymp,
+            node, prepared_skymp.entrypoint(), prepared_skymp.settings_path(), prepared_skymp.working_directory(),
             server_keys, state_root.clone(), "018f0000-0000-7000-8000-000000000001".to_owned(),
             secrets.instance_nonce().to_owned(), log_root,
         ).map_err(|_| LocalWorldControlError::Invalid)?),
     ];
-    let supervisor = Arc::new(LocalWorldSupervisor::new(adapters, Duration::from_secs(45))
-        .map_err(|_| LocalWorldControlError::Invalid)?);
-    serve(supervisor, Arc::new(secrets.instance_nonce().to_owned())).await
+    Ok(Arc::new(LocalWorldSupervisor::new(adapters, Duration::from_secs(45))
+        .map_err(|_| LocalWorldControlError::Invalid)?))
 }
 
 pub async fn dispatch_intent(
@@ -158,6 +282,14 @@ pub async fn dispatch_intent(
     snapshot.map_err(|_| LocalWorldControlError::Unavailable)
 }
 
+#[doc(hidden)]
+pub fn should_retry_control_server(
+    error: LocalWorldControlError,
+    stop_requested: bool,
+) -> bool {
+    !stop_requested && error == LocalWorldControlError::Unavailable
+}
+
 #[cfg(windows)]
 pub async fn serve(
     supervisor: Arc<LocalWorldSupervisor>,
@@ -170,7 +302,7 @@ pub async fn serve(
         let supervisor = supervisor.clone();
         let nonce = instance_nonce.clone();
         let stop = stop_requested.clone();
-        windows_pipe::serve_one(move |frame| async move {
+        let result = windows_pipe::serve_one(move |frame| async move {
             let request = decode_control_request(&frame, &nonce)?;
             let snapshot = dispatch_intent(&supervisor, request.intent).await?;
             if request.intent == LocalWorldIntent::Stop {
@@ -178,9 +310,19 @@ pub async fn serve(
             }
             serde_json::to_vec(&snapshot).map_err(|_| LocalWorldControlError::Invalid)
         })
-        .await?;
+        .await;
+        if let Err(error) = result {
+            eprintln!("local_world_control_cycle_failed:{error}");
+        }
         if stop_requested.load(Ordering::SeqCst) {
-            return Ok(());
+            return result.or(Ok(()));
+        }
+        if let Err(error) = result {
+            if should_retry_control_server(error, false) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            return Err(error);
         }
     }
 }

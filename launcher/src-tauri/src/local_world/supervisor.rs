@@ -125,7 +125,9 @@ impl SkyMpLaunchContract {
             || settings.gamemode_path != "./VeloriaBridgeServer.js"
             || settings.name != "Kingdoms of Veloria Local Staff Test"
             || settings.max_players != 8
-            || settings.data_dir != "./data"
+            || !Path::new(&settings.data_dir).is_absolute()
+            || ["Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"]
+                .iter().any(|master| !Path::new(&settings.data_dir).join(master).is_file())
             || !settings.load_order.is_empty()
             || !working_directory.join("VeloriaBridgeServer.js").is_file()
         {
@@ -209,21 +211,28 @@ impl SkyMpLocalAdapter {
     }
 
     async fn strong_probe(&self) -> Result<(), LocalWorldError> {
-        let tcp_available = tokio::net::TcpStream::connect(("127.0.0.1", self.contract.port))
-            .await.is_ok();
         let bytes = tokio::fs::read(self.contract.readiness_receipt_path())
             .await.map_err(|_| LocalWorldError::AdapterContractInvalid)?;
-        validate_skymp_readiness_receipt(&self.contract, tcp_available, &bytes)
+        let pid = verified_skymp_readiness_pid(&self.contract, true, &bytes)?;
+        if super::process::expected_process_is_running(pid, &self.contract.node_executable) {
+            Ok(())
+        } else {
+            Err(LocalWorldError::AdapterContractInvalid)
+        }
     }
 
     async fn verified_pid(&self) -> Result<u32, LocalWorldError> {
-        let tcp_available = tokio::net::TcpStream::connect(("127.0.0.1", self.contract.port))
-            .await.is_ok();
         let bytes = tokio::fs::read(self.contract.readiness_receipt_path())
             .await.map_err(|_| LocalWorldError::AdapterContractInvalid)?;
-        verified_skymp_readiness_pid(&self.contract, tcp_available, &bytes)
+        let pid = verified_skymp_readiness_pid(&self.contract, true, &bytes)?;
+        if super::process::expected_process_is_running(pid, &self.contract.node_executable) {
+            Ok(pid)
+        } else {
+            Err(LocalWorldError::AdapterContractInvalid)
+        }
     }
 }
+
 
 #[async_trait]
 impl LocalComponentAdapter for SkyMpLocalAdapter {
@@ -406,6 +415,7 @@ pub struct FastifyLocalAdapter {
 
 struct FastifyInstalledRuntime {
     migration_entrypoint: PathBuf,
+    seed_entrypoint: PathBuf,
     environment: BTreeMap<String, String>,
     log_directory: PathBuf,
 }
@@ -465,6 +475,7 @@ impl FastifyLocalAdapter {
         node_executable: PathBuf,
         server_entrypoint: PathBuf,
         migration_entrypoint: PathBuf,
+        seed_entrypoint: PathBuf,
         provision_entrypoint: PathBuf,
         working_directory: PathBuf,
         instance_nonce: String,
@@ -473,6 +484,8 @@ impl FastifyLocalAdapter {
     ) -> Result<Self, LocalWorldError> {
         if migration_entrypoint.file_name().and_then(|value| value.to_str()) != Some("run-migrations.mjs")
             || !migration_entrypoint.starts_with(&working_directory)
+            || seed_entrypoint.file_name().and_then(|value| value.to_str()) != Some("seed-local-canary.mjs")
+            || !seed_entrypoint.starts_with(&working_directory)
             || !log_directory.is_absolute()
         {
             return Err(LocalWorldError::AdapterContractInvalid);
@@ -482,7 +495,7 @@ impl FastifyLocalAdapter {
             instance_nonce,
         )?;
         adapter.installed_runtime = Some(FastifyInstalledRuntime {
-            migration_entrypoint, environment, log_directory,
+            migration_entrypoint, seed_entrypoint, environment, log_directory,
         });
         Ok(adapter)
     }
@@ -520,6 +533,12 @@ impl LocalComponentAdapter for FastifyLocalAdapter {
             run_direct_in_with_environment(
                 &self.node_executable,
                 &[runtime.migration_entrypoint.to_string_lossy().into_owned()],
+                &self.working_directory,
+                &migration_environment,
+            ).map_err(|_| LocalWorldError::StartFailed)?;
+            run_direct_in_with_environment(
+                &self.node_executable,
+                &[runtime.seed_entrypoint.to_string_lossy().into_owned()],
                 &self.working_directory,
                 &migration_environment,
             ).map_err(|_| LocalWorldError::StartFailed)?;
