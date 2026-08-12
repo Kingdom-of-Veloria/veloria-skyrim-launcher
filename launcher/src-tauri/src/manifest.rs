@@ -25,6 +25,7 @@ pub enum ErrorCode {
     ManifestPathCollision,
     ManifestIgnoredPathOverlap,
     ManifestPrerequisiteBundleInvalid,
+    ManifestRuntimeBundleInvalid,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +74,8 @@ pub struct VerifiedManifest {
     pub assets: Vec<ManagedAsset>,
     #[serde(default)]
     pub prerequisite_bundles: Vec<PrerequisiteBundle>,
+    #[serde(default)]
+    pub runtime_bundles: Vec<RuntimeBundle>,
     pub compatibility_rules: Vec<CompatibilityRule>,
     pub ignored_patterns: Vec<String>,
 }
@@ -149,6 +152,17 @@ pub struct PrerequisiteBundleFile {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RuntimeBundle {
+    pub component_id: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub entry_point: Option<String>,
+    pub sha256: String,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -286,6 +300,7 @@ pub fn verify_and_parse_manifest(
     }
 
     validate_prerequisite_bundles(&manifest, trust)?;
+    validate_runtime_bundles(&manifest, trust)?;
 
     validate_no_case_collisions(manifest.assets.iter().map(|asset| asset.path.as_str())).map_err(
         |_| {
@@ -400,6 +415,55 @@ fn validate_prerequisite_bundles(
     Ok(())
 }
 
+fn validate_runtime_bundles(
+    manifest: &VerifiedManifest,
+    trust: &TrustPolicy,
+) -> Result<(), LauncherError> {
+    const MAX_BUNDLE_SIZE: u64 = 128 * 1024 * 1024;
+    const EXPECTED: [(&str, Option<&str>, &str); 3] = [
+        (
+            "local-world-compose",
+            None,
+            "/packages/local-world-compose.yaml",
+        ),
+        (
+            "skymp-server",
+            Some("server/dist_back/skymp5-server.js"),
+            "/packages/skymp-server.zip",
+        ),
+        (
+            "veloria-local-backend",
+            Some("backend/dist/local-staff/server.js"),
+            "/packages/veloria-local-backend.zip",
+        ),
+    ];
+
+    if manifest.runtime_bundles.is_empty() {
+        return Ok(());
+    }
+    if manifest.runtime_bundles.len() != EXPECTED.len() {
+        return Err(invalid_runtime_bundle());
+    }
+    for (bundle, (component_id, entry_point, route)) in
+        manifest.runtime_bundles.iter().zip(EXPECTED)
+    {
+        if bundle.component_id != component_id
+            || bundle.entry_point.as_deref() != entry_point
+            || bundle.size == 0
+            || bundle.size > MAX_BUNDLE_SIZE
+            || !is_sha256(&bundle.sha256)
+        {
+            return Err(invalid_runtime_bundle());
+        }
+        validate_approved_url(&bundle.download_url, trust)?;
+        let parsed = url::Url::parse(&bundle.download_url).map_err(|_| invalid_runtime_bundle())?;
+        if parsed.path() != route {
+            return Err(invalid_runtime_bundle());
+        }
+    }
+    Ok(())
+}
+
 fn validate_approved_url(url: &str, trust: &TrustPolicy) -> Result<(), LauncherError> {
     let parsed = url::Url::parse(url).map_err(|_| unapproved_download_url())?;
     let approved_scheme = parsed.scheme() == "https"
@@ -442,6 +506,13 @@ fn invalid_prerequisite_bundle() -> LauncherError {
     LauncherError::safe(
         ErrorCode::ManifestPrerequisiteBundleInvalid,
         "The signed prerequisite package is invalid.",
+    )
+}
+
+fn invalid_runtime_bundle() -> LauncherError {
+    LauncherError::safe(
+        ErrorCode::ManifestRuntimeBundleInvalid,
+        "The signed local-world runtime package is invalid.",
     )
 }
 

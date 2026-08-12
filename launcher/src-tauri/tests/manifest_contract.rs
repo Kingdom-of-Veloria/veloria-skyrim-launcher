@@ -83,6 +83,33 @@ fn manifest_with_prerequisite_bundle() -> serde_json::Value {
     value
 }
 
+fn manifest_with_runtime_bundles() -> serde_json::Value {
+    let mut value: serde_json::Value = serde_json::from_str(VALID_MANIFEST).unwrap();
+    value["runtime_bundles"] = serde_json::json!([
+        {
+            "componentId": "local-world-compose",
+            "downloadUrl": "https://cdn.kingdomsofveloria.com/packages/local-world-compose.yaml",
+            "sha256": "55".repeat(32),
+            "size": 1299
+        },
+        {
+            "componentId": "skymp-server",
+            "downloadUrl": "https://cdn.kingdomsofveloria.com/packages/skymp-server.zip",
+            "entryPoint": "server/dist_back/skymp5-server.js",
+            "sha256": "66".repeat(32),
+            "size": 3_284_158
+        },
+        {
+            "componentId": "veloria-local-backend",
+            "downloadUrl": "https://cdn.kingdomsofveloria.com/packages/veloria-local-backend.zip",
+            "entryPoint": "backend/dist/local-staff/server.js",
+            "sha256": "77".repeat(32),
+            "size": 4_862_892
+        }
+    ]);
+    value
+}
+
 fn verify_value(
     value: &serde_json::Value,
     signing_key: &SigningKey,
@@ -125,6 +152,30 @@ fn accepts_only_the_closed_signed_skymp_prerequisite_bundle_contract() {
         "skymp-client"
     );
     assert_eq!(manifest.prerequisite_bundles[0].files.len(), 3);
+}
+
+#[test]
+fn accepts_the_signed_local_world_runtime_bundle_contract() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    verify_value(&manifest_with_runtime_bundles(), &signing_key).unwrap();
+}
+
+#[test]
+fn rejects_runtime_bundles_outside_the_closed_local_world_contract() {
+    let signing_key = SigningKey::generate(&mut OsRng);
+    for mutation in ["component", "entry_point", "route", "digest", "size", "inventory"] {
+        let mut value = manifest_with_runtime_bundles();
+        match mutation {
+            "component" => value["runtime_bundles"][0]["componentId"] = serde_json::json!("unknown"),
+            "entry_point" => value["runtime_bundles"][1]["entryPoint"] = serde_json::json!("server/other.js"),
+            "route" => value["runtime_bundles"][2]["downloadUrl"] = serde_json::json!("https://cdn.kingdomsofveloria.com/packages/other.zip"),
+            "digest" => value["runtime_bundles"][0]["sha256"] = serde_json::json!("invalid"),
+            "size" => value["runtime_bundles"][0]["size"] = serde_json::json!(0),
+            "inventory" => { value["runtime_bundles"].as_array_mut().unwrap().pop(); }
+            _ => unreachable!(),
+        }
+        assert!(verify_value(&value, &signing_key).is_err(), "{mutation}");
+    }
 }
 
 #[test]

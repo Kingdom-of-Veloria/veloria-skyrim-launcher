@@ -7,10 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $launcherRoot = Join-Path $repositoryRoot 'launcher'
+Import-Module -Name (Join-Path $PSScriptRoot 'LocalReleaseAudit.psm1') -Force
 if (-not $ReleaseRoot) { $ReleaseRoot = Join-Path $repositoryRoot '.staff-alpha\local-release' }
 $release = (Resolve-Path -LiteralPath $ReleaseRoot).Path
 if (-not $InstallerPath) {
-    $installer = Get-Item -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe') -ErrorAction SilentlyContinue
+    $installer = Get-Item -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe') -ErrorAction SilentlyContinue
     if ($null -eq $installer) { throw 'local_installer_missing' }
     $InstallerPath = $installer.FullName
 }
@@ -62,10 +63,7 @@ if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf) -or
     throw 'local_prerequisite_package_invalid'
 }
 
-$privateFiles = @(Get-ChildItem -LiteralPath $release -Recurse -File | Where-Object {
-    @('.pem', '.key') -contains $_.Extension.ToLowerInvariant() -or
-    $_.Name -match '(?i)private|secret|ticket|password|pairing-code'
-})
+$privateFiles = @(Get-VeloriaPrivateMaterial -ReleaseRoot $release)
 $privateKeyRetained = $privateFiles.Count -gt 0
 if ($privateKeyRetained) { throw 'local_private_material_present' }
 

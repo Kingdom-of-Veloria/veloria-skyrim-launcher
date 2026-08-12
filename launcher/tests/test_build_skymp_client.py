@@ -140,6 +140,10 @@ def test_build_can_reuse_an_explicit_validated_source_cache(tmp_path: Path) -> N
 
     assert result["sourceRevision"] == PINNED_REVISION
     assert not any(call[:3] == ("git", "clone", "--recurse-submodules") for call in runner.calls)
+    expected_safe_directory = f"safe.directory={source.resolve()}"
+    validation_calls = [call for call in runner.calls if "-C" in call]
+    assert validation_calls
+    assert all(call[:3] == ("git", "-c", expected_safe_directory) for call in validation_calls)
     assert any(call[:4] == ("cmake", "--build", ".", "--config") for call in runner.calls)
 
 

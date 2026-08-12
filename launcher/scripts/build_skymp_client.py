@@ -100,14 +100,26 @@ def _digest(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def _git_source_args(source: Path, *arguments: str) -> list[str]:
+    resolved = Path(source).resolve()
+    return [
+        "git",
+        "-c",
+        f"safe.directory={resolved}",
+        "-C",
+        str(resolved),
+        *arguments,
+    ]
+
+
 def _validate_source(source: Path, runner: Runner) -> None:
-    if _run(runner, ["git", "-C", str(source), "remote", "get-url", "origin"]) != SOURCE_URL:
+    if _run(runner, _git_source_args(source, "remote", "get-url", "origin")) != SOURCE_URL:
         raise ValueError("skymp_remote_invalid")
-    if _run(runner, ["git", "-C", str(source), "rev-parse", "HEAD"]) != PINNED_REVISION:
+    if _run(runner, _git_source_args(source, "rev-parse", "HEAD")) != PINNED_REVISION:
         raise ValueError("skymp_revision_invalid")
-    if _run(runner, ["git", "-C", str(source), "status", "--porcelain"]):
+    if _run(runner, _git_source_args(source, "status", "--porcelain")):
         raise ValueError("skymp_source_dirty")
-    submodules = _run(runner, ["git", "-C", str(source), "submodule", "status", "--recursive"])
+    submodules = _run(runner, _git_source_args(source, "submodule", "status", "--recursive"))
     lines = submodules.splitlines()
     if not lines or any(
         not line.startswith(" ")

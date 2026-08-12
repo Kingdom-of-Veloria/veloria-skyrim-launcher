@@ -16,6 +16,53 @@ from launcher.scripts.local_test_capsule import build_local_test_capsule
 from veloria_manifest.signing import verify_detached
 
 
+def test_private_material_audit_allows_security_source_names_but_rejects_credentials(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    for relative in (
+        "backend/dist/security/passwords.js",
+        "backend/dist/admission/consume-ticket.d.ts",
+        "backend/dist/security/game-ticket-policy.js",
+    ):
+        target = release / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("compiled source", encoding="utf-8")
+
+    root = Path(__file__).resolve().parents[2]
+    module = root / "launcher" / "scripts" / "LocalReleaseAudit.psm1"
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(
+        "param([string]$Module,[string]$Release)\n"
+        "Import-Module -Name $Module -Force\n"
+        "@(Get-VeloriaPrivateMaterial -ReleaseRoot $Release).Count\n",
+        encoding="utf-8",
+    )
+    powershell = shutil.which("powershell") or "powershell"
+
+    clean = subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe),
+         "-Module", str(module), "-Release", str(release)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert clean.returncode == 0, clean.stderr
+    assert clean.stdout.strip() == "0"
+
+    (release / "credentials.json").write_text("{}", encoding="utf-8")
+    unsafe = subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe),
+         "-Module", str(module), "-Release", str(release)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert unsafe.returncode == 0, unsafe.stderr
+    assert unsafe.stdout.strip() == "1"
+
+
 def test_tauri_packages_the_graphical_launcher_as_the_default_binary() -> None:
     cargo_toml = (Path(__file__).parents[1] / "src-tauri" / "Cargo.toml").read_text(
         encoding="utf-8"
@@ -111,7 +158,7 @@ def test_capsule_is_signed_loopback_bounded_and_contains_only_veloria_files(tmp_
     public_key = Ed25519PublicKey.from_public_bytes(base64.b64decode(profile["verifyingKey"]))
     assert verify_detached(manifest_bytes, signature, public_key)
     assert result["assetCount"] == 2
-    assert manifest["minimum_launcher_version"] == "0.0.35"
+    assert manifest["minimum_launcher_version"] == "0.0.36"
     assert profile["label"] == "LOCAL STAFF TEST"
     assert profile["apiOrigin"] == "http://127.0.0.1:33080/"
     assert profile["websocketOrigin"] == "ws://127.0.0.1:33080/"
@@ -259,7 +306,7 @@ def test_release_wrapper_keeps_production_trust_unchanged_and_audits_the_install
         encoding="utf-8"
     )
     assert "prerequisiteBundleCount" in audit
-    assert "Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe" in audit
+    assert "Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe" in audit
     assert "runtimeInventorySha256" in audit
     assert "d85f18d808f877401c4e20484d2c2f6f73cf9caa" in audit
 
@@ -310,7 +357,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
-        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe\" echo new\n",
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     python = tools / "python.cmd"
@@ -339,7 +386,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
         "if not exist \"%bundle%\" mkdir \"%bundle%\"\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.31_x64-setup.exe\" echo old\n"
         "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.32_x64-setup.exe\" echo old-two\n"
-        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe\" echo new\n",
+        "> \"%bundle%\\Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe\" echo new\n",
         encoding="utf-8",
     )
     (fixture / "launcher" / "src-tauri" / "target" / "release").mkdir(parents=True)
@@ -389,7 +436,7 @@ def test_release_evidence_hashes_the_expected_versioned_installer(tmp_path: Path
     )
     expected_installer = fixture.joinpath(
         "launcher", "src-tauri", "target", "release", "bundle", "nsis",
-        "Kingdoms of Veloria Launcher_0.0.35_x64-setup.exe",
+        "Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe",
     )
     assert evidence["installerSha256"] == hashlib.sha256(expected_installer.read_bytes()).hexdigest()
     assert "--source-cache" in (scripts / "New-LocalTestRelease.ps1").read_text(encoding="utf-8")

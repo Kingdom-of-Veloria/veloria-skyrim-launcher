@@ -12,7 +12,7 @@ import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from launcher.scripts.build_skymp_client import _remove_temporary_source
+from launcher.scripts.build_skymp_client import _git_source_args, _remove_temporary_source
 
 
 SOURCE_URL = "https://github.com/skyrim-multiplayer/skymp.git"
@@ -31,13 +31,13 @@ def _run(runner: Runner, argv: Sequence[str], *, cwd: Path | None = None) -> str
 
 
 def _validate_source(source: Path, runner: Runner) -> None:
-    if _run(runner, ["git", "-C", str(source), "remote", "get-url", "origin"]) != SOURCE_URL:
+    if _run(runner, _git_source_args(source, "remote", "get-url", "origin")) != SOURCE_URL:
         raise ValueError("skymp_server_source_invalid")
-    if _run(runner, ["git", "-C", str(source), "rev-parse", "HEAD"]) != PINNED_REVISION:
+    if _run(runner, _git_source_args(source, "rev-parse", "HEAD")) != PINNED_REVISION:
         raise ValueError("skymp_server_source_invalid")
-    if _run(runner, ["git", "-C", str(source), "status", "--porcelain"]):
+    if _run(runner, _git_source_args(source, "status", "--porcelain")):
         raise ValueError("skymp_server_source_invalid")
-    submodules = _run(runner, ["git", "-C", str(source), "submodule", "status", "--recursive"])
+    submodules = _run(runner, _git_source_args(source, "submodule", "status", "--recursive"))
     if not submodules or any(not line.startswith(" ") for line in submodules.splitlines()):
         raise ValueError("skymp_server_source_invalid")
     license_path = source / "skymp5-server" / "LICENSE"

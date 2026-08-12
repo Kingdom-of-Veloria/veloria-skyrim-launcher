@@ -110,6 +110,30 @@ def test_server_bundle_is_pinned_deterministic_and_contains_veloria_plugin(tmp_p
     assert (output / "runtime-inventory.json").read_bytes() == (second / "runtime-inventory.json").read_bytes()
 
 
+def test_server_bundle_scopes_git_trust_to_the_explicit_source_cache(tmp_path: Path) -> None:
+    source = tmp_path / "source-cache"
+    (source / "skymp5-server").mkdir(parents=True)
+    (source / "skymp5-server" / "LICENSE").write_text(
+        "GNU AFFERO GENERAL PUBLIC LICENSE Version 3", encoding="utf-8"
+    )
+    (source / "build").mkdir()
+    runner = FakeRunner()
+
+    build_skymp_server_package(
+        output_directory=tmp_path / "server-package",
+        veloria_server_plugin=_plugin(tmp_path),
+        notice_path=_notice(tmp_path),
+        source_date_epoch=1_723_168_800,
+        source_cache=source,
+        runner=runner,
+    )
+
+    expected_safe_directory = f"safe.directory={source.resolve()}"
+    validation_calls = [call for call in runner.calls if "-C" in call]
+    assert validation_calls
+    assert all(call[:3] == ("git", "-c", expected_safe_directory) for call in validation_calls)
+
+
 def test_veloria_server_plugin_is_commonjs_for_the_pinned_skymp_loader() -> None:
     source = (Path(__file__).resolve().parents[2] / "skymp-plugin" / "packaging" / "build-package.mjs").read_text(encoding="utf-8")
     assert '"src/server/packaged-entry.ts",\n    "node",\n    [],\n    "cjs"' in source
