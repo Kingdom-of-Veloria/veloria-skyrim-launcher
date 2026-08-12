@@ -22,11 +22,9 @@ XAMPP itself is not redistributed. The controller detects and controls the user'
 
 ## Architecture
 
-The controller is a separate Veloria-owned Windows executable installed beside the launcher. The launcher opens it when Local World controls are requested, but the controller remains independently visible and operable.
+The controller runs directly inside the installed Tauri launcher process and uses the launcher's existing Local World panel as its XAMPP-style interface. The current request-per-connection named-pipe sidecar and `local-world-host.exe` are removed from the control path.
 
-The controller replaces the current request-per-connection named-pipe sidecar workflow. It owns service lifecycle state directly and exposes a loopback-only authenticated status/control endpoint to the launcher. Requests and responses use a fixed, versioned schema and the existing per-installation secret stored with current-user-only permissions.
-
-The controller must remain alive after a launcher refresh, close, or reconnect. Restarting the launcher must not reset service state, the selected Skyrim installation, or the most recent successful plugin verification.
+The in-process controller owns service lifecycle state directly. Restarting or refreshing the webview does not reset that native state. Restarting the complete launcher re-probes each real service and restores the selected Skyrim installation and most recent successful plugin verification from the protected local record.
 
 ## XAMPP Database Integration
 
@@ -61,7 +59,7 @@ SkyMP starts last from the signed packaged runtime. Readiness requires both the 
 
 ## Controller Interface
 
-The controller uses a compact XAMPP-style table. Each component row shows:
+The launcher controller panel uses a compact XAMPP-style table. Each component row shows:
 
 - component name;
 - `Stopped`, `Starting`, `Ready`, or `Needs Attention`;
@@ -71,7 +69,7 @@ The controller uses a compact XAMPP-style table. Each component row shows:
 
 Primary controls are `Start All`, `Retry Failed`, and `Stop All`. `Start All` runs components in dependency order. `Stop All` runs them in reverse order.
 
-The launcher Local World panel mirrors the controller's absolute status. It does not invent optimistic states.
+The Local World panel displays the controller's absolute native status. It does not invent optimistic states.
 
 ## Persistent Launcher State
 
