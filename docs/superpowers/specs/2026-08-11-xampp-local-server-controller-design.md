@@ -16,6 +16,8 @@ The controller manages five required components:
 
 The launcher remains responsible for Skyrim prerequisite inspection, staff authentication, signed Veloria-file installation and verification, and launching `skse64_loader.exe`.
 
+For the Local Staff Test profile, initial Veloria bridge installation must not depend on Fastify or the artifact server being online. The signed bridge payload is bundled with the installer and verified locally before promotion into Skyrim.
+
 XAMPP itself is not redistributed. The controller detects and controls the user's existing installation at `C:\xampp`.
 
 ## Architecture
@@ -53,7 +55,7 @@ Redis continues to run as the existing loopback-only local test service. The con
 
 Fastify runs from the signed packaged Node 22 runtime. It starts only after the database and Redis pass readiness checks. Its private `/readyz` endpoint must return `200` with the correct local-instance header.
 
-The artifact server serves only routes allow-listed by the signed local profile, including the manifest, signature, Veloria bridge files, and packaged SkyMP client files. It starts only after Fastify is ready.
+The artifact server serves only routes allow-listed by the signed local profile for update and recovery testing. It starts only after Fastify is ready. It is not a prerequisite for the initial bundled bridge installation.
 
 SkyMP starts last from the signed packaged runtime. Readiness requires both the loopback port and the signed readiness receipt.
 
@@ -84,6 +86,17 @@ On restart, the launcher restores this record and performs a lightweight change 
 
 Authentication refresh credentials remain in Windows Credential Manager. Passwords are never stored. After session restoration, the UI shows the account name and a Sign Out action.
 
+## Bundled Signed Bridge Installation
+
+The Local Staff Test installer includes the signed manifest, detached signature, and all allow-listed Veloria-owned client files under its read-only application resources. The launcher verifies the detached signature with the embedded local-test public key, verifies the declared size and SHA-256 of every managed file, stages the payload under a temporary directory on the same destination volume, and atomically promotes only these paths:
+
+- `Data/Platform/Plugins/VeloriaBridge.js`
+- `Data/Platform/Plugins/VeloriaBridge-settings.txt`
+
+The launcher never copies SKSE, Skyrim Platform, Open Cities, or other third-party files. A missing, expired, invalid, or mismatched signed package fails closed without changing the Skyrim installation.
+
+After promotion, the launcher performs a fresh on-disk verification and records the successful result. This workflow works while MariaDB, Redis, Fastify, the artifact server, and SkyMP are all stopped, eliminating the previous artifact-server circular dependency.
+
 ## Failure Handling
 
 Every failed component returns a stable public code and sanitized remediation text. Raw secrets, passwords, database URLs, account IDs, pairing codes, and private filesystem details are excluded from UI and logs.
@@ -101,14 +114,15 @@ Automated tests cover:
 - real loopback Fastify and artifact readiness;
 - SkyMP readiness receipt validation;
 - persistent Skyrim/plugin verification restoration and invalidation;
+- offline bundled bridge installation with signature, hash, atomic-promotion, and rollback coverage;
 - staff session restoration without password persistence;
 - fail-closed launch gating.
 
 The final acceptance run must prove on the installed build:
 
 1. all five component rows become Ready;
-2. staff login succeeds against the local backend;
-3. signed Veloria bridge files install and verify;
+2. signed Veloria bridge files install and verify while every server component is stopped;
+3. staff login succeeds after the local backend starts;
 4. restarting the launcher preserves valid plugin readiness;
 5. Play invokes `skse64_loader.exe` only after every gate passes.
 
