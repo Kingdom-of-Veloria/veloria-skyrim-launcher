@@ -71,11 +71,16 @@ export async function provisionLocalBridge(
 
     const digest = credentialDigest(keys.channelCredential);
     const [existing] = await connection.query<RowDataPacket[]>(
-      `SELECT id FROM bridge_channel_credentials
-       WHERE server_id = ? AND credential_digest = ? AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6)
+      `SELECT id, revoked_at, expires_at > UTC_TIMESTAMP(6) AS unexpired
+       FROM bridge_channel_credentials
+       WHERE server_id = ? AND credential_digest = ?
        FOR UPDATE`,
       [serverId, digest],
     );
+    if (existing.length > 0
+      && (existing[0]?.revoked_at !== null || Number(existing[0]?.unexpired) !== 1)) {
+      throw new Error("local_bridge_credential_rotation_required");
+    }
     let credentialState: LocalBridgeProvisionResult["credential"] = "unchanged";
     if (existing.length === 0) {
       const [active] = await connection.query<RowDataPacket[]>(
@@ -98,8 +103,11 @@ export async function provisionLocalBridge(
     await hooks.beforeCommit?.();
     await connection.commit();
     return Object.freeze({ server: serverState, credential: credentialState });
-  } catch {
+  } catch (error) {
     await connection.rollback().catch(() => undefined);
+    if (error instanceof Error && error.message === "local_bridge_credential_rotation_required") {
+      throw error;
+    }
     throw new Error("local_bridge_provision_failed");
   } finally {
     connection.release();

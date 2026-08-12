@@ -11,7 +11,7 @@ Import-Module -Name (Join-Path $PSScriptRoot 'LocalReleaseAudit.psm1') -Force
 if (-not $ReleaseRoot) { $ReleaseRoot = Join-Path $repositoryRoot '.staff-alpha\local-release' }
 $release = (Resolve-Path -LiteralPath $ReleaseRoot).Path
 if (-not $InstallerPath) {
-    $installer = Get-Item -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.36_x64-setup.exe') -ErrorAction SilentlyContinue
+    $installer = Get-Item -LiteralPath (Join-Path $launcherRoot 'src-tauri\target\release\bundle\nsis\Kingdoms of Veloria Launcher_0.0.38_x64-setup.exe') -ErrorAction SilentlyContinue
     if ($null -eq $installer) { throw 'local_installer_missing' }
     $InstallerPath = $installer.FullName
 }

@@ -46,6 +46,38 @@ fn copy_runtime_tree(source: &Path, destination: &Path) -> Result<(), LocalWorld
     Ok(())
 }
 
+fn signed_runtime_tree_matches(source: &Path, destination: &Path, relative: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(source) else { return false; };
+    for entry in entries {
+        let Ok(entry) = entry else { return false; };
+        let Ok(kind) = entry.file_type() else { return false; };
+        if kind.is_symlink() { return false; }
+        let child_relative = relative.join(entry.file_name());
+        if child_relative == Path::new("server-settings.json") { continue; }
+        let target = destination.join(entry.file_name());
+        let Ok(target_metadata) = std::fs::symlink_metadata(&target) else { return false; };
+        if target_metadata.file_type().is_symlink() { return false; }
+        if kind.is_dir() {
+            if !target_metadata.is_dir()
+                || !signed_runtime_tree_matches(&entry.path(), &target, &child_relative)
+            {
+                return false;
+            }
+        } else if kind.is_file() {
+            let files_match = match (std::fs::read(entry.path()), std::fs::read(target)) {
+                (Ok(source_bytes), Ok(target_bytes)) => source_bytes == target_bytes,
+                _ => false,
+            };
+            if !target_metadata.is_file() || !files_match {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[doc(hidden)]
 pub fn prepare_skymp_runtime(
     signed_source: &Path,
@@ -63,10 +95,6 @@ pub fn prepare_skymp_runtime(
         }
     }
 
-    std::fs::create_dir_all(state_root).map_err(|_| LocalWorldControlError::Unavailable)?;
-    let destination = state_root.join("skymp-runtime");
-    let temporary = state_root.join(format!(".skymp-runtime-{}.tmp", uuid::Uuid::new_v4()));
-    copy_runtime_tree(&source, &temporary)?;
     let settings = serde_json::json!({
         "port": 7777,
         "maxPlayers": 8,
@@ -76,6 +104,24 @@ pub fn prepare_skymp_runtime(
         "dataDir": data.to_string_lossy(),
         "offlineMode": true
     });
+    std::fs::create_dir_all(state_root).map_err(|_| LocalWorldControlError::Unavailable)?;
+    let destination = state_root.join("skymp-runtime");
+    let entrypoint = destination.join("dist_back/skymp5-server.js");
+    let settings_path = destination.join("server-settings.json");
+    let existing_settings = std::fs::read(&settings_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if destination.is_dir()
+        && signed_runtime_tree_matches(&source, &destination, Path::new(""))
+        && existing_settings.as_ref() == Some(&settings)
+        && entrypoint.is_file()
+        && destination.join("VeloriaBridgeServer.js").is_file()
+    {
+        return Ok(PreparedSkyMpRuntime { working_directory: destination, entrypoint, settings_path });
+    }
+
+    let temporary = state_root.join(format!(".skymp-runtime-{}.tmp", uuid::Uuid::new_v4()));
+    copy_runtime_tree(&source, &temporary)?;
     std::fs::write(
         temporary.join("server-settings.json"),
         serde_json::to_vec(&settings).map_err(|_| LocalWorldControlError::Invalid)?,

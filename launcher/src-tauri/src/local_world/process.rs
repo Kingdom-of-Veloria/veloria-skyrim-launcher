@@ -143,6 +143,50 @@ pub fn expected_process_is_running(pid: u32, expected_executable: &Path) -> bool
 #[cfg(not(windows))]
 pub fn expected_process_is_running(_pid: u32, _expected_executable: &Path) -> bool { false }
 
+#[cfg(windows)]
+pub fn loopback_tcp_listener_pid(port: u16) -> Option<u32> {
+    use std::mem::size_of;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size = 0_u32;
+    let sizing = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(), &mut size, 0, u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_LISTENER, 0,
+        )
+    };
+    if size == 0 || !matches!(sizing, 0 | ERROR_INSUFFICIENT_BUFFER) {
+        return None;
+    }
+    let word_size = size_of::<usize>();
+    let mut buffer = vec![0_usize; (size as usize + word_size - 1) / word_size];
+    if unsafe {
+        GetExtendedTcpTable(
+            buffer.as_mut_ptr().cast(), &mut size, 0, u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_LISTENER, 0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let table = unsafe { &*(buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+    let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    rows.iter()
+        .find(|row| {
+            u16::from_be(row.dwLocalPort as u16) == port
+                && Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).is_loopback()
+        })
+        .map(|row| row.dwOwningPid)
+}
+
+#[cfg(not(windows))]
+pub fn loopback_tcp_listener_pid(_port: u16) -> Option<u32> { None }
+
 pub fn spawn_detached(
     executable: &Path,
     fixed_args: &[String],

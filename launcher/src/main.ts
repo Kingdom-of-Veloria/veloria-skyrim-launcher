@@ -829,34 +829,50 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
   paint();
   window.addEventListener("focus", handleWindowFocus);
-  if (bridge.restoreGameDirectory) {
-    void bridge.restoreGameDirectory().then(async (selected) => {
-      if (disposed || !selected) return;
-      state.installation = selected;
-      state.message = "Saved Skyrim installation restored. Checking installed files.";
-      paint();
-      const prerequisites = await bridge.scanPrerequisites(
-        selected.installationId,
-        () => undefined,
-      );
+  void (async () => {
+    if (bridge.restoreGameDirectory) {
+      try {
+        const selected = await bridge.restoreGameDirectory();
+        if (disposed) return;
+        if (selected) {
+          state.installation = selected;
+          state.message = "Saved Skyrim installation restored. Checking installed files.";
+          paint();
+          const prerequisites = await bridge.scanPrerequisites(
+            selected.installationId,
+            () => undefined,
+          );
+          if (disposed) return;
+          state.prerequisites = prerequisites;
+          state.localStack = await bridge.checkLocalStack();
+          paint();
+          await autoVerifyAfterScan(selected.installationId);
+        }
+      } catch (error) {
+        if (disposed) return;
+        state.error = safeError(error);
+        paint();
+      }
+    }
+
+    try {
+      const snapshot = await bridge.getLocalWorld();
       if (disposed) return;
-      state.prerequisites = prerequisites;
-      state.localStack = await bridge.checkLocalStack();
-      paint();
-      await autoVerifyAfterScan(selected.installationId);
-    }).catch(() => undefined);
-  }
-  void bridge.getLocalWorld().then((snapshot) => {
-    if (!disposed) {
       applyLocalWorld(snapshot);
       paint();
-      void restoreRememberedSessionIfReady().catch(() => undefined);
+      await restoreRememberedSessionIfReady();
+    } catch {
+      try {
+        const stack = await bridge.checkLocalStack();
+        if (disposed) return;
+        state.localStack = stack;
+        paint();
+        await restoreRememberedSessionIfReady();
+      } catch {
+        // The safe restore error above remains visible when startup is unavailable.
+      }
     }
-  }).catch(() => {
-    void bridge.checkLocalStack().then((stack) => {
-      if (!disposed) { state.localStack = stack; paint(); void restoreRememberedSessionIfReady().catch(() => undefined); }
-    }).catch(() => undefined);
-  });
+  })();
   return {
     dispose: () => {
       disposed = true;

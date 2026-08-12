@@ -3,9 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use veloria_launcher_lib::local_world::docker::{
-    is_supported_docker_product_version, DockerCommandOutput, DockerCommandRunner,
+    docker_process_creation_flags, is_supported_docker_product_version, DockerCommandOutput, DockerCommandRunner,
     DockerProbeState, DockerStack,
 };
+
+#[cfg(windows)]
+#[test]
+fn docker_health_checks_never_create_visible_console_windows() {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    assert_ne!(docker_process_creation_flags() & CREATE_NO_WINDOW, 0);
+}
 
 #[test]
 fn accepts_the_verified_docker_29_7_maintenance_line_only() {

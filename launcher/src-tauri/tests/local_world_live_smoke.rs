@@ -58,7 +58,7 @@ async fn real_local_world_provisions_and_authenticates_staff_accounts() {
             secrets.database_password(),
         ))
         .env("NODE_ENV", "development")
-        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for inherited in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
         if let Some(value) = std::env::var_os(inherited) { command.env(inherited, value); }
     }
@@ -69,7 +69,13 @@ async fn real_local_world_provisions_and_authenticates_staff_accounts() {
             writeln!(stdin, "{}", serde_json::json!({"characterName":character,"password":password})).unwrap();
         }
     }
-    assert!(child.wait().unwrap().success());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "staff provisioning failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 
     let client = reqwest::Client::new();
     for (identity, password) in [("StaffAlice", &password_a), ("StaffBob", &password_b)] {

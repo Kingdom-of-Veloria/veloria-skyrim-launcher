@@ -60,6 +60,33 @@ describe("local SkyMP bridge provisioning", () => {
     expect(foreignRows[0]).toEqual(expect.objectContaining({ status: "disabled", current_key_version: "foreign-v1" }));
   });
 
+  it("fails closed when a revoked local credential is presented again", async () => {
+    const revokedCredential = credential();
+    await provisionLocalBridge(database.pool, {
+      serverKeyVersion: "local-v3",
+      channelCredential: revokedCredential,
+    });
+    await database.pool.query(
+      "UPDATE bridge_channel_credentials SET revoked_at = UTC_TIMESTAMP(6) WHERE server_id = ? AND revoked_at IS NULL",
+      [uuidToBuffer(LOCAL_STAFF_SERVER_ID)],
+    );
+
+    await expect(provisionLocalBridge(database.pool, {
+      serverKeyVersion: "local-v3",
+      channelCredential: revokedCredential,
+    })).rejects.toThrow("local_bridge_credential_rotation_required");
+
+    await expect(provisionLocalBridge(database.pool, {
+      serverKeyVersion: "local-v3",
+      channelCredential: credential(),
+    })).resolves.toEqual({ server: "unchanged", credential: "created" });
+    const [rows] = await database.pool.query<RowDataPacket[]>(
+      "SELECT COUNT(*) AS active FROM bridge_channel_credentials WHERE server_id = ? AND revoked_at IS NULL",
+      [uuidToBuffer(LOCAL_STAFF_SERVER_ID)],
+    );
+    expect(Number(rows[0]?.active)).toBe(1);
+  });
+
   it("rolls back every mutation if credential insertion fails", async () => {
     await expect(provisionLocalBridge(database.pool, {
       serverKeyVersion: "local-failed",

@@ -521,6 +521,16 @@ impl LocalComponentAdapter for FastifyLocalAdapter {
         }
     }
 
+    async fn adopt(&self) -> Result<OwnedProcess, LocalWorldError> {
+        let pid = super::process::loopback_tcp_listener_pid(33080)
+            .ok_or(LocalWorldError::StartFailed)?;
+        if !super::process::expected_process_is_running(pid, &self.node_executable) {
+            return Err(LocalWorldError::StartFailed);
+        }
+        OwnedProcess::adopt(pid, "veloria-local-fastify".to_owned())
+            .map_err(|_| LocalWorldError::StartFailed)
+    }
+
     async fn start(&self) -> Result<OwnedProcess, LocalWorldError> {
         if let Some(runtime) = &self.installed_runtime {
             let mut migration_environment = BTreeMap::from([

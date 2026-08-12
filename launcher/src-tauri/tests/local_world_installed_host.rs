@@ -58,6 +58,16 @@ fn prepares_a_private_skymp_runtime_bound_to_the_selected_skyrim_data() {
     assert_eq!(settings["port"], 7777);
     assert_eq!(settings["offlineMode"], true);
 
+    let live_world = prepared.working_directory().join("world");
+    std::fs::write(&live_world, b"live-world-state").unwrap();
+    let prepared_again = prepare_skymp_runtime(
+        &source,
+        state.path(),
+        &game.path().join("Data"),
+    ).unwrap();
+    assert_eq!(prepared_again.working_directory(), prepared.working_directory());
+    assert_eq!(std::fs::read(live_world).unwrap(), b"live-world-state");
+
     std::fs::remove_file(game.path().join("Data/Skyrim.esm")).unwrap();
     assert!(prepare_skymp_runtime(&source, state.path(), &game.path().join("Data")).is_err());
 }

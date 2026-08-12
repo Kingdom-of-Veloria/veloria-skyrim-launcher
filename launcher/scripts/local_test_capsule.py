@@ -294,7 +294,7 @@ def build_local_test_capsule(
                 "release_id": f"veloria-local-{source_date_epoch}",
                 "generated_at": _timestamp(generated),
                 "expires_at": _timestamp(expires),
-                "minimum_launcher_version": "0.0.36",
+                "minimum_launcher_version": "0.0.38",
                 "runtime": {"skyrim": "1.6.1170.0", "skse": "2.2.6"},
                 "game_server": {"host": "127.0.0.1", "port": 7777},
                 "authentication": {

@@ -454,6 +454,42 @@ describe("launcher interface", () => {
     expect(getLocalWorld).toHaveBeenCalledTimes(2);
   });
 
+  it("restores and scans the saved installation before probing Local World state", async () => {
+    type RestoredInstallation = Awaited<ReturnType<NonNullable<LauncherBridge["restoreGameDirectory"]>>>;
+    let finishRestore!: (value: RestoredInstallation) => void;
+    const restoreGameDirectory = vi.fn(() => new Promise<RestoredInstallation>(
+      (resolve) => { finishRestore = resolve; },
+    ));
+    const scanPrerequisites = vi.fn(async () => ({ gates: [] }));
+    const getLocalWorld = vi.fn(async () => readyLocalWorld());
+
+    renderLauncher(fakeBridge({ restoreGameDirectory, scanPrerequisites, getLocalWorld }), root());
+
+    expect(getLocalWorld).not.toHaveBeenCalled();
+    finishRestore({
+      installationId: "installation-restored",
+      skyrimRuntime: null,
+      skseRuntime: null,
+    });
+
+    await vi.waitFor(() => expect(scanPrerequisites).toHaveBeenCalledWith(
+      "installation-restored",
+      expect.any(Function),
+    ));
+    await vi.waitFor(() => expect(getLocalWorld).toHaveBeenCalledOnce());
+  });
+
+  it("shows a safe restore failure instead of silently discarding installed-file state", async () => {
+    const restoreGameDirectory = vi.fn(async () => {
+      throw { code: "state_unavailable", message: "The launcher state is unavailable." };
+    });
+
+    renderLauncher(fakeBridge({ restoreGameDirectory }), root());
+
+    await vi.waitFor(() => expect(document.querySelector('[role="status"]')?.textContent)
+      .toContain("The launcher state is unavailable."));
+  });
+
   it("retries from a Fastify failure and preserves the other component statuses", async () => {
     const failed: LocalWorldSnapshot = readyLocalWorld();
     failed.state = "needs_attention";

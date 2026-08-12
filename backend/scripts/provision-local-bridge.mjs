@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createDatabasePool } from "../dist/db/pool.js";
 import { loadLocalStaffConfig } from "../dist/local-staff/config.js";
@@ -47,16 +47,30 @@ async function main() {
   });
   const serverDocument = JSON.parse(await readFile(config.keyFiles.server, "utf8"));
   const server = serverDocument?.servers?.find((entry) => entry?.serverId === config.serverId);
-  const channelCredential = material.channelCredential;
+  let channelCredential = material.channelCredential;
   if (typeof server?.current?.version !== "string" || typeof channelCredential !== "string") {
     throw new Error("local_bridge_provision_failed");
   }
   const pool = createDatabasePool({ url: config.databaseUrl, environment: "development" });
   try {
-    const result = await provisionLocalBridge(pool, {
-      serverKeyVersion: server.current.version,
-      channelCredential,
-    });
+    let result;
+    try {
+      result = await provisionLocalBridge(pool, {
+        serverKeyVersion: server.current.version,
+        channelCredential,
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "local_bridge_credential_rotation_required") {
+        throw error;
+      }
+      channelCredential = randomBytes(32).toString("base64url");
+      result = await provisionLocalBridge(pool, {
+        serverKeyVersion: server.current.version,
+        channelCredential,
+      });
+      material = { ...material, channelCredential };
+      await atomicReplace(materialPath, `${JSON.stringify(material)}\n`);
+    }
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } finally {
     await pool.end();
@@ -67,6 +81,17 @@ async function atomicWrite(filePath, contents) {
   const temporary = `${filePath}.${process.pid}.tmp`;
   await writeFile(temporary, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
   await rename(temporary, filePath);
+}
+
+async function atomicReplace(filePath, contents) {
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  await writeFile(temporary, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  try {
+    await rename(temporary, filePath);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function writeExact(filePath, document) {

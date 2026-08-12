@@ -110,14 +110,25 @@ pub trait DockerCommandRunner: Send + Sync {
 
 pub struct DirectDockerCommandRunner;
 
+#[doc(hidden)]
+pub const fn docker_process_creation_flags() -> u32 {
+    if cfg!(windows) { 0x0800_0000 } else { 0 }
+}
+
 #[async_trait]
 impl DockerCommandRunner for DirectDockerCommandRunner {
     async fn run(&self, executable: &Path, args: &[String]) -> DockerCommandOutput {
         let executable = executable.to_owned();
         let args = args.to_vec();
         tokio::task::spawn_blocking(move || {
-            Command::new(executable)
-                .args(args)
+            let mut command = Command::new(executable);
+            command.args(args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(docker_process_creation_flags());
+            }
+            command
                 .output()
                 .map(|output| DockerCommandOutput {
                     success: output.status.success(),
