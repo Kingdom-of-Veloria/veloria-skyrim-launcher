@@ -35,8 +35,8 @@ if ($config.bundle.active -ne $true) {
 if ($targets -notcontains 'nsis') {
     Add-Failure 'The only approved installer target must include NSIS.'
 }
-if ($config.version -ne '0.0.33') {
-    Add-Failure 'The unified test installer version must be 0.0.33.'
+if ($config.version -ne '0.0.34') {
+    Add-Failure 'The unified test installer version must be 0.0.34.'
 }
 $releaseWrapper = Get-Content -Raw -LiteralPath (Join-Path $launcherRoot 'scripts\New-LocalTestRelease.ps1')
 if ($releaseWrapper.IndexOf("externalBin = @('binaries/local-world-host')", [StringComparison]::Ordinal) -lt 0) {
