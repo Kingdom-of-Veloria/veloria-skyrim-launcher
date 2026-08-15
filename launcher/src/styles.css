@@ -34,6 +34,15 @@ button, input { font: inherit; }
 .gate-copy small { overflow: hidden; color: #a7bdc0; font-size: .68rem; text-overflow: ellipsis; white-space: nowrap; }
 .gate-status { font-size: .58rem; font-weight: 800; letter-spacing: .08em; }
 .plugin-list { display: grid; gap: 8px; min-width: 0; }
+.panel-intro { max-width: 52ch; color: var(--muted, #9eb2b5); line-height: 1.5; }
+.patch-list { display: grid; gap: 10px; margin: 22px 0; }
+.patch-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 18px; border: 1px solid rgba(160, 203, 205, .18); background: rgba(20, 53, 58, .72); }
+.patch-row strong, .patch-row small { display: block; }
+.patch-row small { margin-top: 5px; color: var(--muted, #9eb2b5); }
+.patch-status { font-size: .72rem; letter-spacing: .12em; font-weight: 700; }
+.patch-status.ready { color: #93d6b1; }
+.patch-status.attention { color: #e7bb6c; }
+.patch-actions { margin-top: 14px; }
 .plugin-row { min-width: 0; overflow: hidden; border: 1px solid transparent; background: rgba(20,44,51,.9); }
 .plugin-row-toggle { width: 100%; min-width: 0; min-height: 58px; display: grid; grid-template-columns: minmax(0,1fr) auto 1em; gap: 9px; align-items: center; padding: 10px 12px; color: #e9f3f3; text-align: left; border: 0; background: transparent; cursor: pointer; }
 .plugin-row:hover, .plugin-row:focus-within { border-color: #d6bd7c; }

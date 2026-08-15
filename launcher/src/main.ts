@@ -556,6 +556,10 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         && gate.action !== "none"
         && gate.action !== "scan-again",
     ) ?? null;
+    const patchRows = pluginPage.groups
+      .flatMap((group) => group.rows)
+      .filter((row) => row.id === "skymp-client" || row.id === "skymp-settings");
+    const pendingPatch = patchRows.find((row) => row.status !== "Verified");
     const installPrerequisiteLabel = state.operationState.operation.kind === "failed"
       && state.operationState.operation.operation === "install"
       ? "FAILED — RETRY"
@@ -579,6 +583,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           <section class="realm-readiness glass-panel" data-testid="realm-readiness">
             <div role="tablist" aria-label="Launcher pages">
               <button id="launcher-tab-readiness" role="tab" type="button" aria-selected="${navigation.activePage === "readiness"}" aria-controls="launcher-panel-readiness" tabindex="${navigation.activePage === "readiness" ? "0" : "-1"}" data-page="readiness">Readiness</button>
+              <button id="launcher-tab-patches" role="tab" type="button" aria-selected="${navigation.activePage === "patches"}" aria-controls="launcher-panel-patches" tabindex="${navigation.activePage === "patches" ? "0" : "-1"}" data-page="patches">Patches Needed${pendingPatch ? " *" : ""}</button>
               <button id="launcher-tab-plugins" role="tab" type="button" aria-selected="${navigation.activePage === "plugins"}" aria-controls="launcher-panel-plugins" tabindex="${navigation.activePage === "plugins" ? "0" : "-1"}" data-page="plugins">Plugins</button>
             </div>
             <div id="launcher-panel-readiness" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-readiness" ${navigation.activePage === "readiness" ? "" : "hidden"}>
@@ -604,6 +609,18 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
               <button class="button secondary" data-action="scan-prerequisites" type="button" aria-busy="${state.busy === "scan"}" ${!state.installation || state.busy ? "disabled" : ""}>Scan Installed Files</button>
               <button class="button primary" data-action="verify" type="button" aria-busy="${state.busy === "verify"}" ${!state.installation || state.busy ? "disabled" : ""}>Install / Verify Veloria Files</button>
             </div>
+            </div>
+            <div id="launcher-panel-patches" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-patches" ${navigation.activePage === "patches" ? "" : "hidden"}>
+              <p class="panel-kicker">SIGNED PATCHES</p>
+              <h2>${pendingPatch ? "Patches needed" : "Client is patched"}</h2>
+              <p class="panel-intro">Veloria repairs these SkyMP files from the approved signed package. No third-party files are changed.</p>
+              <div class="patch-list" data-testid="patch-list">
+                ${patchRows.map((row) => `<div class="patch-row"><div><strong>${escapeHtml(row.label)}</strong><small>${escapeHtml(row.status === "Verified" ? "Verified and ready." : "Missing or needs repair.")}</small></div><span class="patch-status ${row.status === "Verified" ? "ready" : "attention"}">${escapeHtml(row.status)}</span></div>`).join("")}
+              </div>
+              <div class="verification-actions patch-actions">
+                <button class="button primary" data-action="install-patches" type="button" aria-busy="${state.busy === "install-prerequisite"}" ${!state.installation || !pendingPatch || state.busy ? "disabled" : ""}>${pendingPatch ? "Repair SkyMP Patches" : "Patches Verified"}</button>
+                <button class="button secondary" data-action="scan-prerequisites" type="button" aria-busy="${state.busy === "scan"}" ${!state.installation || state.busy ? "disabled" : ""}>Scan Patches</button>
+              </div>
             </div>
             <div id="launcher-panel-plugins" class="center-scroll-region" role="tabpanel" aria-labelledby="launcher-tab-plugins" ${navigation.activePage === "plugins" ? "" : "hidden"}>
               <p class="panel-kicker">PLUGIN CATALOG</p>
@@ -679,7 +696,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     };
     root.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((tab) => {
       tab.addEventListener("click", () => {
-        dispatchNavigation({ type: "page_selected", page: tab.dataset.page as "readiness" | "plugins" });
+        dispatchNavigation({ type: "page_selected", page: tab.dataset.page as "readiness" | "patches" | "plugins" });
         paint();
         root.querySelector<HTMLButtonElement>(`#launcher-tab-${navigation.activePage}`)?.focus();
       });
@@ -730,6 +747,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       } else if (pendingPrerequisite.action === "open-official-page") {
         openOfficialComponent(pendingPrerequisite.componentId);
       }
+    });
+    root.querySelector('[data-action="install-patches"]')?.addEventListener("click", () => {
+      if (pendingPatch) installSignedComponent(pendingPatch.componentId);
     });
 
 

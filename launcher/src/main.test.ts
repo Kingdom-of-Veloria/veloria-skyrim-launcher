@@ -146,7 +146,7 @@ async function selectAndScan(): Promise<void> {
   await click("Scan Installed Files");
 }
 
-function tab(label: "Readiness" | "Plugins"): HTMLButtonElement {
+function tab(label: "Readiness" | "Patches Needed *" | "Plugins"): HTMLButtonElement {
   const result = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
     .find((candidate) => candidate.textContent?.trim() === label);
   if (!result) throw new Error(`Missing tab: ${label}`);
@@ -1031,7 +1031,7 @@ describe("launcher interface", () => {
     const rail = document.querySelector('[data-testid="side-rail"]')!;
 
     expect(workspace.contains(rail)).toBe(false);
-    expect(document.querySelectorAll(".center-scroll-region")).toHaveLength(2);
+    expect(document.querySelectorAll(".center-scroll-region")).toHaveLength(3);
   });
 
   it("uses accessible live status, text statuses, and ordered controls", () => {
@@ -1145,7 +1145,7 @@ describe("launcher interface", () => {
     renderLauncher(fakeBridge(), root());
     const readiness = tab("Readiness");
     readiness.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    expect(tab("Plugins").getAttribute("aria-selected")).toBe("true");
+    expect(tab("Patches Needed *").getAttribute("aria-selected")).toBe("true");
     expect(document.querySelector('[data-testid="account-card"]')).toBeTruthy();
     expect(document.querySelector('[data-action="play"]')).toBeTruthy();
   });

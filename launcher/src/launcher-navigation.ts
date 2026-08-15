@@ -1,7 +1,7 @@
 import type { ReadinessGateView } from "./local-view-model";
 
 export interface LauncherNavigationState {
-  readonly activePage: "readiness" | "plugins";
+  readonly activePage: "readiness" | "patches" | "plugins";
   readonly expandedPluginId: ReadinessGateView["id"] | null;
   readonly focusPluginId: ReadinessGateView["id"] | null;
 }
@@ -52,5 +52,8 @@ function pageForTabKey(
 ): LauncherNavigationState["activePage"] {
   if (key === "Home") return "readiness";
   if (key === "End") return "plugins";
-  return activePage === "readiness" ? "plugins" : "readiness";
+  const pages: LauncherNavigationState["activePage"][] = ["readiness", "patches", "plugins"];
+  const index = pages.indexOf(activePage);
+  const offset = key === "ArrowRight" ? 1 : -1;
+  return pages[(index + offset + pages.length) % pages.length]!;
 }

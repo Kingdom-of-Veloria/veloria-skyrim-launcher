@@ -32,7 +32,7 @@ describe("launcher navigation", () => {
     expect(reduceLauncherNavigation(initialNavigation, {
       type: "tab_key_pressed",
       key: "ArrowRight",
-    }).activePage).toBe("plugins");
+    }).activePage).toBe("patches");
     expect(reduceLauncherNavigation({ ...initialNavigation, activePage: "plugins" }, {
       type: "tab_key_pressed",
       key: "ArrowRight",
