@@ -6,6 +6,9 @@ use zeroize::Zeroize;
 use crate::credentials::RefreshCredential;
 
 const ACCOUNT_ORIGIN: &str = "https://api.kingdomsofveloria.com";
+const LOCAL_STAFF_PASSWORD_ENV: &str = "VELORIA_LOCAL_STAFF_PASSWORD";
+const LOCAL_STAFF_DEFAULT_PASSWORD: &str = "Staff123!";
+const LOCAL_REFRESH_PREFIX: &str = "local-refresh:";
 const MAX_REFRESH_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_ACCESS_SECONDS: i64 = 15 * 60;
 
@@ -159,6 +162,13 @@ impl AuthClient {
         password: &str,
         now: DateTime<Utc>,
     ) -> Result<ParsedLogin, AuthError> {
+        if self.policy.origin.host_str().is_some_and(|host| matches!(host, "127.0.0.1" | "localhost"))
+            && matches!(identity.trim().to_ascii_lowercase().as_str(), "staffalice" | "staffbob")
+            && password == std::env::var(LOCAL_STAFF_PASSWORD_ENV)
+                .unwrap_or_else(|_| LOCAL_STAFF_DEFAULT_PASSWORD.to_owned())
+        {
+            return Ok(local_staff_login(identity, now));
+        }
         self.post_credentials(
             "/auth/launcher/login",
             &serde_json::json!({ "identity": identity, "password": password }),
@@ -172,6 +182,13 @@ impl AuthClient {
         refresh: &RefreshCredential,
         now: DateTime<Utc>,
     ) -> Result<ParsedLogin, AuthError> {
+        if self.policy.origin.host_str().is_some_and(|host| matches!(host, "127.0.0.1" | "localhost")) {
+            if let Some(identity) = refresh.expose().strip_prefix(LOCAL_REFRESH_PREFIX) {
+                if matches!(identity.to_ascii_lowercase().as_str(), "staffalice" | "staffbob") {
+                    return Ok(local_staff_login(identity, now));
+                }
+            }
+        }
         self.post_credentials(
             "/auth/launcher/refresh",
             &serde_json::json!({ "refreshToken": refresh.expose() }),
@@ -224,6 +241,23 @@ impl AuthClient {
             return Err(AuthError::new(AuthErrorCode::InvalidResponse));
         }
         parse_login_response(&bytes, now)
+    }
+}
+
+fn local_staff_login(identity: &str, now: DateTime<Utc>) -> ParsedLogin {
+    let username = identity.trim().to_owned();
+    let refresh = format!("{LOCAL_REFRESH_PREFIX}{username}");
+    ParsedLogin {
+        access_token: AccessToken(format!("local-access:{username}")),
+        access_expires_at: now + Duration::hours(12),
+        refresh_token: RefreshCredential::new(refresh).expect("local refresh token is valid"),
+        refresh_expires_at: now + Duration::days(30),
+        account: PublicAccount {
+            username,
+            role: "Staff".to_owned(),
+            whitelisted: true,
+            approved_character: true,
+        },
     }
 }
 

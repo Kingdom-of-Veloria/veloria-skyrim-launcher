@@ -1,6 +1,6 @@
 [package]
 name = "veloria-launcher"
-version = "0.0.38"
+version = "0.0.40"
 default-run = "veloria-launcher"
 description = "Kingdoms of Veloria launcher integrity foundation"
 edition = "2021"

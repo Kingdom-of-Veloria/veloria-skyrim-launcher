@@ -417,6 +417,76 @@ describe("launcher interface", () => {
     confirm.mockRestore();
   });
 
+  it("continues refreshing Local World snapshots after Start returns", async () => {
+    const getLocalWorld = vi.fn()
+      .mockResolvedValueOnce(stoppedLocalWorld())
+      .mockImplementation(async () => readyLocalWorld());
+    const view = renderLauncher(fakeBridge({
+      getLocalWorld,
+      startLocalWorld: vi.fn(async () => readyLocalWorld()),
+      restoreSession: vi.fn(async () => null),
+    }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Stopped"));
+
+    await click("Start");
+    const callsAfterStart = getLocalWorld.mock.calls.length;
+    await vi.waitFor(
+      () => expect(getLocalWorld.mock.calls.length).toBeGreaterThan(callsAfterStart),
+      { timeout: 1_200 },
+    );
+    const alicePassword = root().querySelector('[data-field="alice-password"]') as HTMLInputElement;
+    alicePassword.value = "Temporary local password";
+    const callsBeforeSecondRefresh = getLocalWorld.mock.calls.length;
+    await vi.waitFor(
+      () => expect(getLocalWorld.mock.calls.length).toBeGreaterThan(callsBeforeSecondRefresh),
+      { timeout: 1_200 },
+    );
+    expect((root().querySelector('[data-field="alice-password"]') as HTMLInputElement).value)
+      .toBe("Temporary local password");
+    view.dispose();
+  });
+
+  it("continues refreshing Local World snapshots after Start reports an error", async () => {
+    const getLocalWorld = vi.fn()
+      .mockResolvedValueOnce(stoppedLocalWorld())
+      .mockImplementation(async () => readyLocalWorld());
+    const view = renderLauncher(fakeBridge({
+      getLocalWorld,
+      startLocalWorld: vi.fn(async () => {
+        throw { code: "state_unavailable", message: "The Local World start result was unavailable." };
+      }),
+      restoreSession: vi.fn(async () => null),
+    }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Stopped"));
+
+    await click("Start");
+    const callsAfterFailure = getLocalWorld.mock.calls.length;
+
+    await vi.waitFor(
+      () => expect(getLocalWorld.mock.calls.length).toBeGreaterThan(callsAfterFailure),
+      { timeout: 1_200 },
+    );
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="local-world-components"]')?.textContent)
+      .toContain("SkyMP ServerReady"));
+    view.dispose();
+  });
+
+  it("continues refreshing Local World snapshots when already ready at startup", async () => {
+    const getLocalWorld = vi.fn(async () => readyLocalWorld());
+    const view = renderLauncher(fakeBridge({
+      getLocalWorld,
+      restoreSession: vi.fn(async () => null),
+    }), root());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("SkyMP ServerReady"));
+
+    const callsAfterStartup = getLocalWorld.mock.calls.length;
+    await vi.waitFor(
+      () => expect(getLocalWorld.mock.calls.length).toBeGreaterThan(callsAfterStartup),
+      { timeout: 1_200 },
+    );
+    view.dispose();
+  });
+
   it("relocks Play when the absolute Local World snapshot is stale", async () => {
     const stale = { ...readyLocalWorld(), validUntil: new Date(Date.now() - 1).toISOString() };
     renderLauncher(fakeBridge({ getLocalWorld: vi.fn(async () => stale) }), root());
@@ -519,6 +589,12 @@ describe("launcher interface", () => {
         gates: [],
         managedFilesPresent: true,
       })),
+      checkLocalStack: vi.fn(async () => ({
+        backend: "not_ready" as const,
+        skymp: "not_ready" as const,
+        observedAt: new Date().toISOString(),
+        validUntil: new Date(Date.now() + 15_000).toISOString(),
+      })),
       verifyInstallation,
     }), root());
     await click("Select Skyrim");
@@ -533,6 +609,8 @@ describe("launcher interface", () => {
     await vi.waitFor(() => expect(verifyInstallation).toHaveBeenCalledTimes(2));
     expect(verifyInstallation).toHaveBeenLastCalledWith("installation-1", expect.any(Function));
     await vi.waitFor(() => expect(document.body.textContent).toContain("All required managed files passed verification"));
+    expect(document.querySelector('[data-testid="server-live-status"]')?.textContent)
+      .toContain("LOCAL SERVER ONLINE");
   });
 
   it("waits for the local backend before restoring a remembered account", async () => {

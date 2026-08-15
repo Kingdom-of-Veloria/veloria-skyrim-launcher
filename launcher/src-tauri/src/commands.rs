@@ -1014,6 +1014,40 @@ pub async fn check_local_stack(
         .probe(Utc::now())
         .await
         .map_err(|_| state_unavailable())?;
+    #[cfg(feature = "local-staff-test")]
+    let readiness = {
+        // The local backend intentionally requires the per-run instance nonce
+        // on /readyz.  The supervisor is the component that owns that nonce,
+        // so a plain HTTP probe cannot be the authoritative source after the
+        // Local World has started.  Promote the native gate from the signed
+        // supervisor snapshot instead of leaving Play blocked while the UI
+        // correctly shows every local component READY.
+        let world = state
+            .local_world_supervisor
+            .lock()
+            .map_err(|_| state_unavailable())?
+            .clone();
+        if let Some(supervisor) = world {
+            if let Ok(snapshot) = supervisor.snapshot().await {
+                if snapshot.state == crate::local_world::contracts::LocalWorldState::Ready
+                    && snapshot.valid_until > snapshot.observed_at
+                {
+                    LocalStackReadiness {
+                        backend: ServiceState::Online,
+                        skymp: ServiceState::Online,
+                        observed_at: snapshot.observed_at,
+                        valid_until: snapshot.valid_until,
+                    }
+                } else {
+                    readiness
+                }
+            } else {
+                readiness
+            }
+        } else {
+            readiness
+        }
+    };
     *state
         .local_stack_readiness
         .lock()

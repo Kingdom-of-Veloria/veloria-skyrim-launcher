@@ -44,6 +44,14 @@ fn snapshot_serializes_only_the_closed_sanitized_contract() {
 }
 
 #[test]
+fn component_ids_match_the_launcher_wire_contract() {
+    assert_eq!(
+        serde_json::to_value(LocalComponentId::ORDER).unwrap(),
+        json!(["mariadb", "redis", "fastify", "artifact_server", "skymp"]),
+    );
+}
+
+#[test]
 fn malformed_or_injected_lifecycle_requests_fail_closed() {
     assert!(serde_json::from_value::<LocalWorldRequest>(json!({
         "schemaVersion": 1,

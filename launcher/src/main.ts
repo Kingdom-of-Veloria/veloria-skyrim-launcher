@@ -221,6 +221,18 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     }
   };
 
+  const authoritativeLocalStack = (fallback: LocalStackReadiness): LocalStackReadiness => {
+    if (state.localWorld && buildLocalWorldView(state.localWorld, Date.now()).ready) {
+      return {
+        backend: "online",
+        skymp: "online",
+        observedAt: state.localWorld.observedAt,
+        validUntil: state.localWorld.validUntil,
+      };
+    }
+    return fallback;
+  };
+
   const stopLocalWorldPolling = (): void => {
     if (localWorldPoll !== null) clearInterval(localWorldPoll);
     localWorldPoll = null;
@@ -232,17 +244,32 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     localWorldPoll = setInterval(() => {
       if (disposed || polling) return;
       polling = true;
-      void bridge.getLocalWorld().then((snapshot) => {
-        if (!disposed) { applyLocalWorld(snapshot); paint(); }
+      void bridge.getLocalWorld().then(async (snapshot) => {
+        if (!disposed) {
+          const previousView = buildLocalWorldView(state.localWorld, Date.now());
+          applyLocalWorld(snapshot);
+          const currentView = buildLocalWorldView(state.localWorld, Date.now());
+          if (JSON.stringify(previousView) !== JSON.stringify(currentView)) {
+            // Refresh the native gate's authoritative stack snapshot as well as
+            // the display snapshot.  The local-world supervisor can become
+            // ready after the initial stack probe; without this second probe
+            // the UI shows READY while the native Play gate still sees the
+            // earlier not-ready result.
+            state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
+            await refreshLaunchGate();
+            paint();
+          }
+        }
       }).catch(() => undefined).finally(() => { polling = false; });
     }, 500);
   };
 
   const refreshLocalWorld = (): void => {
     if (disposed) return;
-    void bridge.getLocalWorld().then((snapshot) => {
+    void bridge.getLocalWorld().then(async (snapshot) => {
       if (!disposed) {
         applyLocalWorld(snapshot);
+        await refreshLaunchGate();
         paint();
         void restoreRememberedSessionIfReady().catch(() => undefined);
       }
@@ -280,6 +307,9 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       state.installation.installationId,
       state.verification.verificationId,
     );
+    if (state.launchGate.blockingCodes.length > 0) {
+      state.message = `Readiness blocked: ${state.launchGate.blockingCodes.join(", ")}.`;
+    }
   };
 
   const integrityValid = (): boolean =>
@@ -360,7 +390,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       });
       state.prerequisites = state.operationState.lastCompletedPrerequisites;
       state.officialActionCompletedId = null;
-      state.localStack = await bridge.checkLocalStack();
+      state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
       await restoreRememberedSessionIfReady();
     }).then(() => autoVerifyAfterScan(installationId));
   };
@@ -381,7 +411,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         verification,
       });
       state.verification = state.operationState.lastCompletedVerification;
-      state.localStack = await bridge.checkLocalStack();
+      state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
       await restoreRememberedSessionIfReady();
       await refreshLaunchGate();
       state.message = integrityValid()
@@ -453,7 +483,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         verification,
       });
       state.verification = state.operationState.lastCompletedVerification;
-      state.localStack = await bridge.checkLocalStack();
+      state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
       await restoreRememberedSessionIfReady();
       await refreshLaunchGate();
       state.message = integrityValid()
@@ -466,6 +496,15 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
   const paint = (): void => {
     if (disposed) return;
+    const readField = (selector: string): string =>
+      (root.querySelector(selector) as HTMLInputElement | null)?.value ?? "";
+    const previousForm = {
+      identity: readField('[data-field="identity"]'),
+      password: readField('[data-field="password"]'),
+      alicePassword: readField('[data-field="alice-password"]'),
+      bobPassword: readField('[data-field="bob-password"]'),
+      remember: (root.querySelector('[data-field="remember"]') as HTMLInputElement | null)?.checked ?? true,
+    };
     const verificationState = deriveVerificationState({
       verification: state.verification,
       nowMs: Date.now(),
@@ -612,11 +651,28 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
 
           <section class="play-zone"><button class="play-control" data-action="play" type="button" aria-busy="${state.busy === "launch"}" ${!localView.playEnabled || state.busy ? "disabled" : ""}>${localView.playLabel}</button></section>
           ${localView.showGameLink && state.session ? `<form class="game-link-panel glass-panel" data-action="approve-game-link"><div><p class="panel-kicker">APPROVE GAME LINK</p><strong>Enter the one-time code shown inside Skyrim</strong><small>The code is cleared before network approval and is never saved.</small></div><div class="game-link-controls"><input data-field="game-link-code" maxlength="9" pattern="[A-Z0-9]{4}-[A-Z0-9]{4}" autocomplete="off" placeholder="XXXX-XXXX" aria-label="One-time game link code" required><button class="button primary" type="submit" aria-busy="${state.busy === "approve"}" ${state.busy ? "disabled" : ""}>Approve</button></div></form>` : ""}
-          <p class="message" role="status" aria-live="polite">${escapeHtml(state.error || state.message)}</p>
+          <p class="message" role="status" aria-live="polite">${escapeHtml(
+            state.launchGate?.blockingCodes.length
+              ? `Readiness blocked: ${state.launchGate.blockingCodes.join(", ")}.`
+              : state.error || state.message,
+          )}</p>
         </main>
         <footer>Only signed Veloria-owned files can be repaired. Third-party prerequisites remain read-only.</footer>
       </div>
     `;
+
+    if (!state.session) {
+      const identity = root.querySelector('[data-field="identity"]') as HTMLInputElement | null;
+      const password = root.querySelector('[data-field="password"]') as HTMLInputElement | null;
+      const alicePassword = root.querySelector('[data-field="alice-password"]') as HTMLInputElement | null;
+      const bobPassword = root.querySelector('[data-field="bob-password"]') as HTMLInputElement | null;
+      const remember = root.querySelector('[data-field="remember"]') as HTMLInputElement | null;
+      if (identity) identity.value = previousForm.identity;
+      if (password) password.value = previousForm.password;
+      if (alicePassword) alicePassword.value = previousForm.alicePassword;
+      if (bobPassword) bobPassword.value = previousForm.bobPassword;
+      if (remember) remember.checked = previousForm.remember;
+    }
 
     const dispatchNavigation = (event: LauncherNavigationEvent): void => {
       navigation = reduceLauncherNavigation(navigation, event);
@@ -695,7 +751,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
         });
         state.prerequisites = state.operationState.lastCompletedPrerequisites;
         state.officialActionCompletedId = null;
-        state.localStack = await bridge.checkLocalStack();
+        state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
         await restoreRememberedSessionIfReady();
         state.message = "Installation selected and installed files scanned.";
       }).then(async () => {
@@ -708,6 +764,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
     const runLocalWorld = (intent: "start" | "retry" | "stop"): void => {
       if (intent === "stop" && !window.confirm("Stop the Local World and disconnect active local players?")) return;
       let reachedReady = false;
+      let keepPolling = intent !== "stop";
       void run("local-world", async () => {
         startLocalWorldPolling();
         try {
@@ -717,11 +774,12 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           if (disposed) return;
           applyLocalWorld(snapshot);
           reachedReady = snapshot.state === "ready";
+          keepPolling = intent !== "stop" && snapshot.state !== "stopped";
           await refreshLaunchGate();
           await restoreRememberedSessionIfReady();
           state.message = intent === "stop" ? "Local World stopped." : "Local World status updated.";
         } finally {
-          stopLocalWorldPolling();
+          if (!keepPolling) stopLocalWorldPolling();
         }
       }).then(() => {
         if (
@@ -844,7 +902,7 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
           );
           if (disposed) return;
           state.prerequisites = prerequisites;
-          state.localStack = await bridge.checkLocalStack();
+          state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
           paint();
           await autoVerifyAfterScan(selected.installationId);
         }
@@ -859,13 +917,14 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       const snapshot = await bridge.getLocalWorld();
       if (disposed) return;
       applyLocalWorld(snapshot);
+      if (snapshot.state !== "stopped") startLocalWorldPolling();
       paint();
       await restoreRememberedSessionIfReady();
     } catch {
       try {
         const stack = await bridge.checkLocalStack();
         if (disposed) return;
-        state.localStack = stack;
+        state.localStack = authoritativeLocalStack(stack);
         paint();
         await restoreRememberedSessionIfReady();
       } catch {
