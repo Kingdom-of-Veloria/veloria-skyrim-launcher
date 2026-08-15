@@ -1128,7 +1128,7 @@ fn provision_local_staff_process(
             .and_then(|store| store.load_or_create())
             .map_err(|_| state_unavailable())?;
         let database_url = format!(
-            "mysql://veloria_staff:{}@127.0.0.1:3306/veloria_staff_alpha",
+            "mysql://veloria_staff:{}@127.0.0.1:33306/veloria_staff_alpha",
             secrets.database_password(),
         );
         let records = [

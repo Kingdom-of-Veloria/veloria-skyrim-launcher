@@ -10,7 +10,6 @@ use super::contracts::{LocalComponentId, LocalWorldIntent, LocalWorldSnapshot};
 use super::docker::{DirectDockerCommandRunner, DockerComponentAdapter, DockerStack};
 use super::runtime::{RuntimeLayout, RuntimeSecretsStore};
 use super::supervisor::{FastifyLocalAdapter, InstalledSkyMpAdapter, LocalComponentAdapter, LocalWorldSupervisor};
-use super::xampp::{XamppLayout, XamppMariaDbAdapter};
 use crate::local_profile::LocalTestProfile;
 
 #[derive(Debug, Clone)]
@@ -261,7 +260,7 @@ pub fn build_installed_supervisor(
     })?);
 
     let database_url = format!(
-        "mysql://veloria_staff:{}@127.0.0.1:3306/veloria_staff_alpha",
+        "mysql://veloria_staff:{}@127.0.0.1:33306/veloria_staff_alpha",
         secrets.database_password(),
     );
     let server_keys = secret_root.join("server-keys.json");
@@ -288,13 +287,8 @@ pub fn build_installed_supervisor(
     let artifact_resources = resources_from_routes(&installed.release_root, profile.artifact_routes())
         .map_err(|_| LocalWorldControlError::Invalid)?;
     let adapters: Vec<Arc<dyn LocalComponentAdapter>> = vec![
-        Arc::new(XamppMariaDbAdapter::new(
-            XamppLayout::from_root(Path::new(r"C:\xampp")).map_err(|_| {
-                eprintln!("local_world_xampp_unavailable");
-                LocalWorldControlError::Unavailable
-            })?,
-            secrets.database_password().to_owned(),
-        ).map_err(|_| LocalWorldControlError::Invalid)?),
+        Arc::new(DockerComponentAdapter::new(docker.clone(), LocalComponentId::MariaDb)
+            .map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(DockerComponentAdapter::new(docker, LocalComponentId::Redis)
             .map_err(|_| LocalWorldControlError::Invalid)?),
         Arc::new(FastifyLocalAdapter::new_installed(
