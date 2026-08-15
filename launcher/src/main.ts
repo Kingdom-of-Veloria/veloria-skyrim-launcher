@@ -302,6 +302,15 @@ export function renderLauncher(bridge: LauncherBridge, root: HTMLElement): Launc
       state.launchGate = null;
       return;
     }
+    if (state.localWorld !== null) {
+      // Sign-in can happen after the supervisor becomes ready. Refresh the
+      // native snapshot before evaluating the gate so Play matches the UI.
+      try {
+        state.localStack = authoritativeLocalStack(await bridge.checkLocalStack());
+      } catch {
+        // Keep the last visible state; the native gate will remain fail-closed.
+      }
+    }
     state.launchGate = await bridge.getLaunchGate(
       state.session.sessionId,
       state.installation.installationId,
