@@ -15,7 +15,7 @@ export function validateLocalCanaryDatabaseUrl(raw) {
   if (
     parsed.protocol !== "mysql:" ||
     parsed.hostname !== "127.0.0.1" ||
-    parsed.port !== "3306" ||
+    parsed.port !== "33306" ||
     parsed.pathname !== `/${databaseName}`
   ) {
     throw new Error("local_canary_database_invalid");

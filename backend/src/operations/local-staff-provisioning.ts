@@ -31,7 +31,7 @@ export function validateLocalStaffDatabaseUrl(raw: string | undefined): string {
   if (
     parsed.protocol !== "mysql:" ||
     parsed.hostname !== "127.0.0.1" ||
-    parsed.port !== "3306" ||
+    parsed.port !== "33306" ||
     parsed.pathname !== "/veloria_staff_alpha"
   ) {
     throw new Error("local_staff_database_invalid");

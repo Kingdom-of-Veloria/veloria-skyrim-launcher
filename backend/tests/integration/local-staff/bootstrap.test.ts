@@ -11,7 +11,7 @@ function config() {
   return loadLocalStaffConfig({
     VELORIA_LOCAL_MODE: "local_staff_test",
     VELORIA_LOCAL_API_ORIGIN: "http://127.0.0.1:33080",
-    VELORIA_LOCAL_DATABASE_URL: "mysql://veloria:secret@127.0.0.1:3306/veloria_staff_alpha",
+    VELORIA_LOCAL_DATABASE_URL: "mysql://veloria:secret@127.0.0.1:33306/veloria_staff_alpha",
     VELORIA_LOCAL_REDIS_URL: "redis://127.0.0.1:36379",
     VELORIA_LOCAL_STATE_ROOT: root,
     VELORIA_LOCAL_SERVER_ID: LOCAL_STAFF_SERVER_ID,
